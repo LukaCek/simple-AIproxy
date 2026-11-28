@@ -114,3 +114,40 @@ def llama_server_process(proc_root: Path = Path("/proc")) -> dict[str, int] | No
     except OSError:
         pass
     return None
+
+
+
+def active_slot_counter(slots: Any) -> tuple[int, int] | None:
+    """Return only task ID and decoded token count from a single active slot.
+
+    Never retain or transmit the raw slot response (it can contain prompts).
+    A missing or unsupported counter is not a zero-token measurement.
+    """
+    if not isinstance(slots, list) or len(slots) > 16:
+        return None
+    active = [slot for slot in slots if isinstance(slot, dict)
+              and slot.get("is_processing") is True]
+    if len(active) != 1:
+        return None
+    slot = active[0]
+    next_token = slot.get("next_token")
+    task = slot.get("id_task")
+    count = next_token.get("n_decoded") if isinstance(next_token, dict) else None
+    if type(task) is not int or task < 0 or type(count) is not int or not 0 <= count <= 10**9:
+        return None
+    return task, count
+
+
+def token_rate(previous: tuple[int, int, float] | None,
+               current: tuple[int, int, float]) -> float | None:
+    """Decoded tokens per wall second between samples of the same task."""
+    task, count, now = current
+    if previous is None or previous[0] != task or count < previous[1]:
+        return None
+    elapsed = now - previous[2]
+    if not 0.1 <= elapsed <= 10:
+        return None
+    # Do not label a prompt-processing zero as a generation-speed measurement.
+    if count == 0:
+        return None
+    return round((count - previous[1]) / elapsed, 2)

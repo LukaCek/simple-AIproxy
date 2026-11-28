@@ -573,6 +573,34 @@ def _public_node(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _safe_runtime_sample(value: Any) -> dict[str, Any] | None:
+    """Strictly allowlisted, ephemeral data from an authenticated untrusted worker."""
+    if not isinstance(value, dict):
+        return None
+    phase = value.get("phase")
+    if phase not in ("idle", "starting", "connecting", "disconnected",
+                     "checking disk / downloading", "loading into RAM", "unloading",
+                     "benchmarking", "command", "preparing inference", "generating"):
+        return None
+    model = value.get("model")
+    kind = value.get("kind")
+    sample = {"phase": phase,
+              "model": model if isinstance(model, str) and model in CATALOG else None,
+              "kind": kind if kind in ("inference", "self-test", "install", "test", "load", "unload", "delete") else None}
+    for key, limit in (("cpu", 100), ("container_cpu", 100),
+                       ("generation_tps", 10**6), ("elapsed_seconds", 7 * 86400)):
+        number = value.get(key)
+        sample[key] = (round(float(number), 2) if type(number) in (float, int)
+                       and 0 <= number <= limit and math.isfinite(number) else None)
+    for key, limit in (("ram_used", 2**53), ("ram_limit", 2**53),
+                       ("llama_rss", 2**53), ("decoded_tokens", 10**9)):
+        number = value.get(key)
+        sample[key] = number if type(number) is int and 0 <= number <= limit else None
+    if phase != "generating":
+        sample["generation_tps"] = sample["decoded_tokens"] = None
+    return sample
+
+
 @dataclass
 class NodeConnection:
     ws: WebSocket
@@ -586,6 +614,9 @@ class NodeConnection:
     last_policy_signature: tuple | None = None
     connected_at: float = field(default_factory=time.monotonic)
     last_telemetry_at: float = field(default_factory=time.monotonic)
+    runtime_sample: dict[str, Any] | None = None
+    runtime_received_at: float = 0.0
+    runtime_sequence: int = 0
 
     async def send(self, message: dict[str, Any]) -> None:
         async with self.write_lock:
@@ -1131,6 +1162,16 @@ async def compute_ws(ws: WebSocket):
                     previous = {}
                 _telemetry_events(node_id, previous if isinstance(previous, dict) else {}, models)
                 await _send_node_policy(conn)
+            elif kind == "runtime":
+                # Lightweight sampling path: never update scheduler state, policy,
+                # last_seen or SQLite at this frequency. Old workers need no changes.
+                now = time.monotonic()
+                if now - conn.runtime_received_at >= 0.4:
+                    sample = _safe_runtime_sample(message.get("sample"))
+                    if sample is not None:
+                        conn.runtime_sample = sample
+                        conn.runtime_received_at = now
+                        conn.runtime_sequence += 1
             elif kind == "diagnostic":
                 # A connected node can only submit allowlisted diagnostic codes,
                 # a known model ID and bounded resource numbers. Never store
@@ -1198,6 +1239,20 @@ async def list_nodes() -> dict[str, Any]:
     with _db() as db:
         rows = db.execute("SELECT * FROM ComputeNodes ORDER BY created_at DESC").fetchall()
     return {"nodes": [_public_node(dict(row)) for row in rows]}
+
+
+@router.get("/admin/api/compute/live", dependencies=[Depends(core.verify_admin)])
+async def live_nodes():
+    """Current connection-local samples; no database I/O and no historical replay."""
+    now = time.monotonic()
+    samples = {}
+    for node_id, conn in list(_connections.items()):
+        age = now - conn.runtime_received_at
+        samples[node_id] = ({"sample": conn.runtime_sample, "age_seconds": round(age, 2),
+                             "sequence": conn.runtime_sequence,
+                             "session": conn.connected_at}
+                            if conn.runtime_sample is not None and age <= 4 else None)
+    return JSONResponse({"nodes": samples}, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/admin/api/compute/events", dependencies=[Depends(core.verify_admin)])

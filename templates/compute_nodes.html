@@ -6,15 +6,17 @@
       <div><h2 class="text-xl font-semibold">Worker dashboard <span class="text-sm font-normal text-slate-500">· Live</span></h2>
       <p id="live-status" role="status" class="mt-1 text-xs text-slate-500">Waiting for telemetry…</p></div>
       <div class="flex gap-2"><button id="live-toggle" type="button" class="rounded-lg border px-3 py-2 text-sm" aria-pressed="true">Pause live</button>
-      <button id="live-refresh" type="button" class="rounded-lg border px-3 py-2 text-sm">Refresh now</button></div>
+      <button id="live-refresh" type="button" class="rounded-lg border px-3 py-2 text-sm">Refresh now</button>
+      <button id="live-focus" type="button" class="rounded-lg border px-3 py-2 text-sm" aria-pressed="false">Focus view</button></div>
     </div>
     <div id="live-totals" class="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4"></div>
     <div id="live-workers" class="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3"></div>
     <p id="live-runtime-status" role="status" class="mt-2 text-xs text-slate-500">Connecting to live telemetry…</p>
     <p class="mt-3 text-xs text-slate-500">Runtime updates about every second. Live TPS is measured from decoded tokens; benchmark speed is shown separately. Older workers show basic telemetry only.</p>
-    <a href="#worker-details" class="mt-3 inline-block text-sm underline">Worker settings and diagnostics</a>
+    <a id="live-management-link" href="#worker-details" class="mt-3 inline-block text-sm underline">Worker settings and diagnostics</a>
   </div>
 
+  <div id="worker-management" class="space-y-6">
   <div class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
     <h2 class="text-xl font-semibold">Compute nodes</h2>
     <p class="mt-2 text-sm text-slate-600">Outbound-only CPU workers. Unknown or friend's computers are untrusted by default. Each machine must enroll with a one-time token.</p>
@@ -214,6 +216,7 @@
     </div>
     <div id="compute-events" class="mt-4 space-y-2 text-xs text-slate-700"
       aria-live="polite">Loading worker events…</div>
+  </div>
   </div>
 </section>
 <script>
@@ -423,7 +426,7 @@ function renderLiveWorkers(nodes) {
   nodes = [...nodes].sort((a,b)=>Number(busy(b))-Number(busy(a)));
   for(const id of histories.keys()) if(!nodes.some(n=>n.id===id)) histories.delete(id);
   for(const [label,value] of [["Registered",nodes.length],["Online",nodes.filter(online).length],
-    ["Active",nodes.filter(busy).length],["Ready",nodes.filter(n=>fresh(n)&&n.models?.ready).length]]) {
+    ["Active",nodes.filter(busy).length],["Ready",nodes.filter(n=>sample(n)?sample(n).phase==="idle"&&sample(n).loaded_model:fresh(n)&&n.models?.ready&&!busy(n)).length]]) {
     const tile = liveElement("div","rounded-xl bg-slate-50 p-3");
     tile.append(liveElement("p","text-xs text-slate-500",label),liveElement("p","text-2xl font-semibold",String(value)));
     totals.append(tile);
@@ -437,14 +440,15 @@ function renderLiveWorkers(nodes) {
       "preparing inference":"Preparing inference","generating":"Generating response","benchmarking":"Benchmarking",
       "unloading":"Unloading model","command":"Running command","idle":"Idle","starting":"Starting",
       "connecting":"Connecting","disconnected":"Disconnected"};
+    const warmModel=live ? live.loaded_model : m.active;
     const state=n.revoked?"Revoked":!online(n)?"Offline":live ?
-      (live.phase==="idle" ? (m.ready?"Ready / idle":errors?"Model errors":"Idle / not ready") : phases[live.phase]||"Active")
+      (live.phase==="idle" ? (warmModel?"Ready / idle":errors?"Model errors":"Idle / not ready") : phases[live.phase]||"Active")
       :!fresh(n)?"Stale telemetry":testing.length?"Testing models":busy(n)?"Busy (basic telemetry)":m.ready?"Ready / idle":errors?"Model errors":"Not ready";
     const card=liveElement("article","rounded-xl border border-slate-200 p-4 space-y-2");
     card.append(liveElement("h3","font-semibold break-words",n.name),
       liveElement("p","text-sm font-medium "+(busy(n)?"text-blue-700":fresh(n)&&m.ready?"text-green-700":"text-amber-700"),state),
-      liveElement("p","text-sm break-words text-slate-800","Model: "+(live?.model||m.active||"none")),
-      liveElement("p","text-xs text-slate-600","Active slots: "+(fresh(n)?String(m.running_tasks??0):"unknown")+" · Model errors: "+errors));
+      liveElement("p","text-sm break-words text-slate-800","Model: "+(live?.model||warmModel||"none")),
+      liveElement("p","text-xs text-slate-600",(live?"Task: "+(live.kind||"none"):"Active slots: "+(fresh(n)?String(m.running_tasks??0):"unknown"))+" · Model errors: "+errors));
     if(testing.length && fresh(n)) card.append(liveElement("p","text-xs break-words","Testing: "+testing.join(", ")));
     function meter(label,used,limit,unit="GiB") {
       if(!Number.isFinite(used)||!Number.isFinite(limit)||limit<=0||used<0) {
@@ -503,11 +507,19 @@ function renderLiveWorkers(nodes) {
       liveElement("p","text-xs text-slate-600","WSS RTT: "+(fresh(n)&&Number.isFinite(m.network?.ping_rtt_ms)?m.network.ping_rtt_ms+" ms":"unknown")),
       liveElement("p","text-xs text-slate-500","Last telemetry: "+(n.last_seen?displayUpdateTime(n.last_seen):"never")));
     const details=liveElement("a","text-xs underline text-slate-600","Worker details");
-    details.href="#worker-"+encodeURIComponent(n.id);card.append(details);
+    details.href="#worker-"+encodeURIComponent(n.id);details.onclick=()=>setFocus(false);card.append(details);
     grid.append(card);
   }
   if(!nodes.length) grid.append(liveElement("p","text-sm text-slate-500","No workers registered."));
 }
+function setFocus(enabled) {
+  const button=document.getElementById("live-focus");
+  document.getElementById("worker-management").classList.toggle("hidden",enabled);
+  button.setAttribute("aria-pressed",String(enabled));
+  button.textContent=enabled?"Exit focus":"Focus view";
+}
+document.getElementById("live-focus").onclick=()=>setFocus(document.getElementById("live-focus").getAttribute("aria-pressed")!=="true");
+document.getElementById("live-management-link").onclick=()=>setFocus(false);
 document.getElementById("live-toggle").onclick = () => {
   liveEnabled=!liveEnabled;
   const button=document.getElementById("live-toggle");

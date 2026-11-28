@@ -18,7 +18,9 @@ from websockets.asyncio.client import connect
 from compute_catalog import CATALOG, BUILTIN_CATALOG, MAX_CATALOG_MODELS, validate_model_entry
 from compute_worker_diagnostics import (backend_error_code, error_code,
                                         websocket_close_code, validate as validate_diagnostic)
-from compute_worker_snapshot import STATUS_FILE, write_snapshot
+from compute_worker_snapshot import (STATUS_FILE, write_snapshot, cgroup_cpu_usage,
+                                     cgroup_memory_used, llama_server_process, cpu_percent,
+                                     active_slot_counter, token_rate)
 from compute_worker_storage import (disk_limit_bytes, used_bytes, install_model, remove_model, verify_model, target_path, prune_to_limit)
 
 DATA = Path(os.getenv("WORKER_DATA_DIR", "/data"))
@@ -663,6 +665,73 @@ class Worker:
                 self._publish_snapshot()
                 await asyncio.sleep(1)
 
+    async def _live_runtime(self, ws):
+        """Best-effort, bounded runtime samples. No SQLite or routing state changes."""
+        previous_cpu = previous_llama = previous_tokens = None
+        previous_job = None
+        async with httpx.AsyncClient(timeout=0.5, trust_env=False) as client:
+            while True:
+                started = time.monotonic()
+                try:
+                    phase = self.phase
+                    job = self.job_started_at
+                    cpus = cpu_count()
+                    usage = cgroup_cpu_usage()
+                    container_cpu = (cpu_percent(previous_cpu, (usage, started), cpus)
+                                     if usage is not None else None)
+                    previous_cpu = (usage, started) if usage is not None else None
+                    proc = llama_server_process()
+                    inference_cpu = None
+                    if proc is not None:
+                        if previous_llama and previous_llama[0] == proc["pid"]:
+                            inference_cpu = cpu_percent(
+                                (previous_llama[1], previous_llama[2]),
+                                (proc["cpu_usec"], started), cpus)
+                        previous_llama = (proc["pid"], proc["cpu_usec"], started)
+                    else:
+                        previous_llama = None
+                    decoded = tps = None
+                    job_key = (job, proc["pid"] if proc else None)
+                    if phase != "generating" or job_key != previous_job:
+                        previous_tokens = None
+                    previous_job = job_key
+                    if phase == "generating" and proc is not None:
+                        try:
+                            result = await client.get(f"http://127.0.0.1:{PORT}/slots")
+                            if result.status_code == 200 and len(result.content) <= 1024 * 1024:
+                                counter = active_slot_counter(result.json())
+                                if counter is not None and self.phase == phase and self.job_started_at == job:
+                                    current = (*counter, time.monotonic())
+                                    decoded = counter[1]
+                                    tps = token_rate(previous_tokens, current)
+                                    previous_tokens = current
+                                else:
+                                    previous_tokens = None
+                            else:
+                                previous_tokens = None
+                        except (httpx.HTTPError, ValueError, TypeError):
+                            previous_tokens = None
+                    if self.phase != phase or self.job_started_at != job:
+                        decoded = tps = None
+                        previous_tokens = None
+                    # Only numeric measurements and controlled phase/model metadata
+                    # leave the container. No slot JSON, prompts or output text.
+                    sample = {
+                        "phase": self.phase, "model": self.current_model,
+                        "kind": self.current_kind,
+                        "elapsed_seconds": max(0, int(time.time() - (self.job_started_at or self.phase_started_at))),
+                        "cpu": inference_cpu, "container_cpu": container_cpu,
+                        "ram_used": cgroup_memory_used(), "ram_limit": memory_limit(),
+                        "llama_rss": proc["rss_bytes"] if proc else None,
+                        "generation_tps": tps, "decoded_tokens": decoded,
+                    }
+                    await self.send(ws, {"type": "runtime", "sample": sample})
+                except Exception:
+                    # Runtime diagnostics must never terminate inference or
+                    # force a reconnect. The normal heartbeat owns connection health.
+                    previous_cpu = previous_llama = previous_tokens = None
+                await asyncio.sleep(max(0.1, 1.0 - (time.monotonic() - started)))
+
     async def telemetry(self, ws):
         try:
             await self.send(ws, {"type": "telemetry", "hardware": hardware(),
@@ -1113,6 +1182,7 @@ class Worker:
                     heart = asyncio.create_task(self.heartbeat(ws))
                     diagnostics = asyncio.create_task(self._send_diagnostics(ws))
                     receiver = asyncio.create_task(self._receive_ws_messages(ws))
+                    runtime = asyncio.create_task(self._live_runtime(ws))
                     try:
                         # A failed heartbeat or diagnostic sender used to die
                         # silently while the socket remained "connected".
@@ -1148,6 +1218,7 @@ class Worker:
                         heart.cancel()
                         diagnostics.cancel()
                         receiver.cancel()
+                        runtime.cancel()
                         if self.reconcile_task and not self.reconcile_task.done():
                             self.reconcile_task.cancel()
                             await asyncio.gather(self.reconcile_task, return_exceptions=True)
@@ -1155,7 +1226,7 @@ class Worker:
                         for task in self.tasks.values():
                             task.cancel()
                         await asyncio.gather(
-                            heart, diagnostics, receiver, *list(self.tasks.values()),
+                            heart, diagnostics, receiver, runtime, *list(self.tasks.values()),
                             return_exceptions=True)
                         self.tasks.clear()
                         self.connected = False

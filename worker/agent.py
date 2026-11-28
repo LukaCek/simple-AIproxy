@@ -718,6 +718,7 @@ class Worker:
                     # leave the container. No slot JSON, prompts or output text.
                     sample = {
                         "phase": self.phase, "model": self.current_model,
+                        "loaded_model": (self.active if self.process and self.process.returncode is None else None),
                         "kind": self.current_kind,
                         "elapsed_seconds": max(0, int(time.time() - (self.job_started_at or self.phase_started_at))),
                         "cpu": inference_cpu, "container_cpu": container_cpu,

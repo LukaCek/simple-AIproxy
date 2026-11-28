@@ -865,3 +865,42 @@ def test_websocket_disconnect_retains_safe_reason_and_telemetry_gap(tmp_path, mo
         assert "uptime_s=" in disconnects[0]["detail"]
         assert "telemetry_gap_s=" in disconnects[0]["detail"]
         assert "code=" in disconnects[0]["detail"]
+
+
+
+def test_live_runtime_is_ephemeral_and_admin_only(tmp_path, monkeypatch):
+    import time
+    import compute_plane as plane
+
+    with fixture_client(tmp_path, monkeypatch) as client:
+        identity = enroll_node(client)
+        node = identity["node_id"]
+        assert client.get("/admin/api/compute/live").status_code in (401, 403)
+        with client.websocket_connect("/compute/ws") as ws:
+            ws.send_json({"type": "auth", "protocol": 1, **identity})
+            assert ws.receive_json()["type"] == "auth_ok"
+            initial = client.get("/admin/api/compute/live", auth=ADMIN).json()
+            assert initial["nodes"][node] is None
+            ws.send_json({"type": "runtime", "sample": {
+                "phase": "generating", "model": "qwen35-0.8b-q4",
+                "kind": "inference", "generation_tps": 12.5, "decoded_tokens": 42,
+                "cpu": 45, "container_cpu": 101, "ram_used": 1024, "ram_limit": 2048,
+                "prompt": "secret text", "llama_rss": True}})
+            for _ in range(100):
+                data = client.get("/admin/api/compute/live", auth=ADMIN).json()["nodes"].get(node)
+                if data is not None:
+                    break
+                time.sleep(.02)
+            assert data is not None
+            assert data["sample"]["generation_tps"] == 12.5
+            assert data["sample"]["decoded_tokens"] == 42
+            assert data["sample"]["container_cpu"] is None
+            assert data["sample"]["llama_rss"] is None
+            assert "prompt" not in data["sample"]
+            with plane._db() as db:
+                row = db.execute("SELECT models_json FROM ComputeNodes WHERE id=?", (node,)).fetchone()
+                assert "generation_tps" not in row["models_json"]
+            # Simulate an expired sample without a slow real-time sleep.
+            plane._connections[node].runtime_received_at -= 10
+            assert client.get("/admin/api/compute/live", auth=ADMIN).json()["nodes"][node] is None
+        assert node not in client.get("/admin/api/compute/live", auth=ADMIN).json()["nodes"]

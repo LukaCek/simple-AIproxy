@@ -584,7 +584,9 @@ def _safe_runtime_sample(value: Any) -> dict[str, Any] | None:
         return None
     model = value.get("model")
     kind = value.get("kind")
+    loaded = value.get("loaded_model")
     sample = {"phase": phase,
+              "loaded_model": loaded if isinstance(loaded, str) and loaded in CATALOG else None,
               "model": model if isinstance(model, str) and model in CATALOG else None,
               "kind": kind if kind in ("inference", "self-test", "install", "test", "load", "unload", "delete") else None}
     for key, limit in (("cpu", 100), ("container_cpu", 100),

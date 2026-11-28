@@ -131,6 +131,10 @@ def active_slot_counter(slots: Any) -> tuple[int, int] | None:
         return None
     slot = active[0]
     next_token = slot.get("next_token")
+    # The pinned llama.cpp server serializes next_token as a singleton array.
+    # Older builds/documentation use an object. Reject ambiguous arrays.
+    if isinstance(next_token, list):
+        next_token = next_token[0] if len(next_token) == 1 else None
     task = slot.get("id_task")
     count = next_token.get("n_decoded") if isinstance(next_token, dict) else None
     if type(task) is not int or task < 0 or type(count) is not int or not 0 <= count <= 10**9:

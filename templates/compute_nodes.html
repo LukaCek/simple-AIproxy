@@ -3,14 +3,15 @@
 <section class="space-y-6">
   <div class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <div><h2 class="text-xl font-semibold">Worker dashboard</h2>
+      <div><h2 class="text-xl font-semibold">Worker dashboard <span class="text-sm font-normal text-slate-500">· Live</span></h2>
       <p id="live-status" role="status" class="mt-1 text-xs text-slate-500">Waiting for telemetry…</p></div>
       <div class="flex gap-2"><button id="live-toggle" type="button" class="rounded-lg border px-3 py-2 text-sm" aria-pressed="true">Pause live</button>
       <button id="live-refresh" type="button" class="rounded-lg border px-3 py-2 text-sm">Refresh now</button></div>
     </div>
     <div id="live-totals" class="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4"></div>
     <div id="live-workers" class="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3"></div>
-    <p class="mt-3 text-xs text-slate-500">Refresh every 5 seconds; worker telemetry may arrive less frequently. Speeds are last measured benchmarks, not live token rates.</p>
+    <p id="live-runtime-status" role="status" class="mt-2 text-xs text-slate-500">Connecting to live telemetry…</p>
+    <p class="mt-3 text-xs text-slate-500">Runtime updates about every second. Live TPS is measured from decoded tokens; benchmark speed is shown separately. Older workers show basic telemetry only.</p>
     <a href="#worker-details" class="mt-3 inline-block text-sm underline">Worker settings and diagnostics</a>
   </div>
 
@@ -84,7 +85,7 @@
   <div id="notice" role="status" class="hidden rounded-lg border p-3 text-sm"></div>
   <div id="worker-details" class="grid grid-cols-1 gap-4 lg:grid-cols-2">
   {% for node in nodes %}
-    <article data-node-id="{{ node.id }}" class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+    <article id="worker-{{ node.id }}" data-node-id="{{ node.id }}" class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
       <div class="flex items-center justify-between gap-2">
         <h3 class="text-lg font-semibold">{{ node.name }}</h3>
         <span data-node-online class="rounded-full px-3 py-1 text-xs {{ 'bg-green-100 text-green-800' if node.online else 'bg-slate-100 text-slate-700' }}">{{ 'Online' if node.online else 'Offline' }}</span>
@@ -398,6 +399,8 @@ function refreshConnectionHealth(node, card) {
 }
 // Refresh only the live parts of node cards; never reset the admin form.
 let liveEnabled = true;
+let baseNodes = [], runtimeNodes = null, runtimeFetchedAt = 0, runtimeRefreshing = false;
+const histories = new Map();
 function liveElement(tag, cls, value) {
   const el = document.createElement(tag);
   el.className = cls;
@@ -410,10 +413,17 @@ function renderLiveWorkers(nodes) {
   const grid = document.getElementById("live-workers");
   totals.replaceChildren();
   grid.replaceChildren();
-  const fresh = n => n.online && n.last_seen > 0 && now-n.last_seen <= 45;
-  const busy = n => fresh(n) && (n.models?.busy || n.models?.running_tasks > 0);
-  for(const [label,value] of [["Registered",nodes.length],["Online",nodes.filter(n=>n.online).length],
-    ["Running",nodes.filter(busy).length],["Ready",nodes.filter(n=>fresh(n)&&n.models?.ready).length]]) {
+  const runtimeFresh = runtimeNodes !== null && Date.now()-runtimeFetchedAt <= 4000;
+  const online = n => runtimeFresh ? Object.hasOwn(runtimeNodes,n.id) : n.online;
+  const entry = n => runtimeFresh && online(n) ? runtimeNodes[n.id] : null;
+  const sample = n => entry(n)?.sample || null;
+  const fresh = n => online(n) && n.last_seen > 0 && now-n.last_seen <= 45;
+  const busy = n => sample(n) ? !["idle","starting","connecting","disconnected"].includes(sample(n).phase) :
+    fresh(n) && (n.models?.busy || n.models?.running_tasks > 0);
+  nodes = [...nodes].sort((a,b)=>Number(busy(b))-Number(busy(a)));
+  for(const id of histories.keys()) if(!nodes.some(n=>n.id===id)) histories.delete(id);
+  for(const [label,value] of [["Registered",nodes.length],["Online",nodes.filter(online).length],
+    ["Active",nodes.filter(busy).length],["Ready",nodes.filter(n=>fresh(n)&&n.models?.ready).length]]) {
     const tile = liveElement("div","rounded-xl bg-slate-50 p-3");
     tile.append(liveElement("p","text-xs text-slate-500",label),liveElement("p","text-2xl font-semibold",String(value)));
     totals.append(tile);
@@ -422,29 +432,78 @@ function renderLiveWorkers(nodes) {
     const m=n.models||{}, h=n.hardware||{}, caps=m.capabilities||{};
     const testing=Object.entries(caps).filter(([_,v])=>v.status==="testing").map(([k])=>k);
     const errors=Object.values(caps).filter(v=>v.status==="error").length;
-    const state=n.revoked?"Revoked":!n.online?"Offline":!fresh(n)?"Stale telemetry":busy(n)?"Running inference":testing.length?"Testing models":m.ready?"Ready / idle":errors?"Model errors":"Not ready";
+    const live = sample(n), e = entry(n);
+    const phases = {"checking disk / downloading":"Downloading / checking disk","loading into RAM":"Loading into RAM",
+      "preparing inference":"Preparing inference","generating":"Generating response","benchmarking":"Benchmarking",
+      "unloading":"Unloading model","command":"Running command","idle":"Idle","starting":"Starting",
+      "connecting":"Connecting","disconnected":"Disconnected"};
+    const state=n.revoked?"Revoked":!online(n)?"Offline":live ?
+      (live.phase==="idle" ? (m.ready?"Ready / idle":errors?"Model errors":"Idle / not ready") : phases[live.phase]||"Active")
+      :!fresh(n)?"Stale telemetry":testing.length?"Testing models":busy(n)?"Busy (basic telemetry)":m.ready?"Ready / idle":errors?"Model errors":"Not ready";
     const card=liveElement("article","rounded-xl border border-slate-200 p-4 space-y-2");
     card.append(liveElement("h3","font-semibold break-words",n.name),
       liveElement("p","text-sm font-medium "+(busy(n)?"text-blue-700":fresh(n)&&m.ready?"text-green-700":"text-amber-700"),state),
-      liveElement("p","text-xs break-words text-slate-600","Loaded model: "+(m.active||"none")),
+      liveElement("p","text-sm break-words text-slate-800","Model: "+(live?.model||m.active||"none")),
       liveElement("p","text-xs text-slate-600","Active slots: "+(fresh(n)?String(m.running_tasks??0):"unknown")+" · Model errors: "+errors));
     if(testing.length && fresh(n)) card.append(liveElement("p","text-xs break-words","Testing: "+testing.join(", ")));
-    function meter(label,used,limit) {
+    function meter(label,used,limit,unit="GiB") {
       if(!Number.isFinite(used)||!Number.isFinite(limit)||limit<=0||used<0) {
         card.append(liveElement("p","text-xs text-slate-500",label+": unavailable"));return;
       }
       const percent=Math.max(0,Math.min(100,used/limit*100));
-      card.append(liveElement("p","text-xs text-slate-600",label+": "+(used/1073741824).toFixed(1)+" / "+(limit/1073741824).toFixed(1)+" GiB"));
+      const value = unit==="%" ? used.toFixed(0)+"%" : (used/1073741824).toFixed(2)+" / "+(limit/1073741824).toFixed(2)+" GiB";
+      card.append(liveElement("p","text-xs text-slate-700 font-medium",label+": "+value));
       const bar=liveElement("div","h-2 rounded-full bg-slate-100 overflow-hidden");
       const fill=liveElement("div","h-full bg-slate-500 rounded-full");
-      fill.style.width=percent+"%";bar.append(fill);card.append(bar);
+      fill.style.width=percent+"%"; if(percent>=90) fill.classList.add("bg-amber-500"); bar.append(fill);card.append(bar);
     }
-    meter("RAM limit minus available (estimate)",h.memory_limit_bytes-h.memory_available_bytes,h.memory_limit_bytes);
-    meter("Model storage",m.disk_used_bytes,m.disk_limit_bytes);
+    if(live) {
+      const metrics=liveElement("div","grid grid-cols-2 gap-2 rounded-lg bg-slate-50 p-3");
+      for(const [label,value] of [
+        ["Live generation",Number.isFinite(live.generation_tps)?live.generation_tps.toFixed(1)+" tok/s":"—"],
+        ["Decoded tokens",Number.isFinite(live.decoded_tokens)?String(live.decoded_tokens):"—"],
+        ["Task duration",Number.isFinite(live.elapsed_seconds)&&live.phase!=="idle"?Math.floor(live.elapsed_seconds/60)+"m "+Math.floor(live.elapsed_seconds%60)+"s":"—"],
+        ["llama.cpp RSS",Number.isFinite(live.llama_rss)?(live.llama_rss/1073741824).toFixed(2)+" GiB":"—"]]) {
+        const tile=liveElement("div","min-w-0");
+        tile.append(liveElement("p","text-xs text-slate-500",label),liveElement("p","text-base font-semibold tabular-nums break-words",value));
+        metrics.append(tile);
+      }
+      card.append(metrics);
+      meter("Inference CPU",live.cpu,100,"%");
+      meter("Container CPU",live.container_cpu,100,"%");
+      meter("Container RAM (incl. cache)",live.ram_used,live.ram_limit);
+      let hist=histories.get(n.id);
+      if(!hist||hist.session!==e.session) {hist={session:e.session,last:0,points:[]};histories.set(n.id,hist);}
+      if(hist.last!==e.sequence) {
+        hist.last=e.sequence;
+        hist.points.push({at:Date.now(),cpu:live.cpu,ram:Number.isFinite(live.ram_used)&&live.ram_limit>0?live.ram_used/live.ram_limit*100:null});
+      }
+      hist.points=hist.points.filter(p=>Date.now()-p.at<=60000).slice(-60);
+      for(const [label,key,color] of [["CPU history · 60s","cpu","bg-blue-500"],["RAM history · 60s","ram","bg-violet-500"]]) {
+        card.append(liveElement("p","text-xs text-slate-500",label));
+        const chart=liveElement("div","flex items-end gap-px h-8 bg-slate-50 rounded overflow-hidden");
+        chart.setAttribute("aria-label",label+" (percent)");
+        for(const point of hist.points) {
+          const val=point[key];
+          const bar=liveElement("span","flex-1 "+(Number.isFinite(val)?color:"bg-slate-200"));
+          bar.style.height=(Number.isFinite(val)?Math.max(2,Math.min(100,val)):2)+"%";
+          bar.title=Number.isFinite(val)?val.toFixed(1)+"%":"No sample";
+          chart.append(bar);
+        }
+        card.append(chart);
+      }
+    } else {
+      histories.delete(n.id);
+      card.append(liveElement("p","text-xs text-amber-700",online(n)?"Live runtime unavailable · basic telemetry only":"Offline · last known basic telemetry"));
+      if(fresh(n)) meter("RAM estimate",h.memory_limit_bytes-h.memory_available_bytes,h.memory_limit_bytes);
+    }
+    if(fresh(n)) meter("Model storage",m.disk_used_bytes,m.disk_limit_bytes);
     const speed=caps[m.active]?.benchmark?.generation_tps;
     card.append(liveElement("p","text-xs text-slate-600","Benchmark: "+(Number.isFinite(speed)?speed+" tok/s":"unavailable")),
       liveElement("p","text-xs text-slate-600","WSS RTT: "+(fresh(n)&&Number.isFinite(m.network?.ping_rtt_ms)?m.network.ping_rtt_ms+" ms":"unknown")),
       liveElement("p","text-xs text-slate-500","Last telemetry: "+(n.last_seen?displayUpdateTime(n.last_seen):"never")));
+    const details=liveElement("a","text-xs underline text-slate-600","Worker details");
+    details.href="#worker-"+encodeURIComponent(n.id);card.append(details);
     grid.append(card);
   }
   if(!nodes.length) grid.append(liveElement("p","text-sm text-slate-500","No workers registered."));
@@ -454,10 +513,28 @@ document.getElementById("live-toggle").onclick = () => {
   const button=document.getElementById("live-toggle");
   button.textContent=liveEnabled?"Pause live":"Resume live";
   button.setAttribute("aria-pressed",String(liveEnabled));
-  if(liveEnabled) refreshNodeStatuses();
+  if(liveEnabled) { refreshNodeStatuses(); refreshRuntime(); }
   else document.getElementById("live-status").textContent="Paused — values are last known.";
 };
-document.getElementById("live-refresh").onclick = () => refreshNodeStatuses(true);
+document.getElementById("live-refresh").onclick = () => {refreshNodeStatuses(true);refreshRuntime(true);};
+async function refreshRuntime(force=false) {
+  if(runtimeRefreshing || document.hidden || (!liveEnabled&&!force)) return;
+  runtimeRefreshing=true;
+  const status=document.getElementById("live-runtime-status");
+  try {
+    const response=await fetch("/admin/api/compute/live",{cache:"no-store",signal:AbortSignal.timeout(2500)});
+    if(!response.ok) throw new Error("Live runtime unavailable");
+    const body=await response.json();
+    runtimeNodes=body.nodes||{};runtimeFetchedAt=Date.now();
+    const count=Object.values(runtimeNodes).filter(Boolean).length;
+    status.textContent=(liveEnabled?"Live runtime: ":"Paused · last refresh: ")+count+" worker(s) reporting · "+new Date().toLocaleTimeString();
+  } catch(err) {
+    runtimeNodes=null;status.textContent="Live runtime unavailable · basic telemetry only";
+  } finally {
+    runtimeRefreshing=false;
+    renderLiveWorkers(baseNodes);
+  }
+}
 
 let refreshingNodes = false;
 async function refreshNodeStatuses(force = false) {
@@ -467,7 +544,8 @@ async function refreshNodeStatuses(force = false) {
     const response = await fetch("/admin/api/compute/nodes", {cache: "no-store"});
     if(!response.ok) throw new Error("Worker telemetry unavailable");
     const body = await response.json();
-    renderLiveWorkers(body.nodes || []);
+    baseNodes=body.nodes||[];
+    renderLiveWorkers(baseNodes);
     document.getElementById("live-status").textContent=(liveEnabled?"Live · ":"Paused · ")+"Last refreshed "+new Date().toLocaleTimeString();
     for(const node of body.nodes || []) {
       const card = Array.from(document.querySelectorAll("[data-node-id]"))
@@ -570,5 +648,8 @@ refreshComputeEvents();
 refreshNodeStatuses();
 setInterval(refreshComputeEvents, 10000);
 setInterval(refreshNodeStatuses, 5000);
+refreshRuntime();
+setInterval(refreshRuntime, 1000);
+document.addEventListener("visibilitychange",()=>{if(!document.hidden&&liveEnabled){refreshNodeStatuses();refreshRuntime();}});
 </script>
 {% endblock %}

@@ -640,3 +640,19 @@ def test_failed_heartbeat_forces_reconnect_with_safe_diagnostic(tmp_path, monkey
     assert next(item[1] for item in seen if item[0] == "connect")["ping_timeout"] == 90
     assert any(item["code"] == "heartbeat_failed" for item in worker._diag_pending)
     assert "SECRET_PRIVATE_MESSAGE" not in worker._diag_path.read_text()
+
+
+
+def test_live_slot_counters_are_exact_and_task_scoped():
+    from compute_worker_snapshot import active_slot_counter, token_rate
+    slots = [{"id_task": 7, "is_processing": True,
+              "next_token": {"n_decoded": 21}, "prompt": "must not be returned"}]
+    assert active_slot_counter(slots) == (7, 21)
+    assert active_slot_counter([{"id_task": 7, "is_processing": False,
+                                 "next_token": {"n_decoded": 21}}]) is None
+    assert active_slot_counter([{"id_task": 7, "is_processing": True,
+                                 "next_token": {"n_decoded": True}}]) is None
+    assert token_rate((7, 21, 1.0), (7, 31, 2.0)) == 10.0
+    assert token_rate((7, 21, 1.0), (8, 31, 2.0)) is None
+    assert token_rate((7, 21, 1.0), (7, 1, 2.0)) is None
+    assert token_rate((7, 0, 1.0), (7, 0, 2.0)) is None

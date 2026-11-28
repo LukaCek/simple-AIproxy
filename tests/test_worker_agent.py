@@ -648,6 +648,19 @@ def test_live_slot_counters_are_exact_and_task_scoped():
     slots = [{"id_task": 7, "is_processing": True,
               "next_token": {"n_decoded": 21}, "prompt": "must not be returned"}]
     assert active_slot_counter(slots) == (7, 21)
+    # Actual pinned server wire format (server-context.cpp, slot.to_json).
+    slots[0]["next_token"] = [{"has_next_token": True, "has_new_line": False,
+                              "n_remain": -1, "n_decoded": 21}]
+    first = active_slot_counter(slots)
+    assert first == (7, 21)
+    slots[0]["next_token"][0]["n_decoded"] = 31
+    second = active_slot_counter(slots)
+    assert second == (7, 31)
+    assert token_rate((*first, 1.0), (*second, 2.0)) == 10.0
+    for invalid in ([], [None], [{"n_decoded": True}],
+                    [{"n_decoded": 31}, {"n_decoded": 32}]):
+        slots[0]["next_token"] = invalid
+        assert active_slot_counter(slots) is None
     assert active_slot_counter([{"id_task": 7, "is_processing": False,
                                  "next_token": {"n_decoded": 21}}]) is None
     assert active_slot_counter([{"id_task": 7, "is_processing": True,

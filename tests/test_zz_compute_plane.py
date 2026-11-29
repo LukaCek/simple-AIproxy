@@ -977,6 +977,8 @@ def test_inference_audit_outcomes_cleanup_and_stream_latency(tmp_path, monkeypat
         conn = plane.NodeConnection(ws=sock,node_id=node)
         monkeypatch.setitem(plane._connections,node,conn)
         async def run():
+            # A regression must fail quickly, not wait an hour for production timeout.
+            monkeypatch.setattr(plane, "_INFERENCE_TIMEOUT", 1)
             async def prepare(stream=True):
                 return await plane.forward(candidate,{"stream":stream,"aiproxy_visibility":"public"})
             response = await prepare()
@@ -1002,7 +1004,8 @@ def test_inference_audit_outcomes_cleanup_and_stream_latency(tmp_path, monkeypat
             assert conn.pending
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
-                await task
+                async with asyncio.timeout(2):
+                    await task
             monkeypatch.setattr(plane,"_INFERENCE_TIMEOUT",.01)
             response = await prepare()
             with pytest.raises(plane.ComputeInferenceError, match="timeout"):
@@ -1060,3 +1063,23 @@ def test_audit_storage_failure_does_not_change_inference_cleanup(tmp_path, monke
         assert result.status_code == 200
         assert not conn.pending and node not in plane._reservations
         assert plane._audit_write_failures == 2
+
+
+
+def test_pending_item_preserves_external_cancellation(monkeypatch):
+    import asyncio
+    import pytest
+    import compute_plane as plane
+
+    async def run():
+        conn = plane.NodeConnection(ws=None, node_id="a"*32)
+        q = asyncio.Queue()
+        task = asyncio.create_task(plane._pending_item(conn, q, 1))
+        await asyncio.sleep(0)
+        # Queue becomes readable in the same event-loop turn as cancellation.
+        q.put_nowait({"type": "end", "status": 200})
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            async with asyncio.timeout(2):
+                await task
+    asyncio.run(run())

@@ -665,7 +665,11 @@ def _disconnect_pending(conn: NodeConnection) -> None:
 async def _pending_item(conn: NodeConnection, queue: asyncio.Queue, timeout: float):
     if conn.closed and queue.empty():
         return _TRANSPORT_LOST
-    return await asyncio.wait_for(queue.get(), timeout=timeout)
+    # Python 3.11 wait_for can swallow external cancellation when the
+    # awaited child finishes in the same event-loop turn. Keep the await
+    # in the caller task and distinguish its deadline from cancellation.
+    async with asyncio.timeout(timeout):
+        return await queue.get()
 
 
 def _forget_pending(conn: NodeConnection, request_id: str, queue: asyncio.Queue) -> None:
@@ -856,8 +860,9 @@ async def _stream(node_id: str, model: str, payload: dict[str, Any], *,
         # From the moment send is attempted, absence of acknowledgement does
         # not prove non-execution. Do not retry on another endpoint.
         attempt.begin()
-        await asyncio.wait_for(conn.send({"type": "run", "id": request_id,
-                                          "model": model, "payload": payload}), timeout=15)
+        async with asyncio.timeout(15):
+            await conn.send({"type": "run", "id": request_id,
+                             "model": model, "payload": payload})
         while True:
             try:
                 item = await _pending_item(conn, queue, _INFERENCE_TIMEOUT)
@@ -894,7 +899,8 @@ async def _stream(node_id: str, model: str, payload: dict[str, Any], *,
             # Shield bounded cleanup, not inference itself.
             with CancelScope(shield=True):
                 try:
-                    await asyncio.wait_for(conn.send({"type": "cancel", "id": request_id}), 2)
+                    async with asyncio.timeout(2):
+                        await conn.send({"type": "cancel", "id": request_id})
                 except Exception:
                     pass
 
@@ -1443,7 +1449,8 @@ async def compute_ws(ws: WebSocket):
                 pending = conn.pending.get(str(message.get("id") or ""))
                 if pending:
                     try:
-                        await asyncio.wait_for(pending.put(message), timeout=30)
+                        async with asyncio.timeout(30):
+                            await pending.put(message)
                     except asyncio.TimeoutError:
                         if conn.pending.get(str(message.get("id") or "")) is pending:
                             disconnect_reason = "backpressure_timeout"

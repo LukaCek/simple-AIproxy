@@ -44,8 +44,16 @@ on:
       - "worker/**"
       - "compute_catalog.py"
       - "compute_hf_catalog.py"
-      - "tests/test_compute_dynamic_catalog.py"
+      - "compute_worker_snapshot.py"
+      - "compute_worker_diagnostics.py"
+      - "compute_worker_storage.py"
       - "compute_plane.py"
+      - "tests/test_compute_dynamic_catalog.py"
+      - "tests/test_worker_agent.py"
+      - "tests/test_compute_worker_tui.py"
+      - "tests/test_compute_worker_diagnostics.py"
+      - "tests/test_compute_worker_storage.py"
+      - ".dockerignore"
       - ".github/workflows/compute-worker.yml"
   workflow_dispatch:
 

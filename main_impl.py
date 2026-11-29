@@ -1693,7 +1693,7 @@ async def test_compute_playground_model(target: str, model: str, prompt: str,
         raise HTTPException(400, "CPU compute models in this catalog do not support images")
     if visibility not in ("private", "public"):
         raise HTTPException(400, "Invalid compute prompt visibility")
-    from compute_plane import endpoints as compute_endpoints, automatic_endpoints, forward
+    from compute_plane import endpoints as compute_endpoints, automatic_endpoints, forward, ComputeInferenceError
     from compute_scheduler import order_candidates
 
     payload = {"model": model, "stream": False, "think": False, "max_tokens": 128,
@@ -1717,6 +1717,8 @@ async def test_compute_playground_model(target: str, model: str, prompt: str,
             return {"success": True, "provider": node["name"],
                     "status_code": response.status_code, "response": output,
                     "assistant_text": result, "target_type": "compute"}
+        except ComputeInferenceError as exc:
+            raise HTTPException(exc.status_code, str(exc)) from exc
         except HTTPException as exc:
             failures.append(str(exc.detail))
             if exc.status_code not in (502, 503, 504):
@@ -2679,6 +2681,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
     if not requested_model:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing model in request payload")
     from compute_scheduler import order_candidates
+    from compute_plane import ComputeInferenceError
     if requested_model == "local/auto":
         from compute_plane import automatic_endpoints
         try:
@@ -2802,12 +2805,49 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
             continue
 
         number, attempt_started_at, attempt_started_monotonic = begin_attempt()
+        compute_returned = False
         try:
             await ensure_provider_token(endpoint)
             api_mode = str(endpoint.get("api_mode", "openai_chat_completions"))
             if api_mode == "compute_worker":
                 from compute_plane import forward as compute_forward
-                output = await compute_forward(endpoint, dict(provider_payload))
+                output = await compute_forward(endpoint, dict(provider_payload), request_id=request_id)
+                compute_returned = True
+                if isinstance(output, StreamingResponse):
+                    original_iterator = output.body_iterator
+                    async def metered_local_stream():
+                        first_at = None
+                        stream_outcome = "cancelled"
+                        error = None
+                        try:
+                            async for part in original_iterator:
+                                if part and first_at is None:
+                                    first_at = datetime.utcnow().isoformat()
+                                yield part
+                            stream_outcome = "completed"
+                        except Exception:
+                            stream_outcome = "interrupted"
+                            error = "Compute stream interrupted"
+                            raise
+                        finally:
+                            from anyio import CancelScope
+                            with CancelScope(shield=True):
+                                close = getattr(original_iterator, "aclose", None)
+                                if close is not None:
+                                    await close()
+                            if stream_outcome == "cancelled":
+                                error = "Compute stream cancelled"
+                            action = {"completed": "success", "interrupted": "stream_error",
+                                      "cancelled": "stream_cancelled"}[stream_outcome]
+                            record_attempt(number, provider_name, provider_model, 200, action,
+                                           error, attempt_started_at, attempt_started_monotonic)
+                            ended_at, first_ms, total_ms = timing(first_at)
+                            insert_log(api_key_value, api_key_name, requested_model, requested_model,
+                                       provider_name, provider_model, 200, started_at, first_at, ended_at,
+                                       first_ms, total_ms, prompt_text, None, error,
+                                       request_id=request_id, stream_outcome=stream_outcome)
+                    output.body_iterator = metered_local_stream()
+                    return output
                 # Keep Compute completions consistent with other providers:
                 # request logs include the visible assistant text, not only
                 # status and prompt. Worker response size is already bounded.
@@ -2968,13 +3008,28 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
             ended_at, first_ms, total_ms = timing(first_response_at)
             insert_log(api_key_value, api_key_name, requested_model, requested_model, provider_name, provider_model, response.status_code, started_at, first_response_at, ended_at, first_ms, total_ms, prompt_text, None, error_msg, request_id=request_id)
             return Response(content, status_code=response.status_code, media_type=content_type)
+        except ComputeInferenceError as exc:
+            # A local worker may already have executed; do not automatically
+            # run the same request on another worker or external provider.
+            error_msg = str(exc)
+            record_attempt(number, provider_name, provider_model, exc.status_code,
+                           "compute_no_retry", error_msg, attempt_started_at, attempt_started_monotonic)
+            ended_at, first_ms, total_ms = timing()
+            insert_log(api_key_value, api_key_name, requested_model, requested_model,
+                       provider_name, provider_model, exc.status_code, started_at, None,
+                       ended_at, first_ms, total_ms, prompt_text, None, error_msg, request_id=request_id)
+            raise HTTPException(exc.status_code, error_msg) from exc
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            if compute_returned:
+                raise HTTPException(502, "Compute result processing failed; not retried") from exc
             error_msg = f"{provider_name} failed: {format_provider_exception(exc)}"
             set_provider_cooldown(endpoint, PROVIDER_TIMEOUT_COOLDOWN_SECONDS)
             record_attempt(number, provider_name, provider_model, 502, "fallback_exception", error_msg, attempt_started_at, attempt_started_monotonic)
             last_error = error_msg
             continue
         except Exception as exc:
+            if compute_returned:
+                raise HTTPException(502, "Compute result processing failed; not retried") from exc
             error_msg = f"{provider_name} unexpected error: {exc}"
             record_attempt(number, provider_name, provider_model, 502, "fallback_exception", error_msg, attempt_started_at, attempt_started_monotonic)
             last_error = error_msg

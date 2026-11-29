@@ -6,11 +6,13 @@ from contextlib import contextmanager
 import base64
 import hashlib
 import json
+import logging
 import math
 import os
 import re
 
 import httpx
+from anyio import CancelScope
 import secrets
 import sqlite3
 import threading
@@ -264,6 +266,19 @@ def _setup() -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_compute_events_node
             ON ComputeEvents(node_id, id DESC);
+        CREATE TABLE IF NOT EXISTS ComputeInferenceAttempts (
+            id TEXT PRIMARY KEY, request_id TEXT NOT NULL,
+            node_id TEXT NOT NULL, model TEXT NOT NULL,
+            started_at REAL NOT NULL, finished_at REAL,
+            outcome TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
+            first_byte_ms REAL, first_output_ms REAL, elapsed_ms REAL
+        );
+        CREATE INDEX IF NOT EXISTS idx_compute_inference_started
+            ON ComputeInferenceAttempts(started_at);
+        CREATE INDEX IF NOT EXISTS idx_compute_inference_node
+            ON ComputeInferenceAttempts(node_id, started_at);
+        CREATE INDEX IF NOT EXISTS idx_compute_inference_request
+            ON ComputeInferenceAttempts(request_id);
         """)
         # Preserve the worker's original timestamp separately from proxy receipt.
         # Old rows remain unknown rather than falsely being labelled as real-time.
@@ -619,10 +634,45 @@ class NodeConnection:
     runtime_sample: dict[str, Any] | None = None
     runtime_received_at: float = 0.0
     runtime_sequence: int = 0
+    closed: bool = False
 
     async def send(self, message: dict[str, Any]) -> None:
         async with self.write_lock:
             await self.ws.send_json(message)
+
+
+class ComputeInferenceError(RuntimeError):
+    """A dispatch may have executed. Never automatically try another provider."""
+    def __init__(self, outcome: str, reason: str, status_code: int = 502):
+        self.outcome, self.reason, self.status_code = outcome, reason, status_code
+        super().__init__("Compute inference " + reason.replace("_", " "))
+
+
+# Private internal marker, not a worker-authored wire message.
+_TRANSPORT_LOST = object()
+
+
+def _disconnect_pending(conn: NodeConnection) -> None:
+    conn.closed = True
+    for queue in list(conn.pending.values()):
+        try:
+            queue.put_nowait(_TRANSPORT_LOST)
+        except asyncio.QueueFull:
+            # Once buffered chunks are consumed, _pending_item observes closed.
+            pass
+
+
+async def _pending_item(conn: NodeConnection, queue: asyncio.Queue, timeout: float):
+    if conn.closed and queue.empty():
+        return _TRANSPORT_LOST
+    return await asyncio.wait_for(queue.get(), timeout=timeout)
+
+
+def _forget_pending(conn: NodeConnection, request_id: str, queue: asyncio.Queue) -> None:
+    conn.pending.pop(request_id, None)
+    # Unblock a receiver awaiting put() if a consumer stopped mid-stream.
+    while not queue.empty():
+        queue.get_nowait()
 
 
 async def _close_replaced_connection(old: "NodeConnection") -> None:
@@ -639,6 +689,7 @@ async def _activate_connection(conn: "NodeConnection") -> None:
         old = _connections.get(conn.node_id)
         _connections[conn.node_id] = conn
     if old and old is not conn:
+        _disconnect_pending(old)
         elapsed = max(0, min(int(time.monotonic() - old.connected_at), 30 * 86400))
         gap = max(0, min(int(time.monotonic() - old.last_telemetry_at), 3600))
         _event(conn.node_id, "connection_replaced",
@@ -660,20 +711,132 @@ async def _dispatch(node_id: str, message: dict[str, Any], *, timeout: float = 9
         await conn.send(message)
         while True:
             try:
-                item = await asyncio.wait_for(queue.get(), timeout=timeout)
+                item = await _pending_item(conn, queue, timeout)
             except asyncio.TimeoutError as exc:
                 raise RuntimeError("Worker timed out") from exc
+            if item is _TRANSPORT_LOST:
+                raise RuntimeError("Worker disconnected")
             if item.get("type") == "error":
                 raise RuntimeError(str(item.get("error", "Worker error"))[:500])
             if item.get("type") in ("result", "end"):
                 return item
     finally:
-        conn.pending.pop(request_id, None)
+        _forget_pending(conn, request_id, queue)
 
 
-async def _stream(node_id: str, model: str, payload: dict[str, Any], *, visibility: str = "private"):
-    # StreamingResponse bodies run after forward() returns. Check again before
-    # sending any prompt, not only when preparing the HTTP response.
+_active_inference_attempts: set[str] = set()
+_audit_write_failures = 0
+_INFERENCE_TIMEOUT = 3600
+
+
+def _write_inference_audit(sql: str, args: tuple, *, prune: bool = False) -> None:
+    """Best-effort metadata only. Never let a failed audit write break inference."""
+    global _audit_write_failures
+    try:
+        # Separate short timeout from the ordinary 15-second SQLite path.
+        with sqlite3.connect(str(core.DB_PATH), timeout=0.1) as db:
+            db.execute(sql, args)
+            if prune:
+                db.execute("DELETE FROM ComputeInferenceAttempts WHERE started_at < ?",
+                           (time.time() - 30 * 86400,))
+    except sqlite3.Error:
+        _audit_write_failures += 1
+        logging.getLogger(__name__).warning("Compute inference audit write failed")
+
+
+class _InferenceAttempt:
+    def __init__(self, node_id: str, model: str, request_id: str | None, streaming: bool):
+        self.id = uuid.uuid4().hex
+        self.request_id = (request_id if isinstance(request_id, str)
+                           and re.fullmatch(r"[0-9a-f]{32}", request_id) else self.id)
+        self.node_id = node_id
+        self.model = model
+        self.streaming = streaming
+        self.started = None
+        self.first_byte_ms = None
+        self.first_output_ms = None
+        self.sse_buffer = b""
+        self.sse_skip_line = False
+        self.saw_done = False
+
+    def begin(self):
+        self.started = time.monotonic()
+        _active_inference_attempts.add(self.id)
+        _write_inference_audit(
+            "INSERT INTO ComputeInferenceAttempts "
+            "(id,request_id,node_id,model,started_at,outcome) "
+            "SELECT ?,?,?,?,?, 'running' WHERE EXISTS "
+            "(SELECT 1 FROM ComputeNodes WHERE id=?)",
+            (self.id, self.request_id, self.node_id, self.model, time.time(), self.node_id),
+            prune=True)
+
+    def observe(self, chunk: bytes):
+        if not chunk:
+            return
+        elapsed = (time.monotonic() - self.started) * 1000
+        if self.first_byte_ms is None:
+            self.first_byte_ms = elapsed
+        if not self.streaming:
+            return
+        # Only measure the first actual output delta; role-only / usage frames
+        # are not tokens. Keep at most one bounded line in transient memory.
+        parts = chunk.split(b"\n")
+        for index, part in enumerate(parts):
+            complete = index < len(parts) - 1
+            if not self.sse_skip_line:
+                if len(self.sse_buffer) + len(part) > 256 * 1024:
+                    self.sse_buffer = b""
+                    self.sse_skip_line = True
+                else:
+                    self.sse_buffer += part
+            if not complete:
+                continue
+            line = self.sse_buffer.strip()
+            self.sse_buffer = b""
+            if self.sse_skip_line:
+                self.sse_skip_line = False
+                continue
+            if not line.startswith(b"data:"):
+                continue
+            data = line[5:].strip()
+            if data == b"[DONE]":
+                self.saw_done = True
+                continue
+            if self.first_output_ms is not None:
+                continue
+            try:
+                event = json.loads(data)
+                choices = event.get("choices", []) if isinstance(event, dict) else []
+                if not isinstance(choices, list):
+                    continue
+                for choice in choices:
+                    delta = choice.get("delta") if isinstance(choice, dict) else None
+                    if not isinstance(delta, dict):
+                        continue
+                    if any(isinstance(delta.get(k), str) and delta[k]
+                           for k in ("content", "reasoning_content", "reasoning")) or delta.get("tool_calls"):
+                        self.first_output_ms = elapsed
+                        break
+            except (ValueError, TypeError, UnicodeError):
+                pass
+
+    def finish(self, outcome: str, reason: str):
+        if self.started is None:
+            return
+        elapsed = (time.monotonic() - self.started) * 1000
+        _active_inference_attempts.discard(self.id)
+        self.sse_buffer = b""
+        _write_inference_audit(
+            "UPDATE ComputeInferenceAttempts SET finished_at=?,outcome=?,reason=?,"
+            "first_byte_ms=?,first_output_ms=?,elapsed_ms=? WHERE id=?",
+            (time.time(), outcome, reason, self.first_byte_ms,
+             self.first_output_ms, elapsed, self.id))
+        self.started = None
+
+
+async def _stream(node_id: str, model: str, payload: dict[str, Any], *,
+                  visibility: str = "private", attempt: _InferenceAttempt):
+    # Recheck privacy and policy immediately before dispatch, including SSE.
     current = _record(node_id)
     if not current or current["revoked"]:
         raise HTTPException(403, "Compute node has been revoked or removed")
@@ -683,36 +846,57 @@ async def _stream(node_id: str, model: str, payload: dict[str, Any], *, visibili
     if visibility == "private" and not bool(current["allow_private"]):
         raise HTTPException(403, "This compute node is not trusted for private requests")
     conn = _connections.get(node_id)
-    if conn is None:
-        raise RuntimeError("Node is offline")
-    request_id = uuid.uuid4().hex
+    if conn is None or conn.closed:
+        raise HTTPException(503, "Compute node is offline")
+    request_id = attempt.id
     queue: asyncio.Queue = asyncio.Queue(maxsize=64)
     conn.pending[request_id] = queue
+    terminal = False
     try:
-        await conn.send({"type": "run", "id": request_id, "model": model, "payload": payload})
+        # From the moment send is attempted, absence of acknowledgement does
+        # not prove non-execution. Do not retry on another endpoint.
+        attempt.begin()
+        await asyncio.wait_for(conn.send({"type": "run", "id": request_id,
+                                          "model": model, "payload": payload}), timeout=15)
         while True:
             try:
-                item = await asyncio.wait_for(queue.get(), timeout=3600)
+                item = await _pending_item(conn, queue, _INFERENCE_TIMEOUT)
             except asyncio.TimeoutError as exc:
-                raise RuntimeError("Inference timed out") from exc
+                raise ComputeInferenceError("uncertain", "timeout", 504) from exc
+            if item is _TRANSPORT_LOST:
+                raise ComputeInferenceError("uncertain", "transport_lost")
             if item.get("type") == "chunk":
-                data = base64.b64decode(item["body"], validate=True)
+                try:
+                    data = base64.b64decode(item["body"], validate=True)
+                except (ValueError, TypeError, KeyError) as exc:
+                    raise ComputeInferenceError("failed", "invalid_chunk") from exc
                 if len(data) > 65536:
-                    raise RuntimeError("Oversized worker chunk")
+                    raise ComputeInferenceError("failed", "oversized_chunk")
+                attempt.observe(data)
                 yield data
             elif item.get("type") == "end":
-                if int(item.get("status", 200)) != 200:
-                    raise RuntimeError("Inference failed")
+                terminal = True
+                if item.get("status") != 200:
+                    raise ComputeInferenceError("failed", "worker_end_error")
                 return
             elif item.get("type") == "error":
-                raise RuntimeError(str(item.get("error", "Worker error"))[:500])
+                terminal = True
+                # Untrusted text cannot prove the worker rejected before execution.
+                raise ComputeInferenceError("failed", "worker_error")
+    except (asyncio.CancelledError, GeneratorExit, ComputeInferenceError):
+        raise
+    except Exception as exc:
+        raise ComputeInferenceError("uncertain", "dispatch_or_transport_error") from exc
     finally:
-        conn.pending.pop(request_id, None)
-        if _connections.get(node_id) is conn:
-            try:
-                await conn.send({"type": "cancel", "id": request_id})
-            except Exception:
-                pass
+        _forget_pending(conn, request_id, queue)
+        if not terminal and not conn.closed and _connections.get(node_id) is conn:
+            # Starlette cancels streaming using an AnyIO cancellation scope.
+            # Shield bounded cleanup, not inference itself.
+            with CancelScope(shield=True):
+                try:
+                    await asyncio.wait_for(conn.send({"type": "cancel", "id": request_id}), 2)
+                except Exception:
+                    pass
 
 
 def model_recommendations(row: dict[str, Any]) -> dict[str, Any]:
@@ -901,14 +1085,38 @@ def prepare_worker_thinking(payload: dict[str, Any]) -> dict[str, Any]:
         )
     return body
 
-async def forward(endpoint: dict[str, Any], payload: dict[str, Any]) -> Response:
-    """Bridge OpenAI-compatible inference over the node's WSS."""
+class _ComputeStreamingResponse(StreamingResponse):
+    """Release a reservation even if ASGI fails before starting the iterator."""
+    def __init__(self, iterator, node_id: str, token: str):
+        self._worker_iterator = iterator
+        self._worker_node = node_id
+        self._worker_token = token
+        super().__init__(iterator, media_type="text/event-stream")
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with CancelScope(shield=True):
+                try:
+                    # Production metering may wrap the original iterator.
+                    close = getattr(self.body_iterator, "aclose", None)
+                    if close is not None:
+                        await close()
+                finally:
+                    try:
+                        await self._worker_iterator.aclose()
+                    finally:
+                        _release(self._worker_node, self._worker_token)
+
+
+async def forward(endpoint: dict[str, Any], payload: dict[str, Any], *,
+                  request_id: str | None = None) -> Response:
+    """Bridge OpenAI-compatible inference over WSS with one audit per attempt."""
     visibility = payload.pop("aiproxy_visibility", "private")
     if visibility not in ("private", "public"):
         raise HTTPException(400, "Invalid aiproxy_visibility")
     payload = prepare_worker_thinking(payload)
-    # Endpoint candidates are snapshots: re-check DB consent immediately
-    # before forwarding so an admin trust change/revocation takes effect.
     node_id = endpoint["node_id"]
     current = _record(node_id)
     if not current or current["revoked"]:
@@ -918,33 +1126,75 @@ async def forward(endpoint: dict[str, Any], payload: dict[str, Any]) -> Response
     token = await _reserve(node_id)
     if token is None:
         raise HTTPException(503, "Compute worker busy or disconnected")
-    if not payload.get("stream"):
+    conn = _connections.get(node_id)
+    if conn is None or conn.closed:
+        _release(node_id, token)
+        raise HTTPException(503, "Compute node is offline")
+    streaming = bool(payload.get("stream"))
+    attempt = _InferenceAttempt(node_id, endpoint["model"], request_id, streaming)
+    source = _stream(node_id, endpoint["model"], payload, visibility=visibility, attempt=attempt)
+
+    async def cleanup(outcome, reason):
+        with CancelScope(shield=True):
+            try:
+                await source.aclose()
+            finally:
+                _release(node_id, token)
+                attempt.finish(outcome, reason)
+
+    if not streaming:
+        outcome, reason = "uncertain", "unexpected_error"
         try:
             chunks: list[bytes] = []
             total = 0
-            async for chunk in _stream(node_id, endpoint["model"], payload, visibility=visibility):
+            async for chunk in source:
                 total += len(chunk)
                 if total > 8 * 1024 * 1024:
-                    raise HTTPException(413, "Worker response too large")
+                    raise ComputeInferenceError("failed", "response_too_large", 413)
                 chunks.append(chunk)
-            raw = b"".join(chunks)
             try:
-                parsed = json.loads(raw)
+                parsed = json.loads(b"".join(chunks))
             except (ValueError, UnicodeDecodeError) as exc:
-                raise HTTPException(502, "Invalid response from worker") from exc
-            return Response(content=json.dumps(parsed), media_type="application/json")
+                raise ComputeInferenceError("failed", "invalid_response") from exc
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("choices"), list):
+                raise ComputeInferenceError("failed", "invalid_response")
+            response = Response(content=json.dumps(parsed), media_type="application/json")
+            outcome, reason = "succeeded", "completed"
+            return response
+        except asyncio.CancelledError:
+            outcome, reason = "cancelled", "client_cancelled"
+            raise
+        except ComputeInferenceError as exc:
+            outcome, reason = exc.outcome, exc.reason
+            raise
+        except HTTPException:
+            # No dispatch yet (privacy, policy, offline). Safe to fall back.
+            raise
+        except Exception as exc:
+            if attempt.started is not None:
+                raise ComputeInferenceError("uncertain", "unexpected_error") from exc
+            raise
         finally:
-            _release(node_id, token)
+            await cleanup(outcome, reason)
 
     async def reserved_stream():
+        outcome, reason = "uncertain", "unexpected_error"
         try:
-            async for chunk in _stream(node_id, endpoint["model"], payload, visibility=visibility):
+            async for chunk in source:
                 yield chunk
+            if not attempt.saw_done:
+                raise ComputeInferenceError("failed", "missing_stream_done")
+            outcome, reason = "succeeded", "completed"
+        except (asyncio.CancelledError, GeneratorExit):
+            outcome, reason = "cancelled", "client_cancelled"
+            raise
+        except ComputeInferenceError as exc:
+            outcome, reason = exc.outcome, exc.reason
+            raise
         finally:
-            # Streaming owns the slot until the final byte or client disconnect.
-            _release(node_id, token)
+            await cleanup(outcome, reason)
 
-    return StreamingResponse(reserved_stream(), media_type="text/event-stream")
+    return _ComputeStreamingResponse(reserved_stream(), node_id, token)
 
 
 @router.get("/admin/compute-setup", response_class=HTMLResponse, dependencies=[Depends(core.verify_admin)])
@@ -1192,7 +1442,14 @@ async def compute_ws(ws: WebSocket):
             elif kind in ("chunk", "result", "end", "error"):
                 pending = conn.pending.get(str(message.get("id") or ""))
                 if pending:
-                    await pending.put(message)
+                    try:
+                        await asyncio.wait_for(pending.put(message), timeout=30)
+                    except asyncio.TimeoutError:
+                        if conn.pending.get(str(message.get("id") or "")) is pending:
+                            disconnect_reason = "backpressure_timeout"
+                            disconnect_code = 1013
+                            await ws.close(code=1013)
+                            break
     except WebSocketDisconnect as exc:
         disconnect_code = exc.code if type(exc.code) is int and 1000 <= exc.code <= 4999 else 0
         disconnect_reason = (
@@ -1210,11 +1467,7 @@ async def compute_ws(ws: WebSocket):
             pass
     finally:
         if conn:
-            for queue in conn.pending.values():
-                try:
-                    queue.put_nowait({"type": "error", "error": "Worker disconnected"})
-                except asyncio.QueueFull:
-                    pass
+            _disconnect_pending(conn)
             if _connections.get(conn.node_id) is conn:
                 _connections.pop(conn.node_id, None)
                 duration = max(0, min(int(time.monotonic() - conn.connected_at),
@@ -1283,6 +1536,45 @@ async def list_events(node_id: str = "", limit: int = Query(100, ge=1, le=200)):
         )} for row in rows]}
 
 
+@router.get("/admin/api/compute/inference-stats", dependencies=[Depends(core.verify_admin)])
+async def inference_stats(node_id: str = "", hours: int = Query(24, ge=1, le=168)):
+    """Attempt cohort by start time, separate from HTTP delivery receipts."""
+    _setup()
+    cutoff = time.time() - hours * 3600
+    with _db() as db:
+        rows = db.execute(
+            "SELECT outcome,COUNT(*) AS n,AVG(first_byte_ms) AS first_byte,"
+            "AVG(first_output_ms) AS first_output,AVG(elapsed_ms) AS elapsed,"
+            "COUNT(first_output_ms) AS output_samples "
+            "FROM ComputeInferenceAttempts WHERE started_at>=? "
+            "AND (?='' OR node_id=?) AND outcome!='running' GROUP BY outcome",
+            (cutoff, node_id, node_id)).fetchall()
+        running = db.execute(
+            "SELECT id FROM ComputeInferenceAttempts WHERE started_at>=? "
+            "AND (?='' OR node_id=?) AND outcome='running'",
+            (cutoff, node_id, node_id)).fetchall()
+        earliest = db.execute("SELECT MIN(started_at) FROM ComputeInferenceAttempts").fetchone()[0]
+    counts = {key: 0 for key in ("succeeded", "failed", "cancelled", "uncertain", "running")}
+    metrics = {}
+    for row in rows:
+        if row["outcome"] in counts:
+            counts[row["outcome"]] = row["n"]
+            if row["outcome"] == "succeeded":
+                metrics = {"avg_first_byte_ms": row["first_byte"],
+                           "avg_first_output_ms": row["first_output"],
+                           "avg_elapsed_ms": row["elapsed"],
+                           "first_output_samples": row["output_samples"]}
+    for row in running:
+        counts["running" if row["id"] in _active_inference_attempts else "uncertain"] += 1
+    finished = sum(counts[k] for k in ("succeeded", "failed", "cancelled", "uncertain"))
+    return {"counts": counts, "window_hours": hours, "total": finished + counts["running"],
+            "success_rate": counts["succeeded"] / finished if finished else None,
+            "metrics": metrics, "collection_start": earliest,
+            "audit_write_failures_since_start": _audit_write_failures,
+            "scope": "compute_attempts_started_in_window",
+            "note": "Orphaned attempts are uncertain. First output is measured at proxy, not an exact token clock or client delivery receipt."}
+
+
 @router.get("/admin/api/compute/nodes/{node_id}/recommendations", dependencies=[Depends(core.verify_admin)])
 async def node_recommendations(node_id: str):
     node = _record(node_id)
@@ -1337,6 +1629,7 @@ async def remove_node_permanently(node_id: str) -> dict[str, Any]:
             db.execute("DELETE FROM ComputeNodes WHERE id=?", (node_id,))
             db.execute("DELETE FROM ComputeOperations WHERE node_id=?", (node_id,))
             db.execute("DELETE FROM ComputeEvents WHERE node_id=?", (node_id,))
+            db.execute("DELETE FROM ComputeInferenceAttempts WHERE node_id=?", (node_id,))
         with _reservation_lock:
             _reservations.pop(node_id, None)
             _reservation_waiters.pop(node_id, None)

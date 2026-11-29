@@ -12,6 +12,15 @@
     <div id="live-totals" class="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4"></div>
     <div id="live-workers" class="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3"></div>
     <p id="live-runtime-status" role="status" class="mt-2 text-xs text-slate-500">Connecting to live telemetry…</p>
+    <div class="mt-4 border-t border-slate-200 pt-4">
+      <div class="flex flex-wrap justify-between items-center gap-2">
+        <h3 class="font-semibold">Inference reliability</h3>
+        <label class="text-xs">Period <select id="reliability-hours" class="rounded-lg border p-2"><option value="24">Last 24h</option><option value="168">Last 7 days</option><option value="1">Last hour</option></select></label>
+      </div>
+      <div id="reliability-metrics" class="mt-2 grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-2"></div>
+      <p id="reliability-status" class="mt-2 text-xs text-slate-500">Loading inference audit…</p>
+      <p class="text-xs text-slate-500">Worker attempts, not delivery receipts. First output latency includes preparation and prompt processing; not an exact token clock. No historical backfill.</p>
+    </div>
     <p class="mt-3 text-xs text-slate-500">Runtime updates about every second. Live TPS is measured from decoded tokens; benchmark speed is shown separately. Older workers show basic telemetry only.</p>
     <a id="live-management-link" href="#worker-details" class="mt-3 inline-block text-sm underline">Worker settings and diagnostics</a>
   </div>
@@ -548,6 +557,44 @@ async function refreshRuntime(force=false) {
   }
 }
 
+let reliabilityRefreshing = false;
+async function refreshReliability() {
+  if(reliabilityRefreshing || document.hidden || !liveEnabled) return;
+  reliabilityRefreshing=true;
+  const status=document.getElementById("reliability-status");
+  const metrics=document.getElementById("reliability-metrics");
+  const hours=document.getElementById("reliability-hours").value;
+  try {
+    const res=await fetch("/admin/api/compute/inference-stats?hours="+encodeURIComponent(hours),{cache:"no-store",signal:AbortSignal.timeout(3000)});
+    if(!res.ok) throw new Error("unavailable");
+    const data=await res.json();
+    if(hours!==document.getElementById("reliability-hours").value) return;
+    metrics.replaceChildren();
+    const c=data.counts||{}, m=data.metrics||{};
+    const duration=v=>Number.isFinite(v)?(v/1000).toFixed(2)+" s":"—";
+    for(const [label,value,style] of [
+      ["Success rate",Number.isFinite(data.success_rate)?(data.success_rate*100).toFixed(1)+"%":"—","text-green-700"],
+      ["Attempts",data.total??"—","text-slate-900"],
+      ["Failed",c.failed??"—","text-red-700"],
+      ["Uncertain",c.uncertain??"—","text-amber-700"],
+      ["Cancelled",c.cancelled??"—","text-slate-700"],
+      ["Running",c.running??"—","text-blue-700"],
+      ["Succeeded",c.succeeded??"—","text-green-700"],
+      ["Avg first output",duration(m.avg_first_output_ms),"text-slate-900"],
+      ["Avg total (success)",duration(m.avg_elapsed_ms),"text-slate-900"]
+    ]) {
+      const tile=liveElement("div","rounded-lg bg-slate-50 p-3");
+      tile.append(liveElement("p","text-xs text-slate-500",label),liveElement("p","text-lg font-semibold tabular-nums "+style,String(value)));
+      metrics.append(tile);
+    }
+    status.textContent=(data.total?"First output samples: "+(m.first_output_samples||0)+" · ":"No attempts in this period · ")+
+      "Success rate excludes running, includes cancelled and uncertain · "+(data.audit_write_failures_since_start?"Warning: audit write failures since proxy start: "+data.audit_write_failures_since_start:"Audit updated "+new Date().toLocaleTimeString());
+  } catch(err) {metrics.replaceChildren();status.textContent="Inference audit unavailable";}
+  finally {reliabilityRefreshing=false;}
+}
+document.getElementById("reliability-hours").onchange=refreshReliability;
+refreshReliability();
+setInterval(refreshReliability,10000);
 let refreshingNodes = false;
 async function refreshNodeStatuses(force = false) {
   if(refreshingNodes || document.hidden || (!liveEnabled && !force)) return;

@@ -27,7 +27,7 @@ def test_true_streaming_production_route(tmp_path, monkeypatch):
         return [{"name": "compute-test", "api_mode": "compute_worker",
                  "node_id": "fake", "model": "qwen35-2b-q4", "allow_private": False}]
 
-    async def fake_forward(endpoint, payload):
+    async def fake_forward(endpoint, payload, *, request_id=None):
         seen.append((endpoint["model"], payload.get("aiproxy_visibility"), payload["messages"]))
         async def produce():
             yield b'data: {"id":"test","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}\n\n'
@@ -81,7 +81,7 @@ def test_compute_stream_error_is_not_logged_as_success(tmp_path, monkeypatch):
                      "allow_private":False}]
         return []
 
-    async def fake_forward(endpoint, payload):
+    async def fake_forward(endpoint, payload, *, request_id=None):
         async def produce():
             yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
             raise RuntimeError("fake disconnect")

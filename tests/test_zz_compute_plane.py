@@ -270,6 +270,8 @@ def test_streaming_consent_is_rechecked_at_first_byte(tmp_path, monkeypatch):
             headers={"X-SimpleAI-Admin-Action": "1"}, json={"allow_private": True})
         assert response.status_code == 200
         candidate = {"node_id": node, "model": "qwen35-0.8b-q4", "allow_private": True}
+        monkeypatch.setitem(compute_plane._connections, node,
+                            compute_plane.NodeConnection(ws=None, node_id=node))
 
         async def exercise():
             prepared = await compute_plane.forward(candidate, {
@@ -904,3 +906,157 @@ def test_live_runtime_is_ephemeral_and_admin_only(tmp_path, monkeypatch):
             plane._connections[node].runtime_received_at -= 10
             assert client.get("/admin/api/compute/live", auth=ADMIN).json()["nodes"][node] is None
         assert node not in client.get("/admin/api/compute/live", auth=ADMIN).json()["nodes"]
+
+
+
+def test_inference_audit_real_disconnect_never_falls_back(tmp_path, monkeypatch):
+    import time
+    import compute_plane as plane
+    import main_impl as core
+    with fixture_client(tmp_path, monkeypatch) as client:
+        identity = enroll_node(client)
+        node = identity["node_id"]
+        assert client.get("/admin/api/compute/inference-stats").status_code in (401, 403)
+        candidate = {"name": "compute-first", "node_id": node, "model": "qwen35-0.8b-q4",
+                     "api_mode": "compute_worker", "allow_private": False}
+        monkeypatch.setattr(core, "resolve_requested_model", lambda model: [candidate, dict(candidate, name="fallback")])
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with client.websocket_connect("/compute/ws") as ws:
+                ws.send_json({"type": "auth", "protocol": 1, **identity})
+                assert ws.receive_json()["type"] == "auth_ok"
+                call = executor.submit(client.post, "/v1/chat/completions",
+                    json={"model": "local/qwen35-0.8b-q4", "stream": False,
+                          "aiproxy_visibility": "public", "messages": [{"role":"user","content":"not audit data"}]},
+                    headers={"Authorization": "Bearer local-test-key"})
+                run = ws.receive_json()
+                assert run["type"] == "run"
+                ws.send_json({"type":"chunk", "id":run["id"],
+                              "body":base64.b64encode(b'{"choices":').decode()})
+            result = call.result(timeout=15)
+            assert result.status_code == 502, result.text
+        assert node not in plane._reservations
+        stats = client.get("/admin/api/compute/inference-stats", auth=ADMIN).json()
+        assert stats["counts"]["uncertain"] == 1
+        assert stats["counts"]["failed"] == 0
+        assert stats["total"] == 1
+        with sqlite3.connect(str(core.DB_PATH)) as db:
+            attempt = db.execute("SELECT id,request_id,outcome,reason FROM ComputeInferenceAttempts").fetchone()
+            assert attempt[0] == run["id"] and attempt[2:] == ("uncertain","transport_lost")
+            assert db.execute("SELECT request_id,action FROM ProviderAttempts").fetchall() == [(attempt[1],"compute_no_retry")]
+
+
+def test_inference_audit_outcomes_cleanup_and_stream_latency(tmp_path, monkeypatch):
+    import asyncio
+    import pytest
+    import compute_plane as plane
+    with fixture_client(tmp_path, monkeypatch) as client:
+        node = enroll_node(client)["node_id"]
+        candidate = {"node_id":node, "model":"qwen35-0.8b-q4"}
+        class Socket:
+            def __init__(self):
+                self.mode = "success"
+                self.sent = []
+            async def send_json(self, msg):
+                self.sent.append(msg)
+                if msg["type"] != "run":
+                    return
+                q = conn.pending[msg["id"]]
+                if self.mode == "success":
+                    for part in (b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n',
+                                 b'data: {"choices":[{"delta":{"content":"first"}}]}\n\n',
+                                 b'data: [DONE]\n\n'):
+                        q.put_nowait({"type":"chunk","body":base64.b64encode(part).decode()})
+                    q.put_nowait({"type":"end","status":200})
+                elif self.mode == "worker_error":
+                    q.put_nowait({"type":"error","error":"PRIVATE_DIAGNOSTIC_TEXT"})
+                elif self.mode == "missing_done":
+                    q.put_nowait({"type":"end","status":200})
+                elif self.mode == "invalid_response":
+                    q.put_nowait({"type":"end","status":200})
+        sock = Socket()
+        conn = plane.NodeConnection(ws=sock,node_id=node)
+        monkeypatch.setitem(plane._connections,node,conn)
+        async def run():
+            async def prepare(stream=True):
+                return await plane.forward(candidate,{"stream":stream,"aiproxy_visibility":"public"})
+            response = await prepare()
+            assert b"[DONE]" in b"".join([x async for x in response.body_iterator])
+            sock.mode = "worker_error"
+            response = await prepare()
+            with pytest.raises(plane.ComputeInferenceError, match="worker error"):
+                await anext(response.body_iterator)
+            sock.mode = "missing_done"
+            response = await prepare()
+            with pytest.raises(plane.ComputeInferenceError, match="missing stream done"):
+                await anext(response.body_iterator)
+            sock.mode = "invalid_response"
+            with pytest.raises(plane.ComputeInferenceError, match="invalid response"):
+                await prepare(False)
+            sock.mode = "hang"
+            response = await prepare()
+            task = asyncio.create_task(anext(response.body_iterator))
+            for _ in range(100):
+                if conn.pending:
+                    break
+                await asyncio.sleep(.001)
+            assert conn.pending
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            monkeypatch.setattr(plane,"_INFERENCE_TIMEOUT",.01)
+            response = await prepare()
+            with pytest.raises(plane.ComputeInferenceError, match="timeout"):
+                await anext(response.body_iterator)
+            assert not conn.pending and node not in plane._reservations
+        asyncio.run(run())
+        stats = client.get("/admin/api/compute/inference-stats", auth=ADMIN).json()
+        assert stats["counts"] == {"succeeded":1,"failed":3,"cancelled":1,"uncertain":1,"running":0}
+        assert stats["metrics"]["first_output_samples"] == 1
+        assert stats["metrics"]["avg_first_output_ms"] >= stats["metrics"]["avg_first_byte_ms"]
+        with plane._db() as db:
+            assert all("PRIVATE_DIAGNOSTIC_TEXT" not in str(tuple(row)) for row in db.execute("SELECT * FROM ComputeInferenceAttempts"))
+        assert len([m for m in sock.sent if m["type"]=="run"]) == 6
+
+
+def test_full_pending_queue_on_disconnect_is_not_lost(monkeypatch):
+    import asyncio
+    import compute_plane as plane
+    async def run():
+        conn = plane.NodeConnection(ws=None,node_id="a"*32)
+        q = asyncio.Queue(maxsize=1)
+        conn.pending["request"] = q
+        chunk = {"type":"chunk","body":"eA=="}
+        q.put_nowait(chunk)
+        plane._disconnect_pending(conn)
+        assert await plane._pending_item(conn,q,.01) == chunk
+        assert await plane._pending_item(conn,q,.01) is plane._TRANSPORT_LOST
+        plane._forget_pending(conn,"request",q)
+        assert not conn.pending
+    asyncio.run(run())
+
+
+def test_audit_storage_failure_does_not_change_inference_cleanup(tmp_path, monkeypatch):
+    import asyncio
+    import compute_plane as plane
+    with fixture_client(tmp_path, monkeypatch) as client:
+        node = enroll_node(client)["node_id"]
+        class Socket:
+            async def send_json(self,msg):
+                if msg["type"] == "run":
+                    q = conn.pending[msg["id"]]
+                    q.put_nowait({"type":"chunk","body":base64.b64encode(b'{"choices":[]}').decode()})
+                    q.put_nowait({"type":"end","status":200})
+        conn = plane.NodeConnection(ws=Socket(),node_id=node)
+        monkeypatch.setitem(plane._connections,node,conn)
+        original_connect = plane.sqlite3.connect
+        def connect(path, *args, **kwargs):
+            if kwargs.get("timeout") == 0.1:
+                raise sqlite3.OperationalError("simulated busy audit DB")
+            return original_connect(path,*args,**kwargs)
+        monkeypatch.setattr(plane.sqlite3,"connect",connect)
+        monkeypatch.setattr(plane,"_audit_write_failures",0)
+        result = asyncio.run(plane.forward({"node_id":node,"model":"qwen35-0.8b-q4"},
+                                          {"aiproxy_visibility":"public","stream":False}))
+        assert result.status_code == 200
+        assert not conn.pending and node not in plane._reservations
+        assert plane._audit_write_failures == 2

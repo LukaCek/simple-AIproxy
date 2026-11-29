@@ -347,6 +347,7 @@ async def chat_completions(
         )
 
     from compute_scheduler import order_candidates
+    from compute_plane import ComputeInferenceError
     if requested_model == "local/auto":
         from compute_plane import automatic_endpoints
         try:
@@ -461,6 +462,7 @@ async def chat_completions(
 
         number, attempt_started_at, attempt_started_monotonic = begin_attempt()
         response: Optional[httpx.Response] = None
+        compute_returned = False
         try:
             if endpoint.get("api_mode") == "compute_worker":
                 # Preserve the default-private trust boundary for true SSE requests.
@@ -471,7 +473,8 @@ async def chat_completions(
                     last_error = "Compute node is not trusted for private requests"
                     continue
                 from compute_plane import forward as compute_forward
-                compute_response = await compute_forward(endpoint, dict(provider_payload))
+                compute_response = await compute_forward(endpoint, dict(provider_payload), request_id=request_id)
+                compute_returned = True
                 if isinstance(compute_response, StreamingResponse):
                     # StreamingResponse is merely *prepared* here. The worker
                     # may fail or the client may disconnect after headers.
@@ -502,6 +505,11 @@ async def chat_completions(
                             stream_error = "Compute stream interrupted"
                             raise
                         finally:
+                            from anyio import CancelScope
+                            with CancelScope(shield=True):
+                                close = getattr(original_iterator, "aclose", None)
+                                if close is not None:
+                                    await close()
                             # Headers were sent as HTTP 200. Keep the actual
                             # HTTP status separate from the stream outcome.
                             action = ("success" if completed else
@@ -804,7 +812,19 @@ async def chat_completions(
                 },
             )
 
+        except ComputeInferenceError as exc:
+            error_msg = str(exc)
+            record_attempt(number, provider_name, provider_model, exc.status_code,
+                           "compute_no_retry", error_msg, attempt_started_at, attempt_started_monotonic)
+            ended_at, first_ms, total_ms = timing()
+            _impl.insert_log(api_key_value, api_key_name, requested_model, requested_model,
+                             provider_name, provider_model, exc.status_code, started_at, None,
+                             ended_at, first_ms, total_ms, prompt_text, None, error_msg,
+                             request_id=request_id)
+            raise HTTPException(exc.status_code, error_msg) from exc
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            if compute_returned:
+                raise HTTPException(502, "Compute result processing failed; not retried") from exc
             if response is not None:
                 await response.aclose()
             error_msg = f"{provider_name} failed: {_impl.format_provider_exception(exc)}"
@@ -815,6 +835,8 @@ async def chat_completions(
             last_error = error_msg
             continue
         except Exception as exc:
+            if compute_returned:
+                raise HTTPException(502, "Compute result processing failed; not retried") from exc
             if response is not None:
                 await response.aclose()
             error_msg = f"{provider_name} unexpected error: {exc}"

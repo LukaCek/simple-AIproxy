@@ -921,6 +921,8 @@ def insert_provider_attempt(
     started_at: str,
     ended_at: str,
     total_ms: Optional[float],
+    *,
+    health_category: Optional[str] = None,
 ) -> None:
     with get_db_connection() as conn:
         conn.execute(
@@ -928,8 +930,8 @@ def insert_provider_attempt(
             INSERT INTO ProviderAttempts (
                 request_id, attempt_no, requested_model, provider_name,
                 provider_model, status_code, action, error, started_at,
-                ended_at, total_ms, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ended_at, total_ms, created_at, health_category
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 request_id,
@@ -944,6 +946,7 @@ def insert_provider_attempt(
                 ended_at,
                 total_ms,
                 datetime.utcnow().isoformat(),
+                health_category if health_category in ("timeout", "network") else None,
             ),
         )
         conn.commit()
@@ -2734,6 +2737,8 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
         error: Optional[str],
         attempt_started_at: str,
         attempt_started_monotonic: float,
+        *,
+        health_category: Optional[str] = None,
     ) -> None:
         attempt_ended_at = datetime.utcnow().isoformat()
         attempt_total_ms = (time.monotonic() - attempt_started_monotonic) * 1000
@@ -2749,6 +2754,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
             attempt_started_at,
             attempt_ended_at,
             attempt_total_ms,
+            **({"health_category": health_category} if health_category else {}),
         )
 
     for endpoint in endpoints:
@@ -3027,7 +3033,8 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                 raise HTTPException(502, "Compute result processing failed; not retried") from exc
             error_msg = f"{provider_name} failed: {format_provider_exception(exc)}"
             set_provider_cooldown(endpoint, PROVIDER_TIMEOUT_COOLDOWN_SECONDS)
-            record_attempt(number, provider_name, provider_model, 502, "fallback_exception", error_msg, attempt_started_at, attempt_started_monotonic)
+            record_attempt(number, provider_name, provider_model, 502, "fallback_exception", error_msg, attempt_started_at, attempt_started_monotonic,
+                           health_category="timeout" if isinstance(exc, httpx.TimeoutException) else "network")
             last_error = error_msg
             continue
         except Exception as exc:

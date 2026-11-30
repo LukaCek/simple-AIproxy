@@ -31,6 +31,10 @@ _free_registry.install(_impl)
 import compute_plane as _compute_plane
 _compute_plane.install(_impl.app)
 
+# Passive health snapshots, never consulted by the inference router.
+import provider_health as _provider_health
+_provider_health.install(_impl, _compute_plane)
+
 # Optional remote MCP lives on the existing HTTPS proxy host, no extra port.
 # Access is deny-by-default until a separate MCP token is generated.
 import simpleai_mcp as _simpleai_mcp

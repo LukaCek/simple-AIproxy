@@ -37,7 +37,7 @@
   const el=(tag,cls,value)=>{const e=document.createElement(tag);e.className=cls;if(value!==undefined)e.textContent=String(value);return e;};
   const duration=v=>Number.isFinite(v)?(v/1000).toFixed(2)+" s":"—";
   const date=v=>Number.isFinite(v)?new Date(v*1000).toLocaleString():"—";
-  const names={configured:"Configured · not probed",needs_reauth:"Needs reauthentication",cooldown:"Cooldown",model_cooldown:"Model cooldown",online:"Online",offline:"Offline",revoked:"Revoked",not_configured:"Not configured"};
+  const names={configured:"Configured · not probed",needs_reauth:"Needs reauthentication",cooldown:"Cooldown",model_cooldown:"Model cooldown",online:"Online · ready model",online_not_ready:"Online · no ready model",offline:"Offline",revoked:"Revoked",not_configured:"Not configured",all_models_cooldown:"All configured models in cooldown",some_models_cooldown:"Some models in cooldown"};
   let rows=[],pending=false,loadedHours=null,detailsId=null,requestSerial=0;
   const color=r=>r.score===null||r.stale?"text-slate-500":r.score>=90?"text-green-700":r.score>=70?"text-amber-700":"text-red-700";
   function stat(label,value) {
@@ -70,8 +70,8 @@
       const button=el("button","mt-3 rounded-lg border px-3 py-2 text-sm","Models ("+r.model_count+")");button.type="button";
       const area=el("div","mt-3 space-y-2 hidden");
       button.onclick=async()=>{
-        if(!area.classList.contains("hidden")){area.classList.add("hidden");detailsId=null;return;}
-        detailsId=r.id;area.classList.remove("hidden");area.replaceChildren(el("p","text-xs","Loading models…"));
+        if(!area.classList.contains("hidden")){area.classList.add("hidden");detailsId=null;refresh(true);return;}
+        detailsId=r.id;byId("health-status").textContent="Model detail open · auto-refresh paused; use Refresh for latest data.";area.classList.remove("hidden");area.replaceChildren(el("p","text-xs","Loading models…"));
         try{
           const res=await fetch("/admin/api/provider-health?hours="+loadedHours+"&provider="+encodeURIComponent(r.id),{cache:"no-store",signal:AbortSignal.timeout(4000)});
           if(!res.ok)throw Error("unavailable");
@@ -97,7 +97,7 @@
     for(const [label,value] of [["Configured / registered",configured.length],["Score ≥ 90",configured.filter(r=>!r.stale&&r.score!==null&&r.score>=90).length],["Score < 90",configured.filter(r=>!r.stale&&r.score!==null&&r.score<90).length],["Stale / insufficient",configured.filter(r=>r.stale||r.score===null).length]])summary.append(stat(label,value));
   }
   async function refresh(force=false){
-    if(pending||document.hidden||(!force&&detailsId))return;
+    if(pending||document.hidden||(!force&&detailsId!==null))return;
     pending=true;const serial=++requestSerial,hours=Number(byId("health-hours").value);
     const status=byId("health-status");
     try{

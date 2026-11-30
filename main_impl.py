@@ -151,6 +151,9 @@ def init_database() -> None:
             "CREATE INDEX IF NOT EXISTS idx_provider_attempts_request_id "
             "ON ProviderAttempts(request_id, attempt_no)"
         )
+        # Health is observational; indexes are shared with the existing audit.
+        from provider_health import install_indexes
+        install_indexes(conn)
         conn.commit()
 
 

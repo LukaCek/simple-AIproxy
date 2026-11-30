@@ -1304,3 +1304,36 @@ def test_expired_provider_cooldown_is_removed():
     main.provider_cooldowns[key] = main.time.monotonic() - 1
     assert main.provider_cooldown_remaining(endpoint) == 0
     assert key not in main.provider_cooldowns
+
+
+
+def test_circuit_shadow_never_changes_real_admission(tmp_path, monkeypatch):
+    import circuit_breaker as cb
+    setup_key_db(tmp_path, monkeypatch)
+    fake=FakeChatClient()
+    desired_config={
+        "providers":[{"name":"p","url":"http://p.local/v1","api_key":"k","models":["m"]}],
+        "groups":{"g":{"strategy":"fallback","members":[{"provider":"p","model":"m"}]}},
+    }
+    # Isolate observer from the app lifecycle; use a live shadow circuit while
+    # the existing cooldown store is empty. The real request must still go out.
+    from types import SimpleNamespace
+    import main_impl as core
+    engine=cb.Engine()
+    endpoint={"name":"p","model":"m"}
+    t=engine.start(("p","m"))
+    engine.finish(t,"rate_limited",retry_hint="600")
+    service=SimpleNamespace(ready=True,path=str(core.DB_PATH),core=core,engine=engine,observer_errors=0)
+    with TestClient(main.app) as client:
+        monkeypatch.setattr(cb,"_service",service)
+        monkeypatch.setattr(main,"http_client",fake)
+        main.config_data=desired_config
+        result=client.post("/v1/chat/completions",
+            headers={"Authorization":"Bearer test-key"},
+            json={"model":"g","messages":[{"role":"user","content":"test"}]})
+        assert result.status_code==200,result.text
+        assert fake.hosts==["p.local"]
+        assert engine.states[("p","m")].would_block==1
+        assert engine.states[("p","m")].phase=="open"
+        assert service.observer_errors==0
+        # The installed service's shutdown hook is bound to the original object.

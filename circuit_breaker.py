@@ -107,6 +107,7 @@ class State:
 @dataclass(frozen=True)
 class Ticket:
     key: tuple[str,str]
+    state: State
     generation: int
     allowed: bool
     probe: bool
@@ -170,7 +171,7 @@ class Engine:
             else:
                 s.would_block+=1
             self.version+=1
-            return Ticket(key,s.generation,allowed,probe,now)
+            return Ticket(key,s,s.generation,allowed,probe,now)
 
     def legacy_skip(self,key):
         with self.lock:
@@ -185,7 +186,7 @@ class Engine:
         now=self.clock()
         with self.lock:
             s=self.states.get(ticket.key)
-            if s is None:
+            if s is None or s is not ticket.state:
                 return
             s.touched=now
             self._advance(ticket.key,s,now)
@@ -300,6 +301,8 @@ def load(path):
 
 def save(path,rows,events,dropped):
     with closing(_db(path)) as db,db:
+        db.execute("""CREATE TABLE IF NOT EXISTS CircuitShadowSnapshot(
+                   id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL, updated_at REAL NOT NULL)""")
         db.execute("""INSERT INTO CircuitShadowSnapshot(id,payload,updated_at) VALUES(1,?,?)
             ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,updated_at=excluded.updated_at""",
                    (json.dumps({"rows":rows,"events":events,"dropped":dropped},allow_nan=False),time.time()))
@@ -323,11 +326,15 @@ class Service:
     async def start(self):
         if self.mode=="disabled":
             return
+        if self.ready:
+            return
         self.ready=False
         self.path=str(self.core.DB_PATH)
         self.engine=Engine()
         self.persisted=-1
         self.persisted_at=None
+        self.persist_error=False
+        self.observer_errors=0
         try:
             data=await asyncio.to_thread(load,self.path)
             self.engine.restore(*data)
@@ -391,6 +398,8 @@ class Service:
                 "persist_error":self.persist_error,"persisted_at":self.persisted_at,
                 "observer_errors":self.observer_errors,"capacity_drops":dropped,
                 "notes":["Hypothetical decisions only; existing routing and Codex blocks unchanged.",
+                         "Counters are cumulative for retained circuits, not request-level savings. Existing Codex registry exclusions occur before this observer.",
+                         "Retry-After accepts seconds or HTTP dates; safety limit seven days. Snapshot flush every 10 seconds; abrupt restart may lose recent updates.",
                          "Would-block counts include only attempts reaching the new observer after existing gates.",
                          "Late and hypothetically denied results are ignored by the simulation.",
                          "Confirmed auth errors use a bounded advisory cooldown; existing reauth rules remain authoritative.",

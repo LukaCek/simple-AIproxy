@@ -35,6 +35,10 @@ _compute_plane.install(_impl.app)
 import provider_health as _provider_health
 _provider_health.install(_impl, _compute_plane)
 
+# Shadow decisions cannot alter routing in this release.
+import circuit_breaker as _circuit_breaker
+_circuit_breaker.install(_impl)
+
 # Optional remote MCP lives on the existing HTTPS proxy host, no extra port.
 # Access is deny-by-default until a separate MCP token is generated.
 import simpleai_mcp as _simpleai_mcp

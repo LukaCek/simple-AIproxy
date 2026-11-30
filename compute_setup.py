@@ -57,13 +57,21 @@ def validate_setup(data: dict[str, Any]) -> dict[str, Any]:
             "threads": threads, "cpus": float(cpus)}
 
 
-def compose_text(settings: dict[str, Any]) -> str:
+def compose_text(settings: dict[str, Any], *, enrollment_token: str | None = None) -> str:
     """Create a dedicated unprivileged worker stack, not the proxy's Compose."""
     name = json.dumps(settings["name"])
     proxy_env = "$" + "{SIMPLEAI_PROXY_URL:?Set the proxy URL in .env}"
     # Enrollment becomes optional once identity.json is saved in the data volume.
     token_env = "$" + "{WORKER_ENROLLMENT_TOKEN:-}"
     profile = settings.get("profile", "manual")
+    if enrollment_token is not None:
+        if profile != "manual":
+            raise ValueError("Standalone Compose requires manual resource limits")
+        # Reuse the credential validator. Compose expands dollar signs even
+        # in quoted YAML values, so escape them in the validated proxy URL.
+        env_text(settings, enrollment_token)
+        proxy_env = settings["proxy_url"].replace("$", "$")
+        token_env = enrollment_token
     if profile == "manual":
         ram = f"{settings['memory_gb']}g"
         cpu = str(settings["cpus"])

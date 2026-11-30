@@ -22,6 +22,31 @@
     <label class="text-sm" for="health-kind">Type</label>
     <select id="health-kind" class="rounded-lg border p-2 text-sm"><option value="">All</option><option value="provider">API providers</option><option value="worker">Compute workers</option></select>
   </div>
+  <section class="my-4 rounded-xl border border-slate-200 p-3 sm:p-4" aria-labelledby="circuit-heading">
+    <div class="flex flex-wrap justify-between items-center gap-2">
+      <div><h3 id="circuit-heading" class="font-semibold text-lg">Circuit Breaker</h3>
+      <p class="text-xs text-slate-500">Shadow mode · simulated decisions, never blocks real traffic.</p></div>
+      <button id="circuit-refresh" type="button" class="rounded-lg border px-3 py-2 text-sm">Refresh</button>
+    </div>
+    <p id="circuit-status" class="mt-2 text-sm text-slate-600">Loading shadow state…</p>
+    <div id="circuit-summary" class="grid grid-cols-2 sm:grid-cols-5 gap-2 mt-3"></div>
+    <div class="mt-3 flex flex-wrap items-center gap-2">
+      <label for="circuit-provider" class="text-sm">Provider</label>
+      <input id="circuit-provider" class="rounded-lg border px-2 py-1 text-sm" placeholder="Exact provider name"/>
+      <button id="circuit-filter" type="button" class="rounded-lg border px-2 py-1 text-sm">Filter</button>
+    </div>
+    <div id="circuit-rows" class="mt-2 grid gap-2 lg:grid-cols-2"></div>
+    <div class="mt-2 flex items-center gap-2 text-sm">
+      <button id="circuit-prev" type="button" class="rounded-lg border px-2 py-1 disabled:opacity-40">Previous</button>
+      <button id="circuit-next" type="button" class="rounded-lg border px-2 py-1 disabled:opacity-40">Next</button>
+      <span id="circuit-page"></span>
+    </div>
+    <details class="mt-3 text-xs text-slate-600">
+      <summary class="cursor-pointer font-semibold">Recent state transitions</summary>
+      <div id="circuit-events" class="mt-2 space-y-1"></div>
+    </details>
+    <p class="mt-3 text-xs text-slate-500">Counts are cumulative for observed model endpoints, not estimated quota savings. Existing cooldown skips are separate; Codex eligibility checks and worker scheduling remain authoritative. No background inference probes.</p>
+  </section>
   <div id="health-summary" class="grid grid-cols-2 sm:grid-cols-4 gap-2"></div>
   <div id="health-list" class="grid gap-3 mt-3 lg:grid-cols-2"></div>
   <p id="health-empty" class="text-sm text-slate-500 hidden mt-3">No matching providers.</p>
@@ -39,6 +64,51 @@
   const date=v=>Number.isFinite(v)?new Date(v*1000).toLocaleString():"—";
   const names={configured:"Configured · not probed",needs_reauth:"Needs reauthentication",cooldown:"Cooldown",model_cooldown:"Model cooldown",online:"Online · ready model",online_not_ready:"Online · no ready model",offline:"Offline",revoked:"Revoked",not_configured:"Not configured",all_models_cooldown:"All configured models in cooldown",some_models_cooldown:"Some models in cooldown"};
   let rows=[],pending=false,loadedHours=null,detailsId=null,requestSerial=0;
+  let circuitOffset=0,circuitFilter="",circuitPending=false,circuitNext=null;
+  async function refreshCircuit() {
+    if(circuitPending || document.hidden)return;
+    circuitPending=true;
+    const offset=circuitOffset,provider=circuitFilter;
+    try {
+      const q=new URLSearchParams({provider,offset:String(offset),limit:"20"});
+      const res=await fetch("/admin/api/circuit-breaker?"+q,{cache:"no-store",signal:AbortSignal.timeout(4000)});
+      if(!res.ok)throw Error("unavailable");
+      const d=await res.json();
+      if(offset!==circuitOffset||provider!==circuitFilter)return;
+      const warnings=[];
+      if(d.persist_error)warnings.push("Persistence failed");
+      if(d.observer_errors)warnings.push("Observer errors: "+d.observer_errors);
+      if(d.capacity_drops)warnings.push("Capacity drops: "+d.capacity_drops);
+      byId("circuit-status").textContent=(d.mode==="disabled"?"Disabled":d.status==="ok"?"Shadow · no enforcement": "Shadow · warming up")+" · "+(d.persisted_at?"Saved "+date(d.persisted_at):"Not yet saved")+(warnings.length?" · "+warnings.join(" · "):"");
+      const counts=d.counts||{},summary=byId("circuit-summary");
+      summary.replaceChildren(...[["Closed",counts.closed||0],["Open",counts.open||0],["Half-open",counts.half_open||0],["Would block",d.would_block||0],["Legacy skips",d.legacy_skips||0]].map(([k,v])=>stat(k,v)));
+      const list=byId("circuit-rows");list.replaceChildren();
+      for(const row of d.states||[]){
+        const card=el("div","rounded-lg border p-3 min-w-0");
+        const top=el("div","flex justify-between gap-2");
+        const label=el("div","min-w-0");
+        label.append(el("p","font-semibold break-words",row.provider),el("p","text-xs text-slate-500 break-words",row.model));
+        const phase=row.phase==="open"?"OPEN":row.phase==="half_open"?"HALF-OPEN":"CLOSED";
+        top.append(label,el("span","text-xs font-semibold "+(phase==="OPEN"?"text-red-700":phase==="HALF-OPEN"?"text-amber-700":"text-green-700"),phase));
+        card.append(top,el("p","mt-2 text-sm",phase==="OPEN"?"Reason: "+row.reason+" · "+row.retry_seconds+" s remaining":phase==="HALF-OPEN"?(row.probe_in_flight?"Simulated probe in flight":"Waiting for eligible attempt"):"Normal admission"));
+        const grid=el("div","grid grid-cols-2 gap-2 mt-2");
+        for(const [k,v] of [["Failure streak",row.streak],["Would block",row.would_block],["Probes",row.probes],["Legacy skips",row.legacy_skips]])grid.append(stat(k,v));
+        card.append(grid);list.append(card);
+      }
+      if(!(d.states||[]).length)list.append(el("p","text-sm text-slate-500","No observed model attempts yet."));
+      circuitNext=d.next_offset??null;
+      byId("circuit-prev").disabled=offset===0;
+      byId("circuit-next").disabled=circuitNext===null;
+      byId("circuit-page").textContent=(d.total||0)+" observed endpoints";
+      byId("circuit-events").replaceChildren(...(d.events||[]).map(ev=>el("p","break-words",date(ev.at)+" · "+ev.provider+" / "+ev.model+" · "+ev.state+" · "+ev.reason)));
+    } catch(e) {byId("circuit-status").textContent="Shadow state unavailable; displayed data may be stale.";}
+    finally {circuitPending=false;if(offset!==circuitOffset||provider!==circuitFilter)refreshCircuit();}
+  }
+  byId("circuit-refresh").onclick=refreshCircuit;
+  byId("circuit-filter").onclick=()=>{circuitFilter=byId("circuit-provider").value.trim();circuitOffset=0;refreshCircuit();};
+  byId("circuit-prev").onclick=()=>{circuitOffset=Math.max(0,circuitOffset-20);refreshCircuit();};
+  byId("circuit-next").onclick=()=>{if(circuitNext!==null){circuitOffset=circuitNext;refreshCircuit();}};
+  refreshCircuit();setInterval(refreshCircuit,5000);
   const color=r=>r.score===null||r.stale?"text-slate-500":r.score>=90?"text-green-700":r.score>=70?"text-amber-700":"text-red-700";
   function stat(label,value) {
     const box=el("div","rounded-lg bg-slate-50 p-2 min-w-0");

@@ -398,6 +398,8 @@ async def chat_completions(
         error: Optional[str],
         attempt_started_at: str,
         attempt_started_monotonic: float,
+        *,
+        health_category: Optional[str] = None,
     ) -> None:
         _impl.insert_provider_attempt(
             request_id,
@@ -411,6 +413,7 @@ async def chat_completions(
             attempt_started_at,
             datetime.utcnow().isoformat(),
             (time.monotonic() - attempt_started_monotonic) * 1000,
+            **({"health_category": health_category} if health_category else {}),
         )
 
     for endpoint in endpoints:
@@ -831,7 +834,8 @@ async def chat_completions(
             _impl.set_provider_cooldown(
                 endpoint, _impl.PROVIDER_TIMEOUT_COOLDOWN_SECONDS
             )
-            record_attempt(number, provider_name, provider_model, 502, "fallback_exception", error_msg, attempt_started_at, attempt_started_monotonic)
+            record_attempt(number, provider_name, provider_model, 502, "fallback_exception", error_msg, attempt_started_at, attempt_started_monotonic,
+                           health_category="timeout" if isinstance(exc, httpx.TimeoutException) else "network")
             last_error = error_msg
             continue
         except Exception as exc:

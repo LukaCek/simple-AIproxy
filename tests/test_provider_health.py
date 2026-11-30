@@ -177,3 +177,18 @@ def test_schema_migration_is_idempotent_and_metadata_only(tmp_path,monkeypatch):
         rows=db.execute("SELECT health_category FROM ProviderAttempts ORDER BY id").fetchall()
         assert rows==[("timeout",),(None,)]
         assert db.execute("SELECT 1 FROM sqlite_master WHERE name='idx_provider_attempts_health_time'").fetchone()
+
+
+
+def test_legacy_logs_missing_provider_columns_does_not_disable_health(tmp_path,monkeypatch):
+    path=tmp_path/"legacy.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE Logs (id INTEGER PRIMARY KEY,api_key TEXT,created_at TEXT NOT NULL)")
+    monkeypatch.setattr(core,"DB_PATH",path)
+    core.init_database()
+    with sqlite3.connect(path) as db:
+        add_attempt(db,"old",1,"cloud","m","success",200,time.time()-1)
+    snap=h.build_snapshot(path,{},set(),set(),set(),time.time())
+    assert snap["coverage"]["cloud_timing_schema_available"] is False
+    assert snap["windows"][24][0]["counts"]["success"]==1
+    assert snap["windows"][24][0]["latency"]["first_response"]["samples"]==0

@@ -56,6 +56,13 @@ def retry_after(value, now):
     return min(seconds, MAX_RETRY_AFTER)
 
 
+def response_hint(response):
+    try:
+        return response.headers.get("retry-after")
+    except Exception:
+        return None
+
+
 def classify(action, status, category=None, error=None):
     kind = health.classify_attempt(action, status, category)
     if kind in ("cancelled","skipped","success"):
@@ -306,6 +313,7 @@ class Service:
         self.engine=Engine()
         self.path=None
         self.task=None
+        self.stop_event=None
         self.ready=False
         self.persist_error=False
         self.persisted=-1
@@ -327,6 +335,7 @@ class Service:
             self.persist_error=True
             log.warning("Circuit shadow restore failed")
         self.ready=True
+        self.stop_event=asyncio.Event()
         self.task=asyncio.create_task(self.loop())
 
     async def flush(self):
@@ -344,14 +353,16 @@ class Service:
 
     async def loop(self):
         while self.ready:
-            await asyncio.sleep(10)
-            await self.flush()
+            try:
+                await asyncio.wait_for(self.stop_event.wait(),10)
+            except asyncio.TimeoutError:
+                await self.flush()
 
     async def stop(self):
         self.ready=False
         if self.task:
-            # Let an outstanding SQLite save finish before final flush.
-            self.task.cancel()
+            # Do not cancel to_thread: a late old write could overwrite the final snapshot.
+            self.stop_event.set()
             await asyncio.gather(self.task,return_exceptions=True)
             self.task=None
         if self.path:

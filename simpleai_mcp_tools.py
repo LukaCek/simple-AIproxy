@@ -67,6 +67,10 @@ TOOLS = [
           "provider":string("Optional exact provider ID from overview; includes model details",maxlen=160),
           "offset":bounded("Overview pagination offset",low=0,top=10000),
           "limit":bounded("Overview page size",top=50)}),
+    spec("circuit_breaker", "Read hypothetical circuit state, would-block counts, recovery probes and recent transitions. No enforcement or provider calls.",
+         {"provider":string("Optional exact provider name",maxlen=160),
+          "offset":bounded("Pagination offset",low=0,top=10000),
+          "limit":bounded("Page size",top=100)}),
     spec("proxy_runtime_logs", "Inspect bounded in-memory proxy Python error categories (not raw Docker stdout/stderr).",
          {"level":{"type":"string","enum":["", "warning","error","critical"]},**LIMIT}),
     spec("error_overview", "Aggregate recent request, provider and worker errors for quick debugging.", {}),
@@ -478,6 +482,9 @@ async def execute(name: str, args: dict, app) -> dict:
     if name == "worker_events": return {"events":_events(core,args)}
     if name == "request_logs": return {"logs":_logs(core,args)}
     if name == "provider_attempts": return {"attempts":_attempts(core,args)}
+    if name == "circuit_breaker":
+        import circuit_breaker
+        return circuit_breaker.read(provider=args.get("provider",""),offset=args.get("offset",0),limit=args.get("limit",30))
     if name == "provider_health":
         import provider_health
         return provider_health.read(hours=args.get("hours",24),provider=args.get("provider",""),

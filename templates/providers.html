@@ -1,5 +1,132 @@
 {% extends "layout.html" %}
 {% block content %}
+<section id="health-panel" class="mb-6 rounded-3xl border border-slate-200 bg-white p-4 sm:p-6 shadow-sm">
+  <div class="flex flex-wrap items-center justify-between gap-3">
+    <div>
+      <h2 class="text-xl font-semibold">Provider Health</h2>
+      <p class="mt-1 text-sm text-slate-500">Observe only · existing routing and cooldowns are unchanged.</p>
+    </div>
+    <div class="flex flex-wrap items-center gap-2">
+      <label class="text-sm" for="health-hours">Period</label>
+      <select class="rounded-lg border px-3 py-2 text-sm" id="health-hours">
+        <option value="1">Last hour</option><option value="24" selected>Last 24h</option>
+        <option value="168">Last 7 days</option><option value="720">Last 30 days</option>
+      </select>
+      <button type="button" id="health-refresh" class="rounded-lg border px-3 py-2 text-sm">Refresh</button>
+    </div>
+  </div>
+  <p id="health-status" role="status" class="my-3 text-sm text-slate-600">Loading cached health…</p>
+  <div class="flex flex-wrap items-center gap-2 mb-3">
+    <label class="text-sm" for="health-filter">Filter</label>
+    <input id="health-filter" type="search" placeholder="Provider or worker" class="rounded-lg border p-2 text-sm min-w-0"/>
+    <label class="text-sm" for="health-kind">Type</label>
+    <select id="health-kind" class="rounded-lg border p-2 text-sm"><option value="">All</option><option value="provider">API providers</option><option value="worker">Compute workers</option></select>
+  </div>
+  <div id="health-summary" class="grid grid-cols-2 sm:grid-cols-4 gap-2"></div>
+  <div id="health-list" class="grid gap-3 mt-3 lg:grid-cols-2"></div>
+  <p id="health-empty" class="text-sm text-slate-500 hidden mt-3">No matching providers.</p>
+  <details id="health-explanation" class="mt-4 text-xs text-slate-600">
+    <summary class="cursor-pointer font-semibold">How scores are calculated</summary>
+    <p class="mt-2">Success probability estimate from recorded attempts, with a 24h weight half-life, Beta(2,2) smoothing and at least 10 effective attempts. A 429 or rejected access counts against availability; client cancellations, request rejections, skips and unknown causes do not lower the score. A worker's uncertain dispatch is a negative observation. No probes, no routing changes. A score is not a quality benchmark.</p>
+    <p class="mt-2">Performance uses successful attempts only. First response is not first token; Responses adapters can emit a synthetic role frame. First output is available for measured worker attempts. p95 is shown with at least 20 samples. Historical worker attempts before the dedicated audit, direct provider tests, audio and background jobs are excluded.</p>
+  </details>
+</section>
+<script>
+(() => {
+  const byId=id=>document.getElementById(id);
+  const el=(tag,cls,value)=>{const e=document.createElement(tag);e.className=cls;if(value!==undefined)e.textContent=String(value);return e;};
+  const duration=v=>Number.isFinite(v)?(v/1000).toFixed(2)+" s":"—";
+  const date=v=>Number.isFinite(v)?new Date(v*1000).toLocaleString():"—";
+  const names={configured:"Configured · not probed",needs_reauth:"Needs reauthentication",cooldown:"Cooldown",model_cooldown:"Model cooldown",online:"Online",offline:"Offline",revoked:"Revoked",not_configured:"Not configured"};
+  let rows=[],pending=false,loadedHours=null,detailsId=null,requestSerial=0;
+  const color=r=>r.score===null||r.stale?"text-slate-500":r.score>=90?"text-green-700":r.score>=70?"text-amber-700":"text-red-700";
+  function stat(label,value) {
+    const box=el("div","rounded-lg bg-slate-50 p-2 min-w-0");
+    box.append(el("p","text-xs text-slate-500",label),el("p","text-sm font-semibold tabular-nums break-words",value));return box;
+  }
+  function card(r,model=false) {
+    const box=el("div",model?"rounded-lg border p-3":"rounded-xl border p-4 min-w-0");
+    const header=el("div","flex items-start justify-between gap-2");
+    const left=el("div","min-w-0");
+    left.append(el("p","font-semibold break-words",model?r.model:r.name),
+      el("p","text-xs text-slate-600",names[r.availability]||"Unknown"),
+      el("p","text-xs text-slate-500",r.stale?"Stale / no recent evidence":r.confidence+" confidence"));
+    header.append(left,el("p","text-2xl font-semibold tabular-nums "+color(r),r.score===null?"—":r.score.toFixed(1)));
+    box.append(header);
+    const bar=el("div","mt-2 bg-slate-100 rounded-full h-2 overflow-hidden");
+    if(r.score!==null){const fill=el("div","h-2 "+(r.stale?"bg-slate-400":r.score>=90?"bg-green-600":r.score>=70?"bg-amber-500":"bg-red-500"));fill.style.width=Math.min(100,Math.max(0,r.score))+"%";bar.append(fill);}
+    box.append(bar);
+    const c=r.counts||{},l=r.latency||{},grid=el("div","mt-3 grid grid-cols-2 sm:grid-cols-3 gap-2");
+    for(const [title,value] of [["Attempts",r.total],["Success / failed",(c.success||0)+" / "+(c.failed||0)],["Rate limited",c.rate_limited||0],["First response p50",duration(l.first_response?.p50_ms)],["Total p50",duration(l.total?.p50_ms)],["Effective samples",r.effective_attempts]])grid.append(stat(title,value));
+    box.append(grid);
+    const detail=el("details","mt-2 text-xs text-slate-600");
+    detail.append(el("summary","cursor-pointer","Outcome breakdown and performance"));
+    const text=el("div","mt-2 space-y-1");
+    for(const [key,value] of Object.entries(c))text.append(el("p","",key.replaceAll("_"," ")+": "+value));
+    for(const [key,v] of Object.entries(l))text.append(el("p","",key.replaceAll("_"," ")+": p50 "+duration(v.p50_ms)+" · p95 "+duration(v.p95_ms)+" · n="+v.samples));
+    text.append(el("p","","Last success: "+date(r.last_success_at)));
+    detail.append(text);box.append(detail);
+    if(!model){
+      const button=el("button","mt-3 rounded-lg border px-3 py-2 text-sm","Models ("+r.model_count+")");button.type="button";
+      const area=el("div","mt-3 space-y-2 hidden");
+      button.onclick=async()=>{
+        if(!area.classList.contains("hidden")){area.classList.add("hidden");detailsId=null;return;}
+        detailsId=r.id;area.classList.remove("hidden");area.replaceChildren(el("p","text-xs","Loading models…"));
+        try{
+          const res=await fetch("/admin/api/provider-health?hours="+loadedHours+"&provider="+encodeURIComponent(r.id),{cache:"no-store",signal:AbortSignal.timeout(4000)});
+          if(!res.ok)throw Error("unavailable");
+          const d=await res.json();if(!area.isConnected)return;
+          const p=d.providers?.[0];area.replaceChildren();
+          for(const m of p?.models||[])area.append(card(m,true));
+          if(p?.models_truncated)area.append(el("p","text-xs","Model detail limited to 100 rows."));
+        }catch(e){area.replaceChildren(el("p","text-xs text-red-700","Model data unavailable."));}
+      };
+      box.append(button,area);
+    }
+    return box;
+  }
+  function render(){
+    const term=byId("health-filter").value.toLowerCase(),kind=byId("health-kind").value;
+    const items=rows.filter(r=>(!kind||r.type===kind)&&(!term||r.name.toLowerCase().includes(term)||r.id.toLowerCase().includes(term)));
+    const list=byId("health-list");list.replaceChildren();
+    byId("health-empty").classList.toggle("hidden",items.length>0);
+    items.sort((a,b)=>Number(!a.configured)-Number(!b.configured)||Number(a.score===null)-Number(b.score===null)||(a.score??0)-(b.score??0));
+    for(const item of items)list.append(card(item));
+    const summary=byId("health-summary");summary.replaceChildren();
+    const configured=items.filter(r=>r.configured);
+    for(const [label,value] of [["Configured / registered",configured.length],["Score ≥ 90",configured.filter(r=>!r.stale&&r.score!==null&&r.score>=90).length],["Score < 90",configured.filter(r=>!r.stale&&r.score!==null&&r.score<90).length],["Stale / insufficient",configured.filter(r=>r.stale||r.score===null).length]])summary.append(stat(label,value));
+  }
+  async function refresh(force=false){
+    if(pending||document.hidden||(!force&&detailsId))return;
+    pending=true;const serial=++requestSerial,hours=Number(byId("health-hours").value);
+    const status=byId("health-status");
+    try{
+      let offset=0,all=[],data;
+      // Bounded paging, no repeated scans in the inference path.
+      for(let page=0;page<20;page++){
+        const res=await fetch("/admin/api/provider-health?hours="+hours+"&limit=50&offset="+offset,{cache:"no-store",signal:AbortSignal.timeout(4000)});
+        if(!res.ok)throw Error("unavailable");
+        data=await res.json();
+        all.push(...(data.providers||[]));
+        if(data.next_offset==null)break;
+        offset=data.next_offset;
+      }
+      if(serial!==requestSerial||hours!==Number(byId("health-hours").value))return;
+      loadedHours=hours;rows=all;detailsId=null;render();
+      const incomplete=data.coverage?.cloud_truncated||data.coverage?.compute_truncated||data.next_offset!=null;
+      status.textContent=data.status==="warming_up"?"Waiting for first background snapshot…":
+        (data.status==="stale"?"Stale snapshot · ":"Updated ")+date(data.generated_at)+" · "+rows.length+" entries"+(incomplete?" · Historical sample capped":"");
+    }catch(e){status.textContent="Health unavailable · previous snapshot may be stale."; }
+    finally{pending=false;if(hours!==Number(byId("health-hours").value))refresh(true);}
+  }
+  byId("health-hours").onchange=()=>{detailsId=null;refresh(true);};
+  byId("health-refresh").onclick=()=>refresh(true);
+  byId("health-filter").oninput=()=>{detailsId=null;render();};
+  byId("health-kind").onchange=()=>{detailsId=null;render();};
+  document.addEventListener("visibilitychange",()=>{if(!document.hidden)refresh();});
+  refresh();setInterval(refresh,15000);
+})();
+</script>
 <div class="grid gap-6 lg:grid-cols-[1fr_360px]">
   <section class="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
     <div class="flex items-center justify-between gap-4">

@@ -75,7 +75,7 @@
         try{
           const res=await fetch("/admin/api/provider-health?hours="+loadedHours+"&provider="+encodeURIComponent(r.id),{cache:"no-store",signal:AbortSignal.timeout(4000)});
           if(!res.ok)throw Error("unavailable");
-          const d=await res.json();if(!area.isConnected)return;
+          const d=await res.json();if(!document.contains(area))return;
           const p=d.providers?.[0];area.replaceChildren();
           for(const m of p?.models||[])area.append(card(m,true));
           if(p?.models_truncated)area.append(el("p","text-xs","Model detail limited to 100 rows."));

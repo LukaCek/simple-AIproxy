@@ -34,7 +34,7 @@ NEGATIVE = frozenset(("failed", "rate_limited", "access_denied",
 ELIGIBLE = NEGATIVE | {"success"}
 
 
-def classify_attempt(action, status):
+def classify_attempt(action, status, health_category=None):
     """Historical rows lack a structured cause for generic exceptions/404s."""
     if action in ("privacy_skip", "preflight_skip", "cooldown_skip"):
         return "skipped"
@@ -45,8 +45,8 @@ def classify_attempt(action, status):
     if action == "success":
         return "success" if type(status) is int and 200 <= status < 300 else "unknown"
     if action == "fallback_exception":
-        # This may be a proxy error rather than provider/network failure.
-        return "unknown"
+        # Only typed transport exceptions from new instrumented paths qualify.
+        return "failed" if health_category in ("network","timeout") else "unknown"
     if action not in ("fallback", "returned_error", "retry_sanitized"):
         return "unknown"
     if status == 429:
@@ -136,6 +136,9 @@ def summary(records, now, hours):
 
 
 def install_indexes(db):
+    columns={row[1] for row in db.execute("PRAGMA table_info(ProviderAttempts)")}
+    if "health_category" not in columns:
+        db.execute("ALTER TABLE ProviderAttempts ADD COLUMN health_category TEXT")
     db.execute("CREATE INDEX IF NOT EXISTS idx_provider_attempts_health_time ON ProviderAttempts(created_at)")
     db.execute("CREATE INDEX IF NOT EXISTS idx_logs_health_request ON Logs(request_id,provider_name,provider_model)")
 
@@ -154,7 +157,7 @@ def _read_records(db, now, inventory, workers, active, captured_at):
     cutoff = now-720*3600
     cloud, cloud_cut = _limited(db, """
         SELECT a.id,a.provider_name,a.provider_model,a.created_at,a.started_at,
-               a.action,a.status_code,a.total_ms,
+               a.action,a.status_code,a.total_ms,a.health_category,
                CASE WHEN a.action='success' AND
                  (SELECT COUNT(*) FROM ProviderAttempts b WHERE b.request_id=a.request_id
                   AND b.provider_name=a.provider_name AND b.provider_model=a.provider_model
@@ -180,13 +183,13 @@ def _read_records(db, now, inventory, workers, active, captured_at):
         total = metric(row["total_ms"])
         if total is not None and first_ms is not None and first_ms > total+1000:
             first_ms = None
-        records[("provider",name,model)].append({"at":at,"kind":classify_attempt(row["action"],row["status_code"]),
+        records[("provider",name,model)].append({"at":at,"kind":classify_attempt(row["action"],row["status_code"],row["health_category"]),
                                                 "elapsed_ms":total,"first_response_ms":first_ms})
     compute_cut = False
     compute_present = _table(db, "ComputeInferenceAttempts")
     if compute_present:
         local, compute_cut = _limited(db, """
-            SELECT id,node_id,model,started_at,finished_at,outcome,reason,
+            SELECT id,node_id,model,started_at,finished_at,outcome,
                    first_byte_ms,first_output_ms,elapsed_ms
             FROM ComputeInferenceAttempts WHERE started_at>=?
             ORDER BY started_at DESC,id DESC LIMIT ?
@@ -237,9 +240,14 @@ def build_snapshot(path, inventory, online, active, catalog, captured_at):
                     models.add(state["active"])
                 workers[row["id"]]={"name":row["name"],"models":models,
                                     "availability":"revoked" if row["revoked"] else
-                                    "offline" if row["id"] not in online else "online"}
+                                    "offline" if row["id"] not in online else
+                                    "online" if state.get("ready") is True else "online_not_ready"}
         records,coverage=_read_records(db,now,inventory,workers,active,captured_at)
     groups=defaultdict(list)
+    for name in inventory:
+        groups[("provider",name)]
+    for node in workers:
+        groups[("worker",node)]
     for (kind,name,model),rows in records.items():
         groups[(kind,name)].append((model,rows))
     windows={}
@@ -262,8 +270,13 @@ def build_snapshot(path, inventory, online, active, catalog, captured_at):
             # average of the scores of individual models.
             combined=[row for _,rows in models for row in rows]
             entries.sort(key=lambda x:(not x["configured"],x["model"]))
+            availability=info.get("availability","not_configured")
+            if kind=="provider" and availability=="configured":
+                cooldowns=info.get("cooldowns",{})
+                if cooldowns:
+                    availability="all_models_cooldown" if set(cooldowns)==set(info.get("models",())) else "some_models_cooldown"
             result.append({"type":kind,"id":label(name),"name":label(info.get("name",name)),
-                           "configured":present,"availability":info.get("availability","not_configured"),
+                           "configured":present,"availability":availability,
                            "models":entries,**summary(combined,now,hours)})
         result.sort(key=lambda x:(not x["configured"],x["type"],x["name"]))
         windows[hours]=result
@@ -298,7 +311,7 @@ class HealthService:
                     elif core.provider_cooldown_remaining(endpoint)>0:
                         cooldowns[m]="cooldown"
                 inventory[name]={"models":models,"availability":availability,"cooldowns":cooldowns}
-        online={node for node,conn in compute._connections.items() if not conn.closed}
+        online={node for node,conn in compute._connections.items() if not getattr(conn,"closed",False)}
         active=set(compute._active_inference_attempts)
         path=str(core.DB_PATH)
         self.snapshot=await asyncio.to_thread(build_snapshot,path,inventory,online,active,

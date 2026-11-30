@@ -140,7 +140,11 @@ def install_indexes(db):
     if "health_category" not in columns:
         db.execute("ALTER TABLE ProviderAttempts ADD COLUMN health_category TEXT")
     db.execute("CREATE INDEX IF NOT EXISTS idx_provider_attempts_health_time ON ProviderAttempts(created_at)")
-    db.execute("CREATE INDEX IF NOT EXISTS idx_logs_health_request ON Logs(request_id,provider_name,provider_model)")
+    log_columns={row[1] for row in db.execute("PRAGMA table_info(Logs)")}
+    if {"request_id","provider_name","provider_model"} <= log_columns:
+        db.execute("CREATE INDEX IF NOT EXISTS idx_logs_health_request ON Logs(request_id,provider_name,provider_model)")
+    elif "request_id" in log_columns:
+        db.execute("CREATE INDEX IF NOT EXISTS idx_logs_health_legacy_request ON Logs(request_id)")
 
 
 def _table(db, name):
@@ -155,10 +159,11 @@ def _limited(db, sql, params):
 def _read_records(db, now, inventory, workers, active, captured_at):
     records = defaultdict(list)
     cutoff = now-720*3600
-    cloud, cloud_cut = _limited(db, """
-        SELECT a.id,a.provider_name,a.provider_model,a.created_at,a.started_at,
-               a.action,a.status_code,a.total_ms,a.health_category,
-               CASE WHEN a.action='success' AND
+    log_columns={row[1] for row in db.execute("PRAGMA table_info(Logs)")}
+    has_timing={"request_id","provider_name","provider_model","status_code",
+                "stream_outcome","first_response_at"} <= log_columns
+    # Fixed SQL fragment selected by schema, never from input.
+    timing_sql = """CASE WHEN a.action='success' AND
                  (SELECT COUNT(*) FROM ProviderAttempts b WHERE b.request_id=a.request_id
                   AND b.provider_name=a.provider_name AND b.provider_model=a.provider_model
                   AND b.action='success')=1 AND
@@ -168,7 +173,11 @@ def _read_records(db, now, inventory, workers, active, captured_at):
                  THEN (SELECT l.first_response_at FROM Logs l WHERE l.request_id=a.request_id
                   AND l.provider_name=a.provider_name AND l.provider_model=a.provider_model
                   AND l.status_code=200 AND l.stream_outcome='completed')
-                 ELSE NULL END AS first_response_at
+                 ELSE NULL END""" if has_timing else "NULL"
+    cloud, cloud_cut = _limited(db, """
+        SELECT a.id,a.provider_name,a.provider_model,a.created_at,a.started_at,
+               a.action,a.status_code,a.total_ms,a.health_category,
+               """+timing_sql+""" AS first_response_at
         FROM ProviderAttempts a WHERE a.created_at>=?
         AND a.provider_name NOT LIKE 'compute-%'
         ORDER BY a.created_at DESC,a.id DESC LIMIT ?
@@ -216,7 +225,7 @@ def _read_records(db, now, inventory, workers, active, captured_at):
             records.setdefault(("worker",node,model),[])
     return records, {"cloud_truncated":cloud_cut,"compute_truncated":compute_cut,
                      "compute_audit_available":compute_present,
-                     "cloud_rows":len(cloud)}
+                     "cloud_rows":len(cloud),"cloud_timing_schema_available":has_timing}
 
 
 def build_snapshot(path, inventory, online, active, catalog, captured_at):

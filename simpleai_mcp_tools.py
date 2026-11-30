@@ -62,6 +62,11 @@ TOOLS = [
     spec("provider_attempts", "Inspect provider/Codex routing attempts, retry actions, status and structured error categories; never credentials.",
          {"request_id": string("Optional request ID",maxlen=64),
           "provider": string("Optional provider name",maxlen=128), **LIMIT}),
+    spec("provider_health", "Read cached observe-only provider and worker health, weighted outcomes, coverage and latency. No probes or routing changes.",
+         {"hours":{"type":"integer","enum":[1,24,168,720]},
+          "provider":string("Optional exact provider ID from overview; includes model details",maxlen=160),
+          "offset":bounded("Overview pagination offset",low=0,top=10000),
+          "limit":bounded("Overview page size",top=50)}),
     spec("proxy_runtime_logs", "Inspect bounded in-memory proxy Python error categories (not raw Docker stdout/stderr).",
          {"level":{"type":"string","enum":["", "warning","error","critical"]},**LIMIT}),
     spec("error_overview", "Aggregate recent request, provider and worker errors for quick debugging.", {}),
@@ -473,6 +478,10 @@ async def execute(name: str, args: dict, app) -> dict:
     if name == "worker_events": return {"events":_events(core,args)}
     if name == "request_logs": return {"logs":_logs(core,args)}
     if name == "provider_attempts": return {"attempts":_attempts(core,args)}
+    if name == "provider_health":
+        import provider_health
+        return provider_health.read(hours=args.get("hours",24),provider=args.get("provider",""),
+                                    offset=args.get("offset",0),limit=args.get("limit",20))
     if name == "proxy_runtime_logs": return runtime_log.events(level=args.get("level",""),limit=_limit(args))
     if name == "error_overview":
         return {"recent_request_failures":_logs(core,{"limit":35,"errors_only":True}),

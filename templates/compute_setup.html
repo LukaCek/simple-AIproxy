@@ -3,8 +3,8 @@
 <section class="mx-auto max-w-3xl space-y-6">
   <div class="rounded-2xl border border-slate-200 bg-white p-6">
     <h2 class="text-xl font-semibold">Add a Compute Worker</h2>
-    <p class="mt-2 text-sm text-slate-600">Install another isolated CPU worker on a Linux AMD64/ARM64 computer. The worker makes an outbound HTTPS/WSS connection; no incoming ports need to be opened.</p>
-    <p class="mt-2 text-sm text-slate-600">The installer needs Linux AMD64/ARM64, curl and a network connection. On Arch/Omarchy, Ubuntu/Debian and Fedora it can install missing Docker Engine, Compose v2 and Python 3, start and enable the Docker service, and request one-time sudo approval. If non-root Docker access is missing, it asks you explicitly before granting the root-equivalent docker group membership. It does not modify existing Compose projects or mount the host Docker socket into the worker.</p>
+    <p class="mt-2 text-sm text-slate-600">Install another isolated CPU worker on a Linux AMD64/ARM64 computer or an existing Docker host, including a NAS that supports Compose. The worker makes an outbound HTTPS/WSS connection; no incoming ports need to be opened.</p>
+    <p id="linux-intro" class="mt-2 text-sm text-slate-600">The installer needs Linux AMD64/ARM64, curl and a network connection. On Arch/Omarchy, Ubuntu/Debian and Fedora it can install missing Docker Engine, Compose v2 and Python 3, start and enable the Docker service, and request one-time sudo approval. If non-root Docker access is missing, it asks you explicitly before granting the root-equivalent docker group membership. It does not modify existing Compose projects or mount the host Docker socket into the worker.</p>
   </div>
 
   <form id="setup" class="rounded-2xl border bg-white p-6 space-y-5">
@@ -12,11 +12,13 @@
       <label class="text-sm font-medium">Worker name
         <input id="name" required pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,63}" value="oblak-vps-1" class="mt-1 block w-full rounded-lg border p-2">
       </label>
-      <label class="text-sm font-medium">Platform
+      <label class="text-sm font-medium">Installation method
         <select id="platform" class="mt-1 block w-full rounded-lg border p-2">
-          <option value="linux">Linux – AMD64 / ARM64</option>
+          <option value="linux">Linux – automatic installer (AMD64 / ARM64)</option>
+          <option value="compose">Docker Compose – NAS / Docker host (AMD64 / ARM64)</option>
           <option value="windows" disabled>Windows – later</option>
           <option value="mac" disabled>macOS – later</option>
+          <option value="android" disabled>Android – later</option>
         </select>
       </label>
       <label class="text-sm font-medium md:col-span-2">Public HTTPS Proxy URL
@@ -44,6 +46,7 @@
         </label>
       </div>
     </div>
+    <p id="compose-hint" class="hidden text-sm text-slate-600">Use an existing Linux Docker/Compose host. Set exact limits for the target machine, not the proxy. Paste the generated YAML into your NAS or Portainer stack editor. Automatic host updates and the TUI launcher are not installed by Compose alone.</p>
     <p id="profile-hint" class="text-xs text-slate-600">Auto Maximum: a stable Docker ceiling based on 85% of total physical RAM (at least 2 GiB left for host processes), not the temporarily free RAM. The worker checks live free RAM before loading models. It uses all CPU cores. For hosts that also run miners or other heavy workloads, choose Auto Shared or Manual.</p>
     <p class="text-xs text-amber-800">New workers cannot process private prompts unless you explicitly enable trust after enrollment. Keep the one-time code confidential.</p>
     <div id="status" role="status" aria-live="polite" class="hidden rounded-lg bg-slate-100 p-3 text-sm"></div>
@@ -52,7 +55,9 @@
 
   <div id="result" class="hidden rounded-2xl border bg-white p-6 space-y-4">
     <h3 class="font-semibold">Install on the worker computer</h3>
-    <p class="text-sm">The included enrollment code expires at <strong id="expires"></strong>. Run the full command in a terminal on the target computer. No additional prompt or second paste is needed.</p>
+    <p class="text-sm">The included enrollment code expires at <strong id="expires"></strong>.</p>
+    <div id="linux-result" class="space-y-4">
+    <p class="text-sm">Run the full command in a terminal on the target computer. No additional prompt or second paste is needed.</p>
     <p class="font-medium text-sm">1. Copy and run this one-line command (contains a secret):</p>
     <div class="flex gap-2 items-start">
       <pre class="min-w-0 flex-1 overflow-x-auto rounded-xl bg-slate-900 p-4 text-xs text-white"><code id="command"></code></pre>
@@ -62,9 +67,21 @@
     <p class="text-sm">After the worker connects, the installer automatically opens the interactive TUI in your terminal. Press <code>q</code> to exit. Any time later, open it from any directory with <code>simpleai-tui</code> (or <code>simpleai-tui WORKER_NAME</code> if multiple workers are installed). Open a new shell if <code>~/.local/bin</code> was not already on your PATH.</p>
     <p class="text-sm">Automatic updates are configured during installation on Linux hosts with systemd: four checks daily, no SSH session required, and rollback to the previous Docker image if reconnection fails. A one-time <code>sudo</code> prompt may be needed to keep user timers running after logout. Existing workers can opt in without reinstalling or losing models.</p>
     <p class="text-xs text-slate-600">For the isolated home test, run this on the same Linux machine where <code>simpleai-home-test</code> is already running. The installer uses its local CA/network and builds a separate worker project. For real VPS deployments, use the public HTTPS address.</p>
-    <p class="text-sm">2. Once completed, open <a href="/admin/compute-nodes" class="underline">Compute Nodes</a>, verify the new name appears independently, then test a harmless public prompt.</p>
+    </div>
+    <div id="compose-result" class="hidden space-y-4">
+      <p class="text-sm">Paste this complete YAML into the custom app / stack editor on your NAS or Docker host, or download it as <code>docker-compose.yml</code>. Deploy within 15 minutes.</p>
+      <p id="compose-staging" class="hidden text-xs text-amber-800">This is a local test image and requires the same host's staging network and CA. Do not deploy it on a remote NAS.</p>
+      <div class="flex gap-2 items-start">
+        <pre class="min-w-0 flex-1 overflow-x-auto rounded-xl bg-slate-900 p-4 text-xs text-white"><code id="standalone-compose"></code></pre>
+        <button id="copy-compose" type="button" class="rounded-lg border px-3 py-2 text-xs">Copy YAML</button>
+      </div>
+      <button id="download-standalone" type="button" class="rounded-lg border px-3 py-2 text-xs">Download YAML</button>
+      <p class="text-xs text-amber-800"><strong>Secret YAML:</strong> It contains a single-use enrollment token. Do not publish it. After successful registration, remove the token value from the stored stack configuration without deleting the persistent volumes. Use the same project and volumes when updating.</p>
+      <p class="text-sm">In a terminal, you can also run <code>docker compose up -d</code> in the directory containing the downloaded YAML. Update the image from your NAS or Docker host when the worker is idle; this method does not install host-side auto-updates.</p>
+    </div>
+    <p class="text-sm">Once completed, open <a href="/admin/compute-nodes" class="underline">Compute Nodes</a>, verify the new name appears independently, then test a harmless public prompt.</p>
     <details class="rounded-lg border p-3 text-sm">
-      <summary class="cursor-pointer font-medium">Alternative: download Compose files manually</summary>
+      <summary class="cursor-pointer font-medium">Alternative: download separate Compose and .env files</summary>
       <p class="mt-2 text-xs text-slate-600">Works for manual resource settings only. Keep the enrollment file private and remove its token after registration.</p>
       <div class="mt-2 flex flex-wrap gap-2">
         <button id="download-compose" type="button" class="rounded-lg border px-3 py-2 text-xs">docker-compose.yml</button>
@@ -78,6 +95,7 @@
   const $ = id => document.getElementById(id);
   const status = $("status");
   let files = null;
+  let linuxProfile = $("profile").value;
   const staging = {{ local_test_mode | tojson }};
   const configuredURL = {{ default_worker_url | tojson }};
   $("url").value = configuredURL || (location.protocol === "https:" ? location.origin : "");
@@ -108,14 +126,41 @@
        "Auto Maximum: up to ~85% of TOTAL host RAM (at least 2 GiB left for other processes); all CPU cores. This is a Docker hard ceiling, not preallocated RAM. Running other memory-heavy services can still exhaust the host." :
        "Auto Shared: up to ~55% of TOTAL host RAM (at least 2 GiB left for other processes); ~65% CPU. The worker checks live free RAM before model startup. Values are fixed until manually updated.");
   }
-  $("profile").addEventListener("change", syncProfile);
+  function clearResult() {
+    files = null;
+    $("result").classList.add("hidden");
+    $("command").textContent = "";
+    $("standalone-compose").textContent = "";
+    $("expires").textContent = "";
+  }
+  function syncPlatform() {
+    const compose = $("platform").value === "compose";
+    if (compose) {
+      linuxProfile = $("profile").value;
+      $("profile").value = "manual";
+    } else {
+      $("profile").value = linuxProfile;
+    }
+    $("profile").disabled = compose;
+    $("linux-intro").classList.toggle("hidden", compose);
+    $("compose-hint").classList.toggle("hidden", !compose);
+    $("generate").textContent = compose ? "Generate Docker Compose" : "Create one-line installation";
+    clearResult();
+    syncProfile();
+  }
+  $("profile").addEventListener("change", () => { clearResult(); syncProfile(); });
+  $("platform").addEventListener("change", syncPlatform);
   syncProfile();
   $("setup").addEventListener("submit", async event => {
     event.preventDefault();
+    clearResult();
     $("generate").disabled = true;
+    $("platform").disabled = true;
+    const method = $("platform").value;
     notice("Preparing a short-lived, one-time setup code...");
     try {
       const payload = {
+        installation: method,
         name: $("name").value.trim(),
         proxy_url: $("url").value.trim(),
         profile: $("profile").value,
@@ -124,6 +169,11 @@
         cpus: Number($("cpus").value),
         threads: Number($("threads").value)
       };
+      const sourceOrigin = location.origin;
+      if(method === "linux" && !sourceOrigin.startsWith("https://") &&
+         !(staging && sourceOrigin === "http://127.0.0.1:18180") &&
+         !(staging && sourceOrigin === "http://localhost:18180"))
+        throw new Error("Open this page via the public HTTPS proxy first.");
       const response = await fetch("/admin/api/compute/setup", {
         method:"POST", credentials:"same-origin", cache:"no-store",
         headers:{"Content-Type":"application/json","X-SimpleAI-Admin-Action":"1"},
@@ -131,27 +181,35 @@
       });
       const data = await response.json();
       if(!response.ok) throw new Error(data.detail || "Could not create installer");
-      files = {compose:data.compose,env:data.env};
-      const sourceOrigin = location.origin;
-      if(!sourceOrigin.startsWith("https://") && !(staging && sourceOrigin === "http://127.0.0.1:18180") &&
-         !(staging && sourceOrigin === "http://localhost:18180"))
-        throw new Error("Open this page via the public HTTPS proxy first.");
+      files = {compose:data.compose,env:data.env,standalone:data.standalone_compose};
+      const compose = method === "compose";
+      if (compose && !files.standalone) throw new Error("Standalone Compose was not returned by the server.");
+      $("linux-result").classList.toggle("hidden", compose);
+      $("compose-result").classList.toggle("hidden", !compose);
+      $("compose-staging").classList.toggle("hidden", !staging);
       const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
-      $("command").textContent =
+      $("standalone-compose").textContent = compose ? files.standalone : "";
+      if (!compose) $("command").textContent =
         "curl -fsSL " + quote(sourceOrigin + "/compute/install.sh") +
         " | bash -s -- " + quote(sourceOrigin) + " " + quote(data.install_code);
       $("expires").textContent = new Date(data.expires_at*1000).toLocaleString();
       $("result").classList.remove("hidden");
       $("download-compose").disabled = payload.profile !== "manual";
       $("download-env").disabled = payload.profile !== "manual";
-      notice("Installer ready. Copy the ONE command. It includes the short-lived secret code.");
-    } catch(error) { notice(error.message || "Setup failed"); }
-    finally { $("generate").disabled = false; }
+      notice(compose ? "Docker Compose ready. Copy the YAML; it contains a short-lived secret." : "Installer ready. Copy the ONE command. It includes the short-lived secret code.");
+    } catch(error) { clearResult(); notice(error.message || "Setup failed"); }
+    finally { $("generate").disabled = false; $("platform").disabled = false; }
   });
   $("copy-command").addEventListener("click", async () => {
     try { await navigator.clipboard.writeText($("command").textContent); notice("Command copied."); }
     catch (_) { notice("Copy blocked by browser. Select the command manually."); }
   });
+  $("copy-compose").addEventListener("click", async () => {
+    if (!files || !files.standalone) return;
+    try { await navigator.clipboard.writeText(files.standalone); notice("YAML copied."); }
+    catch (_) { notice("Copy blocked by browser. Select the YAML manually or download it."); }
+  });
+  $("download-standalone").addEventListener("click", () => files && files.standalone && save("docker-compose.yml", files.standalone));
   $("download-compose").addEventListener("click", () => files && save("docker-compose.yml",files.compose));
   $("download-env").addEventListener("click", () => files && save(".env",files.env));
 })();

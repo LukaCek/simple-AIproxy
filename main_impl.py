@@ -2728,6 +2728,15 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
         attempt_no += 1
         return attempt_no, datetime.utcnow().isoformat(), time.monotonic()
 
+    import circuit_breaker as shadow
+    shadow_ticket = None
+    shadow_retry_hint = None
+
+    def shadow_finish(action, status=None, error=None, category=None):
+        nonlocal shadow_ticket
+        ticket, shadow_ticket = shadow_ticket, None
+        shadow.observe_finish(ticket, action, status, category, error, shadow_retry_hint)
+
     def record_attempt(
         number: int,
         provider_name: str,
@@ -2740,6 +2749,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
         *,
         health_category: Optional[str] = None,
     ) -> None:
+        shadow_finish(action, status_code, error, health_category)
         attempt_ended_at = datetime.utcnow().isoformat()
         attempt_total_ms = (time.monotonic() - attempt_started_monotonic) * 1000
         insert_provider_attempt(
@@ -2780,6 +2790,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
         ) if fallback_client_error else 0.0)
         cooldown_remaining = max(cooldown_remaining, unavailable_remaining)
         if cooldown_remaining > 0:
+            shadow.observe_skip(endpoint)
             number, attempt_started_at, attempt_started_monotonic = begin_attempt()
             cooldown_kind = "free-pool unavailable model" if unavailable_remaining > 0 else "provider cooldown"
             cooldown_reason = f"{cooldown_kind} active ({cooldown_remaining:.1f}s remaining)"
@@ -2814,6 +2825,8 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
             continue
 
         number, attempt_started_at, attempt_started_monotonic = begin_attempt()
+        shadow_ticket = shadow.observe_start(endpoint)
+        shadow_retry_hint = None
         compute_returned = False
         try:
             await ensure_provider_token(endpoint)
@@ -2870,6 +2883,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                 return output
             if api_mode in {"openai_responses", "codex_responses"}:
                 response = await send_responses_adapter(endpoint, provider_payload)
+                shadow_retry_hint = shadow.response_hint(response)
                 content = response.content
                 first_response_at = datetime.utcnow().isoformat()
                 content_type = response.headers.get("content-type", "")
@@ -2926,6 +2940,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
             target_url = resolve_endpoint_url(endpoint)
             request_obj = http_client.build_request("POST", target_url, json=provider_payload, headers=headers)
             response = await http_client.send(request_obj, stream=True)
+            shadow_retry_hint = shadow.response_hint(response)
             content_type = response.headers.get("content-type", "application/json")
             if response.status_code != 200:
                 initial_content = await response.aread()
@@ -2937,8 +2952,11 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                         await response.aclose()
                         provider_payload = sanitized_payload
                         number, attempt_started_at, attempt_started_monotonic = begin_attempt()
+                        shadow_ticket = shadow.observe_start(endpoint)
+                        shadow_retry_hint = None
                         request_obj = http_client.build_request("POST", target_url, json=provider_payload, headers=headers)
                         response = await http_client.send(request_obj, stream=True)
+                        shadow_retry_hint = shadow.response_hint(response)
                         content_type = response.headers.get("content-type", "application/json")
             if response.status_code == 200:
                 if payload.get("stream"):
@@ -2963,6 +2981,8 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                             error_msg = "Upstream stream interrupted"
                             raise
                         finally:
+                            shadow_finish("success" if stream_outcome == "completed" else
+                                          "stream_error" if stream_outcome == "interrupted" else "stream_cancelled", 200)
                             await response.aclose()
                             if stream_outcome == "completed":
                                 clear_provider_cooldown(endpoint)
@@ -3017,6 +3037,9 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
             ended_at, first_ms, total_ms = timing(first_response_at)
             insert_log(api_key_value, api_key_name, requested_model, requested_model, provider_name, provider_model, response.status_code, started_at, first_response_at, ended_at, first_ms, total_ms, prompt_text, None, error_msg, request_id=request_id)
             return Response(content, status_code=response.status_code, media_type=content_type)
+        except asyncio.CancelledError:
+            shadow_finish("stream_cancelled")
+            raise
         except ComputeInferenceError as exc:
             # A local worker may already have executed; do not automatically
             # run the same request on another worker or external provider.

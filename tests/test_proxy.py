@@ -1304,3 +1304,53 @@ def test_expired_provider_cooldown_is_removed():
     main.provider_cooldowns[key] = main.time.monotonic() - 1
     assert main.provider_cooldown_remaining(endpoint) == 0
     assert key not in main.provider_cooldowns
+
+
+
+def test_circuit_shadow_never_changes_real_admission(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import circuit_breaker as cb
+    import main_impl as core
+
+    setup_key_db(tmp_path, monkeypatch)
+
+    class ShadowClient(FakeChatClient):
+        async def send(self, request, stream=False):
+            if request.extensions["json_payload"].get("stream"):
+                self.hosts.append(request.url.host)
+                self.requests.append(request)
+                return httpx.Response(
+                    200,
+                    content=b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n',
+                    headers={"content-type":"text/event-stream"},
+                    request=request,
+                )
+            return await super().send(request, stream=stream)
+
+    fake=ShadowClient()
+    desired_config={
+        "providers":[{"name":"p","url":"http://p.local/v1","api_key":"k","models":["m"]}],
+        "groups":{"g":{"strategy":"fallback","members":[{"provider":"p","model":"m"}]}},
+    }
+    # The shadow circuit is OPEN but the legacy cooldown store is empty.
+    # Neither streaming nor non-streaming may be denied by the simulation.
+    engine=cb.Engine()
+    ticket=engine.start(("p","m"))
+    engine.finish(ticket,"rate_limited",retry_hint="600")
+    service=SimpleNamespace(ready=True,path=str(core.DB_PATH),core=core,engine=engine,observer_errors=0)
+    with TestClient(main.app) as client:
+        monkeypatch.setattr(cb,"_service",service)
+        monkeypatch.setattr(main,"http_client",fake)
+        main.config_data=desired_config
+        for stream in (False,True):
+            result=client.post("/v1/chat/completions",
+                headers={"Authorization":"Bearer test-key"},
+                json={"model":"g","stream":stream,"messages":[{"role":"user","content":"test"}]})
+            assert result.status_code==200,result.text
+            if stream:
+                assert "[DONE]" in result.text
+        assert fake.hosts==["p.local","p.local"]
+        assert engine.states[("p","m")].would_block==2
+        assert engine.states[("p","m")].phase=="open"
+        assert service.observer_errors==0

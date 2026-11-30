@@ -389,6 +389,15 @@ async def chat_completions(
         attempt_no += 1
         return attempt_no, datetime.utcnow().isoformat(), time.monotonic()
 
+    import circuit_breaker as shadow
+    shadow_ticket = None
+    shadow_retry_hint = None
+
+    def shadow_finish(action, status=None, error=None, category=None):
+        nonlocal shadow_ticket
+        ticket, shadow_ticket = shadow_ticket, None
+        shadow.observe_finish(ticket, action, status, category, error, shadow_retry_hint)
+
     def record_attempt(
         number: int,
         provider_name: str,
@@ -401,6 +410,7 @@ async def chat_completions(
         *,
         health_category: Optional[str] = None,
     ) -> None:
+        shadow_finish(action, status_code, error, health_category)
         _impl.insert_provider_attempt(
             request_id,
             number,
@@ -428,6 +438,7 @@ async def chat_completions(
         ) if fallback_client_error else 0.0)
         cooldown_remaining = max(cooldown_remaining, unavailable_remaining)
         if cooldown_remaining > 0:
+            shadow.observe_skip(endpoint)
             number, attempt_started_at, attempt_started_monotonic = begin_attempt()
             cooldown_kind = "free-pool unavailable model" if unavailable_remaining > 0 else "provider cooldown"
             cooldown_reason = f"{cooldown_kind} active ({cooldown_remaining:.1f}s remaining)"
@@ -464,6 +475,8 @@ async def chat_completions(
             continue
 
         number, attempt_started_at, attempt_started_monotonic = begin_attempt()
+        shadow_ticket = shadow.observe_start(endpoint)
+        shadow_retry_hint = None
         response: Optional[httpx.Response] = None
         compute_returned = False
         try:
@@ -579,6 +592,7 @@ async def chat_completions(
             )
             response = await _impl.http_client.send(request_obj, stream=True)
             upstream_status = response.status_code
+            shadow_retry_hint = shadow.response_hint(response)
             content_type = response.headers.get("content-type", "application/json")
             buffered_error_content: Optional[bytes] = None
 
@@ -609,6 +623,8 @@ async def chat_completions(
                         provider_payload = sanitized_payload
                         upstream_payload = provider_payload
                         number, attempt_started_at, attempt_started_monotonic = begin_attempt()
+                        shadow_ticket = shadow.observe_start(endpoint)
+                        shadow_retry_hint = None
                         request_obj = _impl.http_client.build_request(
                             "POST",
                             target_url,
@@ -619,6 +635,7 @@ async def chat_completions(
                             request_obj, stream=True
                         )
                         upstream_status = response.status_code
+                        shadow_retry_hint = shadow.response_hint(response)
                         content_type = response.headers.get(
                             "content-type", "application/json"
                         )
@@ -758,6 +775,8 @@ async def chat_completions(
                     stream_error = "Upstream stream interrupted"
                     raise
                 finally:
+                    shadow_finish("success" if stream_outcome == "completed" else
+                                  "stream_error" if stream_outcome == "interrupted" else "stream_cancelled", 200)
                     await response.aclose()
                     if stream_outcome == "completed":
                         _impl.clear_provider_cooldown(endpoint)
@@ -815,6 +834,9 @@ async def chat_completions(
                 },
             )
 
+        except asyncio.CancelledError:
+            shadow_finish("stream_cancelled")
+            raise
         except ComputeInferenceError as exc:
             error_msg = str(exc)
             record_attempt(number, provider_name, provider_model, exc.status_code,

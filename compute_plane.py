@@ -1286,7 +1286,13 @@ async def claim_install_plan(request: Request):
 async def generate_worker_setup(request: Request) -> JSONResponse:
     """Issue short-lived credentials only on explicit admin action."""
     try:
-        settings = validate_setup(await request.json())
+        data = await request.json()
+        settings = validate_setup(data)
+        method = data.get("installation", "linux")
+        if method not in ("linux", "compose"):
+            raise ValueError("Invalid installation method")
+        if method == "compose" and settings["profile"] != "manual":
+            raise ValueError("Docker Compose requires manual resource limits")
     except (ValueError, TypeError) as exc:
         raise HTTPException(400, str(exc)) from exc
     # This development-only switch is set exclusively by the isolated
@@ -1305,6 +1311,8 @@ async def generate_worker_setup(request: Request) -> JSONResponse:
         "env": env_text(settings, enrollment["token"]),
         "install_code": enrollment["token"],
         "expires_at": enrollment["expires_at"],
+        **({"standalone_compose": compose_text(settings, enrollment_token=enrollment["token"])}
+           if method == "compose" else {}),
         "instructions": [
             "Save docker-compose.yml and .env in the same empty folder.",
             "Protect .env with chmod 600 .env and do not commit or share it.",

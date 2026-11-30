@@ -62,7 +62,60 @@ def test_setup_endpoint_issues_no_store_short_lived_enrollment(tmp_path, monkeyp
         assert "WORKER_ENROLLMENT_TOKEN=" in data["env"]
         assert "WORKER_ENROLLMENT_TOKEN=" not in data["compose"]
         assert data["expires_at"] > 0
+        assert "standalone_compose" not in data
+        headers = {"X-SimpleAI-Admin-Action": "1"}
+        auth = ("admin", "admin")
+        assert client.post(path, json={**VALID, "installation": "compose", "profile": "auto_max"},
+                           auth=auth, headers=headers).status_code == 400
+        assert client.post(path, json={**VALID, "installation": "other"},
+                           auth=auth, headers=headers).status_code == 400
+        generated = client.post(path, json={**VALID, "installation": "compose"},
+                                auth=auth, headers=headers)
+        assert generated.status_code == 200, generated.text
+        assert generated.headers["cache-control"] == "no-store"
+        nas = generated.json()
+        worker = yaml.safe_load(nas["standalone_compose"])["services"]["compute-worker"]
+        assert worker["environment"]["WORKER_ENROLLMENT_TOKEN"] == nas["install_code"]
+        assert nas["install_code"] not in nas["compose"]
+        assert worker["environment"]["SIMPLEAI_PROXY_URL"] == VALID["proxy_url"]
+        assert client.post("/compute/enroll", json={"token": nas["install_code"], "name": VALID["name"]}).status_code == 200
+        assert client.post("/compute/enroll", json={"token": nas["install_code"], "name": VALID["name"]}).status_code == 401
         assert client.get("/admin/compute-setup", auth=("admin", "admin")).status_code == 200
+
+
+def test_standalone_compose_contains_validated_limits_and_single_use_secret():
+    token = "PRIVATE_TOKEN" * 4
+    settings = validate_setup(VALID)
+    standalone = compose_text(settings, enrollment_token=token)
+    service = yaml.safe_load(standalone)["services"]["compute-worker"]
+    assert service["environment"]["SIMPLEAI_PROXY_URL"] == VALID["proxy_url"]
+    assert service["environment"]["WORKER_ENROLLMENT_TOKEN"] == token
+    assert service["environment"]["WORKER_THREADS"] == "2"
+    assert service["environment"]["WORKER_DISK_LIMIT_GB"] == "8"
+    assert service["mem_limit"] == service["memswap_limit"] == "4g"
+    assert service["cpus"] == 2.0
+    assert service["read_only"] is True
+    assert service["cap_drop"] == ["ALL"]
+    assert service["volumes"] == ["worker-data:/data", "worker-models:/models"]
+    assert "docker.sock" not in standalone
+    assert "${" not in standalone
+    assert token not in compose_text(settings)
+    with pytest.raises(ValueError):
+        compose_text(settings, enrollment_token="invalid")
+    with pytest.raises(ValueError):
+        compose_text({**settings, "profile": "auto_max"}, enrollment_token=token)
+
+
+def test_wizard_has_dedicated_compose_mode_and_secret_handling():
+    from pathlib import Path
+    wizard = (Path(__file__).resolve().parents[1] / "templates" / "compute_setup.html").read_text()
+    assert '<option value="compose">' in wizard
+    assert '$("profile").value = "manual";' in wizard
+    assert 'installation: method' in wizard
+    assert 'data.standalone_compose' in wizard
+    assert 'navigator.clipboard.writeText(files.standalone)' in wizard
+    assert '$("standalone-compose").textContent = "";' in wizard
+    assert 'Automatic host updates and the TUI launcher are not installed' in wizard
 
 
 def test_auto_profiles_require_host_measurements_and_keep_docker_unprivileged():

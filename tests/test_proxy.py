@@ -1354,3 +1354,40 @@ def test_circuit_shadow_never_changes_real_admission(tmp_path, monkeypatch):
         assert engine.states[("p","m")].would_block==2
         assert engine.states[("p","m")].phase=="open"
         assert service.observer_errors==0
+
+
+
+def test_quota_observer_does_not_block_json_or_sse(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import main_impl as core
+    import quota_manager as quota
+
+    setup_key_db(tmp_path, monkeypatch)
+    class UsageClient(FakeChatClient):
+        async def send(self, request, stream=False):
+            self.hosts.append(request.url.host)
+            self.requests.append(request)
+            if request.extensions["json_payload"].get("stream"):
+                return httpx.Response(200,request=request,headers={"content-type":"text/event-stream"},
+                    content=b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: {"choices":[],"usage":{"total_tokens":7}}\n\ndata: [DONE]\n\n')
+            return httpx.Response(200,request=request,json={"choices":[{"message":{"content":"ok"}}],"usage":{"total_tokens":5}})
+    fake=UsageClient()
+    config={"providers":[{"name":"p","url":"http://p.local/v1","api_key":"k","models":["m"]}],
+            "groups":{"g":{"strategy":"fallback","members":[{"provider":"p","model":"m"}]}}}
+    ledger=quota.Ledger()
+    service=SimpleNamespace(ready=True,path=str(core.DB_PATH),core=core,ledger=ledger,errors=0)
+    with TestClient(main.app) as client:
+        monkeypatch.setattr(quota,"_service",service)
+        monkeypatch.setattr(main,"http_client",fake)
+        main.config_data=config
+        for stream in (False,True):
+            result=client.post("/v1/chat/completions",headers={"Authorization":"Bearer test-key"},
+                               json={"model":"g","stream":stream,"messages":[{"role":"user","content":"test"}]})
+            assert result.status_code==200,result.text
+            if stream:
+                assert "[DONE]" in result.text
+        assert fake.hosts==["p.local","p.local"]
+        assert not ledger.active
+        assert ledger.window(("p","m"),60,quota.time.time())["reported_tokens"]==12
+        assert service.errors==0

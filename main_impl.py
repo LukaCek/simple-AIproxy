@@ -2729,11 +2729,16 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
         return attempt_no, datetime.utcnow().isoformat(), time.monotonic()
 
     import circuit_breaker as shadow
+    import quota_manager as quota
+
+    quota_ticket = None
     shadow_ticket = None
     shadow_retry_hint = None
 
     def shadow_finish(action, status=None, error=None, category=None):
-        nonlocal shadow_ticket
+        nonlocal shadow_ticket, quota_ticket
+        qticket, quota_ticket = quota_ticket, None
+        quota.observe_finish(qticket, action, status, category)
         ticket, shadow_ticket = shadow_ticket, None
         shadow.observe_finish(ticket, action, status, category, error, shadow_retry_hint)
 
@@ -2882,9 +2887,12 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                 insert_log(api_key_value, api_key_name, requested_model, requested_model, provider_name, provider_model, 200, started_at, None, ended_at, first_ms, total_ms, prompt_text, output_text, None, request_id=request_id)
                 return output
             if api_mode in {"openai_responses", "codex_responses"}:
+                quota_ticket = quota.observe_start(endpoint, provider_payload)
                 response = await send_responses_adapter(endpoint, provider_payload)
+                quota.observe_response(quota_ticket, response)
                 shadow_retry_hint = shadow.response_hint(response)
                 content = response.content
+                quota.observe_body(quota_ticket, content)
                 first_response_at = datetime.utcnow().isoformat()
                 content_type = response.headers.get("content-type", "")
                 raw_text = content.decode("utf-8", errors="replace")
@@ -2939,11 +2947,14 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
             headers = build_provider_headers(endpoint)
             target_url = resolve_endpoint_url(endpoint)
             request_obj = http_client.build_request("POST", target_url, json=provider_payload, headers=headers)
+            quota_ticket = quota.observe_start(endpoint, provider_payload)
             response = await http_client.send(request_obj, stream=True)
+            quota.observe_response(quota_ticket, response)
             shadow_retry_hint = shadow.response_hint(response)
             content_type = response.headers.get("content-type", "application/json")
             if response.status_code != 200:
                 initial_content = await response.aread()
+                quota.observe_body(quota_ticket, initial_content)
                 initial_error_text = initial_content.decode("utf-8", errors="replace")
                 if is_unsupported_reasoning_content_error(response.status_code, initial_error_text):
                     sanitized_payload = payload_without_reasoning_content(provider_payload)
@@ -2955,7 +2966,9 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                         shadow_ticket = shadow.observe_start(endpoint)
                         shadow_retry_hint = None
                         request_obj = http_client.build_request("POST", target_url, json=provider_payload, headers=headers)
+                        quota_ticket = quota.observe_start(endpoint, provider_payload)
                         response = await http_client.send(request_obj, stream=True)
+                        quota.observe_response(quota_ticket, response)
                         shadow_retry_hint = shadow.response_hint(response)
                         content_type = response.headers.get("content-type", "application/json")
             if response.status_code == 200:
@@ -2967,6 +2980,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                         stream_outcome = "cancelled"
                         try:
                             async for chunk in response.aiter_bytes():
+                                quota.observe_bytes(quota_ticket, chunk)
                                 if chunk and first_response_at is None:
                                     first_response_at = datetime.utcnow().isoformat()
                                 if chunk and len(captured) < 12000:
@@ -3000,6 +3014,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                             insert_log(api_key_value, api_key_name, requested_model, requested_model, provider_name, provider_model, 200, started_at, first_response_at, ended_at, first_ms, total_ms, prompt_text, output_text, error_msg, request_id=request_id, stream_outcome=stream_outcome)
                     return StreamingResponse(proxy_stream(), status_code=200, media_type=content_type)
                 content = await response.aread()
+                quota.observe_body(quota_ticket, content)
                 await response.aclose()
                 first_response_at = datetime.utcnow().isoformat()
                 raw_text = content.decode("utf-8", errors="replace")
@@ -3019,6 +3034,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                 return Response(content, status_code=200, media_type=content_type)
 
             content = await response.aread()
+            quota.observe_body(quota_ticket, content)
             await response.aclose()
             first_response_at = datetime.utcnow().isoformat()
             error_msg = content.decode("utf-8", errors="replace")

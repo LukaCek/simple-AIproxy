@@ -1,0 +1,94 @@
+{% extends "layout.html" %}
+{% block content %}
+<section class="rounded-3xl border border-slate-200 bg-white p-4 sm:p-6 shadow-sm">
+  <div class="flex flex-wrap items-center justify-between gap-3">
+    <div><h1 class="text-xl font-semibold">Quota Management</h1>
+    <p class="text-sm text-slate-500 mt-1">Observe only · no requests blocked, no extra provider calls.</p></div>
+    <button id="q-refresh" class="rounded-lg border px-3 py-2 text-sm" type="button">Refresh</button>
+  </div>
+  <p id="q-status" role="status" class="my-3 text-sm text-slate-600">Loading observations…</p>
+  <div class="rounded-xl border p-3 mb-4">
+    <h2 class="font-semibold">Codex account windows</h2>
+    <p class="text-xs text-slate-500">Reported by the existing usage cache; additional pools are separate.</p>
+    <div id="q-codex" class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3 mt-2"></div>
+  </div>
+  <div class="flex flex-wrap items-center gap-2">
+    <label for="q-filter" class="text-sm">Provider</label><input id="q-filter" placeholder="Exact provider name" class="rounded-lg border p-2 text-sm">
+    <button id="q-apply" class="rounded-lg border px-3 py-2 text-sm" type="button">Filter</button>
+  </div>
+  <div id="q-models" class="grid gap-3 lg:grid-cols-2 mt-3"></div>
+  <div class="mt-4 flex gap-2 items-center text-sm">
+    <button id="q-prev" class="rounded-lg border px-3 py-2 disabled:opacity-40" type="button">Previous</button>
+    <button id="q-next" class="rounded-lg border px-3 py-2 disabled:opacity-40" type="button">Next</button>
+    <span id="q-count"></span>
+  </div>
+  <details class="mt-4 text-xs text-slate-600"><summary class="cursor-pointer font-semibold">Accounting scope and limitations</summary><div id="q-notes" class="mt-2 space-y-1"></div></details>
+</section>
+<script>
+(() => {
+  const id=x=>document.getElementById(x);
+  const el=(tag,cls,value)=>{const e=document.createElement(tag);e.className=cls;if(value!==undefined)e.textContent=String(value);return e;};
+  const num=v=>Number.isFinite(v)?v.toLocaleString():"—";
+  const date=v=>Number.isFinite(v)?new Date(v*1000).toLocaleString():"Unknown";
+  const stat=(label,value)=>{const e=el("div","rounded-lg bg-slate-50 p-2 min-w-0");e.append(el("p","text-xs text-slate-500",label),el("p","text-sm font-semibold tabular-nums break-words",value));return e;};
+  function meter(value,max){
+    const bar=el("div","h-2 bg-slate-100 rounded-full overflow-hidden mt-2");
+    if(Number.isFinite(value)&&Number.isFinite(max)&&max>0){
+      const frac=Math.max(0,Math.min(1,value/max));
+      const f=el("div","h-2 "+(frac>=.9?"bg-red-500":frac>=.7?"bg-amber-500":"bg-green-600"));f.style.width=(frac*100)+"%";bar.append(f);
+    }return bar;
+  }
+  function windowCard(w){
+    const box=el("div","border rounded-lg p-2 text-xs");
+    box.append(el("p","font-semibold break-words",w.unit+" · "+w.source+(w.stale?" · stale":"")+(w.partial?" · partial":"")));
+    box.append(el("p","text-sm tabular-nums",num(w.remaining)+" / "+num(w.limit)+" remaining"));
+    if(w.used!==undefined)box.append(el("p","text-slate-600","Local used "+num(w.used)+" · reserved "+num(w.reserved)));
+    if(w.remaining!==null&&w.remaining!==undefined&&!w.stale)box.append(meter(w.limit-w.remaining,w.limit));
+    box.append(el("p","mt-1 text-slate-500",w.scope.replaceAll("_"," ")+" · reset "+date(w.reset_at)));
+    return box;
+  }
+  function modelCard(row){
+    const box=el("div","border rounded-xl p-3 min-w-0");
+    box.append(el("p","font-semibold break-words",row.provider),el("p","text-sm text-slate-600 break-words",row.model+(row.configured?"":" · historical")));
+    box.append(el("p","text-xs mt-1 text-slate-500","Health: "+num(row.health_score)+" · Circuit (shadow): "+(row.circuit_shadow||"—")));
+    const w=row.day||{},m=row.minute||{};
+    const g=el("div","grid grid-cols-2 sm:grid-cols-3 gap-2 mt-2");
+    for(const [k,v] of [["Attempts / 24h",w.attempts],["Active / 60s",m.active],["Reported tokens / 24h",w.reported_tokens],["Estimated tokens / 24h",w.estimated_tokens],["Reserved / 24h",w.reserved_tokens],["Missing usage / 24h",w.missing_usage],["Unbounded estimates",w.unbounded_estimates],["Would exceed / 24h",w.would_exceed],["429 / 24h",w.rate_limited]])g.append(stat(k,num(v)));
+    box.append(g);
+    if(row.retry_at)box.append(el("p","mt-2 text-sm text-amber-700","Reported retry after: "+date(row.retry_at)));
+    const windows=el("div","grid gap-2 mt-3 sm:grid-cols-2");
+    for(const w of row.windows||[])windows.append(windowCard(w));
+    if(!windows.childNodes.length)windows.append(el("p","text-xs text-slate-500","Quota unknown · local usage only."));
+    box.append(windows);return box;
+  }
+  function codexCard(w){
+    const box=el("div","border rounded-lg p-3");
+    box.append(el("p","text-sm font-semibold break-words",w.provider+" · "+w.pool),el("p","text-xs text-slate-500",w.window+" · "+(w.stale?"stale":"reported")),el("p","text-lg font-semibold",num(w.remaining_percent)+"% remaining"));
+    if(!w.stale&&w.remaining_percent!==null)box.append(meter(100-w.remaining_percent,100));
+    box.append(el("p","text-xs text-slate-500 mt-1","Reset "+date(w.reset_at)));return box;
+  }
+  let offset=0,filter="",pending=false,next=null;
+  async function refresh(){
+    if(pending||document.hidden)return;
+    pending=true;const wanted=offset,name=filter;
+    try{
+      const r=await fetch("/admin/api/quotas?"+new URLSearchParams({provider:name,offset:String(wanted),limit:"30"}),{cache:"no-store",signal:AbortSignal.timeout(4000)});
+      if(!r.ok)throw Error("unavailable");const d=await r.json();if(wanted!==offset||name!==filter)return;
+      id("q-status").textContent="Observe only · "+d.status+" · updated "+date(d.generated_at)+" · saved "+date(d.persisted_at)+" · errors "+(d.observer_errors||0)+" · capacity drops "+(d.capacity_drops||0);
+      id("q-models").replaceChildren(...(d.models||[]).map(modelCard));
+      if(!(d.models||[]).length)id("q-models").append(el("p","text-sm text-slate-500","No matching model observations."));
+      id("q-codex").replaceChildren(...(d.codex||[]).map(codexCard));
+      if(!(d.codex||[]).length)id("q-codex").append(el("p","text-sm text-slate-500","No reported account windows available."));
+      id("q-notes").replaceChildren(...(d.notes||[]).map(n=>el("p","",n)));
+      next=d.next_offset??null;id("q-prev").disabled=offset===0;id("q-next").disabled=next===null;id("q-count").textContent=(d.total||0)+" model endpoints";
+    }catch(e){id("q-status").textContent="Quota data unavailable; previous values may be stale.";}
+    finally{pending=false;if(wanted!==offset||name!==filter)refresh();}
+  }
+  id("q-refresh").onclick=refresh;
+  id("q-apply").onclick=()=>{filter=id("q-filter").value.trim();offset=0;refresh();};
+  id("q-prev").onclick=()=>{offset=Math.max(0,offset-30);refresh();};
+  id("q-next").onclick=()=>{if(next!==null){offset=next;refresh();}};
+  refresh();setInterval(refresh,10000);
+})();
+</script>
+{% endblock %}

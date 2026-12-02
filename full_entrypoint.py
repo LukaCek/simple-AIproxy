@@ -39,6 +39,10 @@ _provider_health.install(_impl, _compute_plane)
 import circuit_breaker as _circuit_breaker
 _circuit_breaker.install(_impl)
 
+# Passive accounting only: no admission decisions or additional provider requests.
+import quota_manager as _quota_manager
+_quota_manager.install(_impl)
+
 # Optional remote MCP lives on the existing HTTPS proxy host, no extra port.
 # Access is deny-by-default until a separate MCP token is generated.
 import simpleai_mcp as _simpleai_mcp

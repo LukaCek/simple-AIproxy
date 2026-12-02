@@ -390,11 +390,16 @@ async def chat_completions(
         return attempt_no, datetime.utcnow().isoformat(), time.monotonic()
 
     import circuit_breaker as shadow
+    import quota_manager as quota
+
+    quota_ticket = None
     shadow_ticket = None
     shadow_retry_hint = None
 
     def shadow_finish(action, status=None, error=None, category=None):
-        nonlocal shadow_ticket
+        nonlocal shadow_ticket, quota_ticket
+        qticket, quota_ticket = quota_ticket, None
+        quota.observe_finish(qticket, action, status, category)
         ticket, shadow_ticket = shadow_ticket, None
         shadow.observe_finish(ticket, action, status, category, error, shadow_retry_hint)
 
@@ -590,7 +595,9 @@ async def chat_completions(
                 json=upstream_payload,
                 headers=_impl.build_provider_headers(endpoint),
             )
+            quota_ticket = quota.observe_start(endpoint, upstream_payload)
             response = await _impl.http_client.send(request_obj, stream=True)
+            quota.observe_response(quota_ticket, response)
             upstream_status = response.status_code
             shadow_retry_hint = shadow.response_hint(response)
             content_type = response.headers.get("content-type", "application/json")
@@ -598,6 +605,7 @@ async def chat_completions(
 
             if upstream_status != 200:
                 buffered_error_content = await response.aread()
+                quota.observe_body(quota_ticket, buffered_error_content)
                 initial_error_text = buffered_error_content.decode("utf-8", errors="replace")
                 if (
                     not responses_mode
@@ -631,9 +639,11 @@ async def chat_completions(
                             json=upstream_payload,
                             headers=_impl.build_provider_headers(endpoint),
                         )
+                        quota_ticket = quota.observe_start(endpoint, upstream_payload)
                         response = await _impl.http_client.send(
                             request_obj, stream=True
                         )
+                        quota.observe_response(quota_ticket, response)
                         upstream_status = response.status_code
                         shadow_retry_hint = shadow.response_hint(response)
                         content_type = response.headers.get(
@@ -650,6 +660,8 @@ async def chat_completions(
                     if buffered_error_content is not None
                     else await response.aread()
                 )
+                if buffered_error_content is None:
+                    quota.observe_body(quota_ticket, content)
                 await response.aclose()
                 response = None
                 raw_text = content.decode("utf-8", errors="replace")
@@ -710,6 +722,7 @@ async def chat_completions(
 
             if "text/html" in content_type.lower():
                 content = await response.aread()
+                quota.observe_body(quota_ticket, content)
                 await response.aclose()
                 response = None
                 raw_text = content.decode("utf-8", errors="replace")
@@ -741,6 +754,7 @@ async def chat_completions(
                     first_response_at = datetime.utcnow().isoformat()
 
             def capture(chunk: bytes) -> None:
+                quota.observe_bytes(quota_ticket, chunk)
                 if len(captured) < 12000:
                     captured.extend(chunk[: 12000 - len(captured)])
 

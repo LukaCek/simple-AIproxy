@@ -71,6 +71,10 @@ TOOLS = [
          {"provider":string("Optional exact provider name",maxlen=160),
           "offset":bounded("Pagination offset",low=0,top=10000),
           "limit":bounded("Page size",top=100)}),
+    spec("quota_management", "Read passive quota accounting, actual token usage, local estimates and reported quota windows. No provider calls or enforcement.",
+         {"provider":string("Optional exact provider name",maxlen=160),
+          "offset":bounded("Pagination offset",low=0,top=10000),
+          "limit":bounded("Page size",top=100)}),
     spec("proxy_runtime_logs", "Inspect bounded in-memory proxy Python error categories (not raw Docker stdout/stderr).",
          {"level":{"type":"string","enum":["", "warning","error","critical"]},**LIMIT}),
     spec("error_overview", "Aggregate recent request, provider and worker errors for quick debugging.", {}),
@@ -461,7 +465,8 @@ async def execute(name: str, args: dict, app) -> dict:
                 "SELECT 1 FROM MCPOAuthRefresh "
                 "WHERE family=? AND revoked=0 AND expires_at>? LIMIT 1",
                 (latest["family"],now)).fetchone())
-        return {"status":"ok","service":"SimpleAI Proxy","time_utc":datetime.now(timezone.utc).isoformat(),
+        import quota_manager
+        return {"status":"ok","service":"SimpleAI Proxy","quota_management":quota_manager.status(),"time_utc":datetime.now(timezone.utc).isoformat(),
                 "registered_workers":len(nodes),"online_workers":sum(n["online"] for n in nodes),
                 "models":len(compute.CATALOG),"groups":len(_groups(core)),
                 "providers":len(_providers(core)),
@@ -482,6 +487,9 @@ async def execute(name: str, args: dict, app) -> dict:
     if name == "worker_events": return {"events":_events(core,args)}
     if name == "request_logs": return {"logs":_logs(core,args)}
     if name == "provider_attempts": return {"attempts":_attempts(core,args)}
+    if name == "quota_management":
+        import quota_manager
+        return quota_manager.read(provider=args.get("provider",""),offset=args.get("offset",0),limit=args.get("limit",30))
     if name == "circuit_breaker":
         import circuit_breaker
         return circuit_breaker.read(provider=args.get("provider",""),offset=args.get("offset",0),limit=args.get("limit",30))

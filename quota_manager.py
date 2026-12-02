@@ -116,6 +116,11 @@ class UsageReader:
     def feed(self,chunk):
         if not isinstance(chunk,bytes):
             return
+        # Bound the parser's temporary split allocations as well as line size.
+        if len(chunk)>65536:
+            for start in range(0,len(chunk),65536):
+                self.feed(chunk[start:start+65536])
+            return
         # Avoid allocating an unbounded line when a provider sends large data.
         for i,part in enumerate(chunk.split(b"\n")):
             if i:
@@ -135,7 +140,7 @@ class UsageReader:
     def body(self,raw,content_type):
         if not isinstance(raw,bytes):
             return
-        if "text/event-stream" in content_type.lower() or raw.lstrip()[:5]==b"data:":
+        if "text/event-stream" in content_type.lower() or raw[:1024].lstrip()[:5]==b"data:":
             self.feed(raw)
         elif len(raw)<=MAX_BODY:
             self._value(raw)
@@ -198,6 +203,7 @@ class Ticket:
     headers: list = field(default_factory=list)
     retry_at: float | None = None
     content_type: str = ""
+    body_seen: bool = False
 
 
 class Ledger:
@@ -258,8 +264,12 @@ class Ledger:
                 self.version+=1
 
     def window(self,key,seconds,now):
-        rows=[r for r in self.by_key.get(key,()) if r["started"]>=now-seconds]
-        active=[t for t in self.active.values() if t.key==key and t.started>=now-seconds]
+        return self._window(self.by_key.get(key,()),[t for t in self.active.values() if t.key==key],seconds,now)
+
+    @staticmethod
+    def _window(completed, pending, seconds, now):
+        rows=[r for r in completed if r["started"]>=now-seconds]
+        active=[t for t in pending if t.started>=now-seconds]
         reported=sum(r["usage"]["total_tokens"] for r in rows if r["usage"] is not None)
         unknown=[r for r in rows if r["usage"] is None]
         estimated=sum(r["estimate"] or 0 for r in unknown)
@@ -332,7 +342,8 @@ class Ledger:
         with self.lock:
             self.coverage_since=data.get("coverage_since",self.clock())
             self.dropped=data.get("dropped",0)
-            self.last_drop=data.get("last_drop",0)
+            # A restart may omit observations between the last flush and crash.
+            self.last_drop=max(data.get("last_drop",0),self.clock())
             for row in sorted(data.get("rows",[])+data.get("active",[]),key=lambda r:r["finished"])[-MAX_ROWS:]:
                 self._append(row)
             self.headers={tuple(k):v for k,v in data.get("headers",[])[:MAX_KEYS]}
@@ -343,35 +354,42 @@ class Ledger:
         now=self.clock()
         with self.lock:
             self.prune(now)
-            keys=set(inventory)|set(self.by_key)|{t.key for t in self.active.values()}|set(self.headers)|set(self.retry)
-            result=[]
-            for key in sorted(keys):
-                lim=inventory.get(key,{})
-                minute=self.window(key,60,now)
-                day=self.window(key,DAY,now)
-                windows=[]
-                for name,sec,w in (("rpm",60,minute),("rpd",DAY,day),("tpm",60,minute),("tpd",DAY,day)):
-                    if name not in lim:
-                        continue
-                    tokens=name.startswith("t")
-                    used=w["reported_tokens"]+w["estimated_tokens"] if tokens else w["attempts"]
-                    reserved=w["reserved_tokens"] if tokens else w["active"]
-                    partial=now-self.coverage_since<sec or now-self.last_drop<sec or (tokens and w["unbounded_estimates"]>0)
-                    windows.append({"unit":name,"limit":lim[name],"used":used,"reserved":reserved,
-                                    "remaining":None if partial else max(0,lim[name]-used-reserved),
-                                    "source":"estimated" if tokens and (w["missing_usage"] or w["active"]) else "calculated",
-                                    "partial":partial,"scope":"local_endpoint_rolling","reset_at":None})
-                if "neurons_per_day_shared" in lim:
-                    windows.append({"unit":"neurons_per_day_shared","limit":lim["neurons_per_day_shared"],
-                                    "remaining":None,"source":"unknown","scope":"shared_account_not_mapped"})
-                for item in self.headers.get(key,{}).values():
-                    # Expired snapshots remain evidence, never refreshed synthetically.
-                    windows.append({**item,"stale":now-item["observed_at"]>60 or
-                                    (item["reset_at"] is not None and now>=item["reset_at"])})
-                result.append({"provider":provider_health.label(key[0]),"model":provider_health.label(key[1]),
-                               "configured":key in inventory,"windows":windows,
-                               "minute":minute,"day":day,"retry_at":self.retry.get(key)})
-            return result
+            completed={k:list(v) for k,v in self.by_key.items()}
+            pending=defaultdict(list)
+            for t in self.active.values():
+                pending[t.key].append(t)
+            headers={k:dict(v) for k,v in self.headers.items()}
+            retry=dict(self.retry)
+            coverage_since,last_drop=self.coverage_since,self.last_drop
+        keys=set(inventory)|set(completed)|set(pending)|set(headers)|set(retry)
+        result=[]
+        for key in sorted(keys):
+            lim=inventory.get(key,{})
+            minute=self._window(completed.get(key,()),pending.get(key,()),60,now)
+            day=self._window(completed.get(key,()),pending.get(key,()),DAY,now)
+            windows=[]
+            for name,sec,w in (("rpm",60,minute),("rpd",DAY,day),("tpm",60,minute),("tpd",DAY,day)):
+                if name not in lim:
+                    continue
+                tokens=name.startswith("t")
+                used=w["reported_tokens"]+w["estimated_tokens"] if tokens else w["attempts"]
+                reserved=w["reserved_tokens"] if tokens else w["active"]
+                partial=now-coverage_since<sec or now-last_drop<sec or (tokens and w["unbounded_estimates"]>0)
+                windows.append({"unit":name,"limit":lim[name],"used":used,"reserved":reserved,
+                                "remaining":None if partial else max(0,lim[name]-used-reserved),
+                                "source":"estimated" if tokens and (w["missing_usage"] or w["active"]) else "calculated",
+                                "partial":partial,"scope":"local_endpoint_rolling","reset_at":None})
+            if "neurons_per_day_shared" in lim:
+                windows.append({"unit":"neurons_per_day_shared","limit":lim["neurons_per_day_shared"],
+                                "remaining":None,"source":"unknown","scope":"shared_account_not_mapped"})
+            for item in headers.get(key,{}).values():
+                # Expired snapshots remain evidence, never refreshed synthetically.
+                windows.append({**item,"stale":now-item["observed_at"]>60 or
+                                (item["reset_at"] is not None and now>=item["reset_at"])})
+            result.append({"provider":provider_health.label(key[0]),"model":provider_health.label(key[1]),
+                           "configured":key in inventory,"windows":windows,
+                           "minute":minute,"day":day,"retry_at":retry.get(key)})
+        return result
 
 
 def estimate(core,payload):
@@ -544,8 +562,11 @@ class Service:
             await self.refresh()
 
     def status(self):
+        stale=self.error or bool(self.snapshot and time.time()-self.snapshot["generated_at"]>3*REFRESH)
         return {"mode":"observe_only","enforcement":False,
-                "status":"stale" if self.error else "ok" if self.snapshot else "warming_up",
+                "status":"stale" if stale else "ok" if self.snapshot else "warming_up",
+                "observed_models":len(self.snapshot["rows"]) if self.snapshot else 0,
+                "codex_windows":len(self.snapshot["codex"]) if self.snapshot else 0,
                 "generated_at":self.snapshot["generated_at"] if self.snapshot else None,
                 "persisted_at":self.persisted_at,"observer_errors":self.errors,
                 "capacity_drops":self.ledger.dropped}
@@ -565,7 +586,7 @@ class Service:
                          "Only chat provider dispatches observed after deployment; excludes workers, direct tests, audio and background jobs.",
                          "Reported Groq headers and cached Codex windows are separate from calculated local usage; stale values are not refreshed synthetically.",
                          "Cloudflare neurons are unknown unless measured by an appropriate provider source. No neuron or credit conversion guessed.",
-                         "Snapshot persistence every 10 seconds; abrupt restart may lose recent observations. Active attempts restored as unknown."]}
+                         "Snapshot persistence every 10 seconds; abrupt restart may lose recent observations. Active attempts restored as unknown; rolling coverage is partial after restart."]}
 
 
 _service=None
@@ -604,7 +625,9 @@ def observe_body(t,raw):
     s=current()
     if s and t:
         try:
-            t.reader.body(raw,t.content_type)
+            if not t.body_seen:
+                t.body_seen=True
+                t.reader.body(raw,t.content_type)
         except Exception:
             s.errors+=1
 
@@ -613,7 +636,8 @@ def observe_bytes(t,chunk):
     s=current()
     if s and t:
         try:
-            t.reader.feed(chunk)
+            if "text/event-stream" in t.content_type.lower() or t.content_type=="":
+                t.reader.feed(chunk)
         except Exception:
             s.errors+=1
 

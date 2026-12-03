@@ -363,6 +363,8 @@ async def chat_completions(
     api_key_name = api_key_record["name"] if "name" in api_key_record.keys() else None
     prompt_text = _impl.extract_prompt(payload)
     request_id = uuid.uuid4().hex
+    import adaptive_router
+    adaptive_router.observe(requested_model, endpoints, payload, request_id)
     attempt_no = 0
     started_monotonic = time.monotonic()
     started_at = datetime.utcnow().isoformat()
@@ -415,6 +417,7 @@ async def chat_completions(
         *,
         health_category: Optional[str] = None,
     ) -> None:
+        adaptive_router.outcome(request_id, provider_name, provider_model, action, status_code, health_category)
         shadow_finish(action, status_code, error, health_category)
         _impl.insert_provider_attempt(
             request_id,

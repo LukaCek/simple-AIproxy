@@ -43,30 +43,41 @@ def test_untrusted_or_missing_telemetry_is_not_treated_as_fast():
 def test_wait_limit_is_bounded(monkeypatch):
     monkeypatch.setenv("AIPROXY_COMPUTE_QUEUE_WAIT_SECONDS", "50")
     assert compute_plane._wait_timeout() == 50.0
-    for invalid in ("nan", "inf", "9000", "-1", "oops"):
+    monkeypatch.setenv("AIPROXY_COMPUTE_QUEUE_WAIT_SECONDS", "600")
+    assert compute_plane._wait_timeout() == 600.0
+    for invalid in ("nan", "inf", "601", "9000", "-1", "oops"):
         monkeypatch.setenv("AIPROXY_COMPUTE_QUEUE_WAIT_SECONDS", invalid)
-        assert compute_plane._wait_timeout() == 10.0
+        assert compute_plane._wait_timeout() == 60.0
 
 
 def test_atomic_single_slot_reservation_and_release():
     async def run():
         node = "compute-test-single-slot"
-        compute_plane._connections[node] = object()
+        compute_plane._connections[node] = compute_plane.NodeConnection(ws=None,node_id=node)
+        pool=[candidate(node)]
+
+        async def claim():
+            try:
+                _,token,_,prefetch,_=await compute_plane._reserve_pool(pool,timeout=0)
+                assert not prefetch
+                return token
+            except compute_plane.ComputeQueueError as exc:
+                assert exc.reason=="wait_timeout"
+                return None
+
         try:
-            a, b = await asyncio.gather(
-                compute_plane._reserve(node, timeout=0),
-                compute_plane._reserve(node, timeout=0))
-            assert (a is None) != (b is None)
-            claimed = a or b
+            a,b=await asyncio.gather(claim(),claim())
+            assert (a is None)!=(b is None)
+            claimed=a or b
             assert node in compute_plane._reservations
-            compute_plane._release(node, "wrong-owner")
-            assert node in compute_plane._reservations
-            compute_plane._release(node, claimed)
+            compute_plane._release(node,"wrong-owner")
+            assert compute_plane._reservations[node]==claimed
+            compute_plane._release(node,claimed)
             assert node not in compute_plane._reservations
-            again = await compute_plane._reserve(node, timeout=0)
+            again=await claim()
             assert again
-            compute_plane._release(node, again)
+            compute_plane._release(node,again)
         finally:
-            compute_plane._connections.pop(node, None)
-            compute_plane._reservations.pop(node, None)
+            compute_plane._connections.pop(node,None)
+            compute_plane._reservations.pop(node,None)
     asyncio.run(run())

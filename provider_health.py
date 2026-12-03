@@ -36,7 +36,7 @@ ELIGIBLE = NEGATIVE | {"success"}
 
 def classify_attempt(action, status, health_category=None):
     """Historical rows lack a structured cause for generic exceptions/404s."""
-    if action in ("privacy_skip", "preflight_skip", "cooldown_skip"):
+    if action in ("privacy_skip", "preflight_skip", "cooldown_skip", "compute_queue_skip"):
         return "skipped"
     if action == "stream_cancelled":
         return "cancelled"

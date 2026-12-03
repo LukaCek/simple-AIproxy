@@ -1083,3 +1083,193 @@ def test_pending_item_preserves_external_cancellation(monkeypatch):
             async with asyncio.timeout(2):
                 await task
     asyncio.run(run())
+
+
+
+def test_global_compute_queue_chooses_first_free_compatible_worker(monkeypatch):
+    import asyncio
+    from collections import Counter, OrderedDict
+    import compute_plane as plane
+    import pytest
+
+    for key,value in (("_reservations",{}),("_prefetch_reservations",{}),
+                      ("_started_reservations",{}),("_queue_waiters",OrderedDict()),
+                      ("_queue_counts",Counter())):
+        monkeypatch.setattr(plane,key,value)
+    a,b="a"*32,"b"*32
+    ca=plane.NodeConnection(ws=None,node_id=a,prefetch_capable=True)
+    cb=plane.NodeConnection(ws=None,node_id=b)
+    monkeypatch.setattr(plane,"_connections",{a:ca,b:cb})
+    pool=[{"node_id":a,"model":"m"},{"node_id":b,"model":"m"}]
+
+    async def exercise():
+        ea,ta,_,pa,_=await plane._reserve_pool(pool,timeout=1)
+        assert ea["node_id"]==a and not pa
+        plane._started_reservations[ta]=(ca,"m")
+        eb,tb,_,pb,_=await plane._reserve_pool(pool,timeout=1)
+        assert eb["node_id"]==b and not pb  # idle beats prefetch
+        ep,tp,_,pp,_=await plane._reserve_pool(pool,timeout=1)
+        assert ep["node_id"]==a and pp
+        assert plane.queue_status()["prefetch_reserved"]==1
+        waiting=asyncio.create_task(plane._reserve_pool(pool,timeout=1))
+        await asyncio.sleep(.01)
+        assert not waiting.done() and plane.queue_status()["waiting"]==1
+        plane._release(b,tb)
+        ef,tf,_,pf,_=await asyncio.wait_for(waiting,1)
+        assert ef["node_id"]==b and not pf
+        plane._release(a,ta)
+        assert plane._reservations[a]==tp
+        assert not plane._prefetch_reservations
+        # The promoted lease must acknowledge its start before another prefetch.
+        waiting=asyncio.create_task(plane._reserve_pool(pool,timeout=1))
+        await asyncio.sleep(.01)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        assert plane.queue_status()["waiting"]==0
+        with pytest.raises(plane.ComputeQueueError,match="wait timeout"):
+            await plane._reserve_pool(pool,timeout=.01)
+        plane._release(a,tp)
+        plane._release(b,tf)
+        assert not plane._reservations and not plane._started_reservations
+        assert plane.queue_status()["counts"]["timed_out"]==1
+
+    asyncio.run(exercise())
+
+
+def test_global_queue_capacity_and_cancelled_client(monkeypatch):
+    import asyncio
+    from collections import Counter, OrderedDict
+    import compute_plane as plane
+    import pytest
+    node="a"*32
+    conn=plane.NodeConnection(ws=None,node_id=node)
+    monkeypatch.setattr(plane,"_connections",{node:conn})
+    monkeypatch.setattr(plane,"_reservations",{node:"busy"})
+    monkeypatch.setattr(plane,"_prefetch_reservations",{})
+    monkeypatch.setattr(plane,"_started_reservations",{})
+    monkeypatch.setattr(plane,"_queue_waiters",OrderedDict())
+    monkeypatch.setattr(plane,"_queue_counts",Counter())
+    monkeypatch.setattr(plane,"_MAX_QUEUE",1)
+    pool=[{"node_id":node,"model":"m"}]
+
+    async def exercise():
+        wait=asyncio.create_task(plane._reserve_pool(pool,timeout=1))
+        await asyncio.sleep(.01)
+        with pytest.raises(plane.ComputeQueueError) as err:
+            await plane._reserve_pool(pool,timeout=1)
+        assert err.value.status_code==429
+        wait.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await wait
+        async def disconnected():
+            return True
+        with pytest.raises(asyncio.CancelledError):
+            await plane._reserve_pool(pool,timeout=1,disconnected=disconnected)
+        assert plane.queue_status()["waiting"]==0
+        assert plane._reservations=={node:"busy"}
+
+    asyncio.run(exercise())
+
+
+def test_three_http_requests_share_two_legacy_workers(tmp_path,monkeypatch):
+    import time
+    import compute_plane as plane
+    monkeypatch.setenv("AIPROXY_COMPUTE_QUEUE_WAIT_SECONDS","5")
+    with fixture_client(tmp_path,monkeypatch) as client:
+        a,b=enroll_node(client),enroll_node(client)
+        model="qwen35-0.8b-q4"
+        body={"model":"local/"+model,"aiproxy_visibility":"public",
+              "messages":[{"role":"user","content":"test"}]}
+        headers={"Authorization":"Bearer local-test-key"}
+        with client.websocket_connect("/compute/ws") as wa, client.websocket_connect("/compute/ws") as wb:
+            for ws,identity in ((wa,a),(wb,b)):
+                ws.send_json({"type":"auth","protocol":1,**identity})
+                assert ws.receive_json()["type"]=="auth_ok"
+                ws.send_json({"type":"telemetry","hardware":{},
+                              "models":{"active":model,"ready":True}})
+            for _ in range(100):
+                if len(plane.endpoints("local/"+model))==2:
+                    break
+                time.sleep(.02)
+            assert len(plane.endpoints("local/"+model))==2
+            def reply(ws,run):
+                ws.send_json({"type":"chunk","id":run["id"],"body":base64.b64encode(b'{"choices":[{"message":{"content":"OK"}}]}').decode()})
+                ws.send_json({"type":"end","id":run["id"],"status":200})
+            with ThreadPoolExecutor(max_workers=3) as executor:
+                futures=[executor.submit(client.post,"/v1/chat/completions",json=body,headers=headers) for _ in range(3)]
+                ra,rb=wa.receive_json(),wb.receive_json()
+                assert ra["type"]==rb["type"]=="run"
+                for _ in range(100):
+                    if plane.queue_status()["waiting"]==1:
+                        break
+                    time.sleep(.02)
+                assert plane.queue_status()["waiting"]==1
+                reply(wb,rb)
+                rc=wb.receive_json()
+                assert rc["type"]=="run" and rc["id"] not in (ra["id"],rb["id"])
+                reply(wb,rc)
+                reply(wa,ra)
+                assert [f.result(timeout=10).status_code for f in futures]==[200,200,200]
+            assert not plane._reservations and not plane._prefetch_reservations
+            assert client.get("/admin/api/compute/queue").status_code==401
+            q=client.get("/admin/api/compute/queue",auth=ADMIN).json()
+            assert q["waiting"]==0 and q["reserved"]==0
+
+
+def test_negotiated_prefetch_dispatches_before_first_completion(tmp_path,monkeypatch):
+    import time
+    import compute_plane as plane
+    monkeypatch.setenv("AIPROXY_COMPUTE_QUEUE_WAIT_SECONDS","5")
+    with fixture_client(tmp_path,monkeypatch) as client:
+        identity=enroll_node(client)
+        model="qwen35-0.8b-q4"
+        body={"model":"local/"+model,"aiproxy_visibility":"public",
+              "messages":[{"role":"user","content":"test"}]}
+        headers={"Authorization":"Bearer local-test-key"}
+        with client.websocket_connect("/compute/ws") as ws:
+            ws.send_json({"type":"auth","protocol":1,"prefetch_protocol":1,**identity})
+            assert ws.receive_json()["prefetch_protocol"]==1
+            ws.send_json({"type":"telemetry","hardware":{},
+                          "models":{"active":model,"ready":True}})
+            for _ in range(100):
+                if plane.endpoints("local/"+model):
+                    break
+                time.sleep(.02)
+            assert plane.endpoints("local/"+model)
+            def ack(run,kind):
+                ws.send_json({"type":kind,"id":run["id"]})
+            def reply(run,stream):
+                data=b'data: {"choices":[{"delta":{"content":"OK"}}]}\n\ndata: [DONE]\n\n' if stream else b'{"choices":[{"message":{"content":"OK"}}]}'
+                ws.send_json({"type":"chunk","id":run["id"],"body":base64.b64encode(data).decode()})
+                ws.send_json({"type":"end","id":run["id"],"status":200})
+            with ThreadPoolExecutor(max_workers=3) as executor:
+                f1=executor.submit(client.post,"/v1/chat/completions",json=body,headers=headers)
+                r1=ws.receive_json()
+                ack(r1,"accepted")
+                ack(r1,"started")
+                f2=executor.submit(client.post,"/v1/chat/completions",json={**body,"stream":True},headers=headers)
+                r2=ws.receive_json()
+                assert r2["type"]=="run" and r2["queue_wait_ms"]>0
+                ack(r2,"accepted")
+                f3=executor.submit(client.post,"/v1/chat/completions",json=body,headers=headers)
+                for _ in range(100):
+                    if plane.queue_status()["waiting"]==1:
+                        break
+                    time.sleep(.02)
+                assert plane.queue_status()["waiting"]==1
+                assert plane.queue_status()["prefetch_reserved"]==1
+                reply(r1,False)
+                ack(r2,"started")  # no second dispatch required
+                r3=ws.receive_json()
+                assert r3["type"]=="run" and r3["queue_wait_ms"]>0
+                ack(r3,"accepted")
+                reply(r2,True)
+                ack(r3,"started")
+                reply(r3,False)
+                assert f1.result(timeout=10).status_code==200
+                result=f2.result(timeout=10)
+                assert result.status_code==200 and "[DONE]" in result.text
+                assert f3.result(timeout=10).status_code==200
+                assert len({r1["id"],r2["id"],r3["id"]})==3
+            assert not plane._reservations and not plane._prefetch_reservations

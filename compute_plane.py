@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
+from collections import Counter, OrderedDict
 import base64
 import hashlib
 import json
@@ -54,7 +55,13 @@ _retiring_connections: set[asyncio.Task] = set()
 # Reserve before dispatch: heartbeat telemetry is too stale to prevent races.
 _reservation_lock = threading.Lock()
 _reservations: dict[str, str] = {}
-_reservation_waiters: dict[str, int] = {}
+# The proxy owns every reservation. At most one extra lease is granted to
+# a negotiated worker, and only after its current request reports started.
+_prefetch_reservations: dict[str, str] = {}
+_started_reservations: dict[str, tuple[Any, str]] = {}
+_queue_waiters: OrderedDict[str, tuple[frozenset[str], float, float]] = OrderedDict()
+_queue_counts = Counter()
+_MAX_QUEUE = 256
 _installed = False
 _release_watch_task: asyncio.Task | None = None
 _latest_worker_release = ""
@@ -160,45 +167,135 @@ async def _stop_worker_release_watch() -> None:
 
 def _wait_timeout() -> float:
     try:
-        value = float(os.environ.get("AIPROXY_COMPUTE_QUEUE_WAIT_SECONDS", "10"))
+        value = float(os.environ.get("AIPROXY_COMPUTE_QUEUE_WAIT_SECONDS", "60"))
     except ValueError:
-        return 10.0
-    return value if math.isfinite(value) and 0 <= value <= 60 else 10.0
+        return 60.0
+    return value if math.isfinite(value) and 0 <= value <= 600 else 60.0
 
 
-async def _reserve(node_id: str, timeout: float | None = None) -> str | None:
-    """Reserve one slot with bounded waiters. Does not depend on stale telemetry."""
-    if timeout is None:
-        timeout = _wait_timeout()
+class ComputeQueueError(HTTPException):
+    """No request was sent. The configured fallback path remains safe."""
+    def __init__(self, reason: str, status_code: int = 503):
+        self.reason = reason
+        super().__init__(status_code, "Compute queue " + reason.replace("_", " "),
+                         headers={"Retry-After": "1"})
+
+
+def candidate_pool(endpoints, index):
+    """Combine contiguous equivalent compute replicas, not cloud/model tiers."""
+    first = endpoints[index]
+    pool = [first]
+    for e in endpoints[index+1:]:
+        if e.get("api_mode") != "compute_worker" or e.get("model") != first.get("model"):
+            break
+        pool.append(e)
+    return pool
+
+
+async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_prefetch=True):
+    """One bounded FIFO across compatible pools; prefer idle over prefetch.
+
+    No worker payloads are copied to the scheduler. Waiters hold only node IDs
+    and a deadline; the caller owns the HTTP request. One monotonic deadline
+    covers admission and prefetched waiting. Polling is bounded and does not
+    access the database. A reservation is tied to the exact WSS connection.
+    """
+    timeout = _wait_timeout() if timeout is None else timeout
     token = uuid.uuid4().hex
-    deadline = time.monotonic() + max(0, timeout)
+    enqueued_at = time.monotonic()
+    deadline = enqueued_at + max(0, timeout)
+    ids = frozenset(e["node_id"] for e in candidates)
     with _reservation_lock:
-        if _reservation_waiters.get(node_id, 0) >= 16:
-            return None
-        _reservation_waiters[node_id] = _reservation_waiters.get(node_id, 0) + 1
+        if len(_queue_waiters) >= _MAX_QUEUE:
+            _queue_counts["full"] += 1
+            raise ComputeQueueError("full",429)
+        _queue_waiters[token] = (ids,deadline,enqueued_at)
+        _queue_counts["enqueued"] += 1
+    first_pass = True
     try:
         while True:
+            if disconnected is not None and await disconnected():
+                raise asyncio.CancelledError
+            now = time.monotonic()
             with _reservation_lock:
-                if node_id not in _reservations:
-                    _reservations[node_id] = token
-                    return token
-            if time.monotonic() >= deadline:
-                return None
-            await asyncio.sleep(0.05)
+                # Earlier requests only contend for workers they can use.
+                if now>=deadline and (not first_pass or timeout>0):
+                    _queue_counts["timed_out"]+=1
+                    raise ComputeQueueError("wait_timeout")
+                first_pass = False
+                earlier = set()
+                for tid,(eligible,expires,_) in _queue_waiters.items():
+                    if tid == token:
+                        break
+                    if expires >= now:
+                        earlier.update(eligible)
+                online = [(e,_connections.get(e["node_id"])) for e in candidates]
+                online = [(e,c) for e,c in online if c is not None and not c.closed]
+                for prefetch in ((False,True) if allow_prefetch else (False,)):
+                    for e,conn in online:
+                        node=e["node_id"]
+                        if node in earlier:
+                            continue
+                        current=_reservations.get(node)
+                        if not prefetch:
+                            if current is not None or node in _prefetch_reservations:
+                                continue
+                            _reservations[node]=token
+                        else:
+                            # Initially prefetch only the same model. A slow
+                            # cold load must not strand the next request.
+                            started=_started_reservations.get(current)
+                            if (not conn.prefetch_capable or now>=deadline or
+                                    node in _prefetch_reservations or started is None or
+                                    started[0] is not conn or started[1]!=e.get("model")):
+                                continue
+                            _prefetch_reservations[node]=token
+                        _queue_counts["assigned"]+=1
+                        if prefetch:
+                            _queue_counts["prefetched"]+=1
+                        return e,token,conn,prefetch,deadline
+                if not online:
+                    _queue_counts["offline"]+=1
+                    raise ComputeQueueError("no_online_worker")
+                if now>=deadline:
+                    _queue_counts["timed_out"]+=1
+                    raise ComputeQueueError("wait_timeout")
+            await asyncio.sleep(min(.05,max(0,deadline-time.monotonic())))
+    except asyncio.CancelledError:
+        with _reservation_lock:
+            _queue_counts["cancelled_waiting"]+=1
+        raise
     finally:
         with _reservation_lock:
-            remaining = _reservation_waiters.get(node_id, 1) - 1
-            if remaining > 0:
-                _reservation_waiters[node_id] = remaining
-            else:
-                _reservation_waiters.pop(node_id, None)
+            _queue_waiters.pop(token,None)
 
 
 def _release(node_id: str, token: str) -> None:
     with _reservation_lock:
+        _started_reservations.pop(token,None)
         if _reservations.get(node_id) == token:
-            _reservations.pop(node_id, None)
+            following=_prefetch_reservations.pop(node_id,None)
+            if following is None:
+                _reservations.pop(node_id,None)
+            else:
+                _reservations[node_id]=following
+        elif _prefetch_reservations.get(node_id)==token:
+            _prefetch_reservations.pop(node_id,None)
 
+
+def queue_status():
+    with _reservation_lock:
+        now=time.monotonic()
+        return {"mode":"global","waiting":len(_queue_waiters),"capacity":_MAX_QUEUE,
+                "wait_seconds":_wait_timeout(),"reserved":len(_reservations),
+                "prefetch_reserved":len(_prefetch_reservations),
+                "oldest_wait_seconds":round(max((now-t for _,_,t in _queue_waiters.values()),default=0),2),
+                "prefetch_capable_workers":sum(c.prefetch_capable and not c.closed for c in list(_connections.values())),
+                "counts":dict(_queue_counts),
+                "nodes":[{"node_id":node,"reserved":int(node in _reservations),
+                          "prefetch_reserved":int(node in _prefetch_reservations),
+                          "prefetch_capable":conn.prefetch_capable}
+                         for node,conn in list(_connections.items())[:250] if not conn.closed]}
 
 
 @contextmanager
@@ -626,6 +723,7 @@ class NodeConnection:
     write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     catalog_capable: bool = False
     update_capable: bool = False
+    prefetch_capable: bool = False
     build_revision: str = ""
     last_update_notice: str = ""
     last_policy_signature: tuple | None = None
@@ -704,15 +802,21 @@ async def _activate_connection(conn: "NodeConnection") -> None:
 
 
 async def _dispatch(node_id: str, message: dict[str, Any], *, timeout: float = 900.0):
-    conn = _connections.get(node_id)
-    if conn is None:
-        raise RuntimeError("Node is offline")
+    # Admin install/load/test commands use the same exclusive slot. They
+    # never take a prefetch lease or race an already-reserved inference.
+    _,token,conn,_,_=await _reserve_pool(
+        [{"node_id":node_id,"model":message.get("model")}],allow_prefetch=False)
     request_id = uuid.uuid4().hex
     queue: asyncio.Queue = asyncio.Queue(maxsize=64)
     conn.pending[request_id] = queue
     message = {**message, "id": request_id}
+    terminal=False
     try:
-        await conn.send(message)
+        if conn.closed or _connections.get(node_id) is not conn:
+            terminal=True
+            raise RuntimeError("Worker connection changed")
+        async with asyncio.timeout(15):
+            await conn.send(message)
         while True:
             try:
                 item = await _pending_item(conn, queue, timeout)
@@ -721,11 +825,21 @@ async def _dispatch(node_id: str, message: dict[str, Any], *, timeout: float = 9
             if item is _TRANSPORT_LOST:
                 raise RuntimeError("Worker disconnected")
             if item.get("type") == "error":
+                terminal=True
                 raise RuntimeError(str(item.get("error", "Worker error"))[:500])
             if item.get("type") in ("result", "end"):
+                terminal=True
                 return item
     finally:
         _forget_pending(conn, request_id, queue)
+        if not terminal and not conn.closed and _connections.get(node_id) is conn:
+            # An interrupted maintenance command may still change the model.
+            # Do not let the same session accept inference until it reconnects.
+            _disconnect_pending(conn)
+            task=asyncio.create_task(_close_replaced_connection(conn))
+            _retiring_connections.add(task)
+            task.add_done_callback(_retiring_connections.discard)
+        _release(node_id,token)
 
 
 _active_inference_attempts: set[str] = set()
@@ -839,7 +953,8 @@ class _InferenceAttempt:
 
 
 async def _stream(node_id: str, model: str, payload: dict[str, Any], *,
-                  visibility: str = "private", attempt: _InferenceAttempt):
+                  visibility: str = "private", attempt: _InferenceAttempt,
+                  reservation: tuple):
     # Recheck privacy and policy immediately before dispatch, including SSE.
     current = _record(node_id)
     if not current or current["revoked"]:
@@ -849,28 +964,55 @@ async def _stream(node_id: str, model: str, payload: dict[str, Any], *,
         raise HTTPException(409, "Model disabled by current compute policy")
     if visibility == "private" and not bool(current["allow_private"]):
         raise HTTPException(403, "This compute node is not trusted for private requests")
-    conn = _connections.get(node_id)
-    if conn is None or conn.closed:
-        raise HTTPException(503, "Compute node is offline")
+    token,conn,prefetched,deadline = reservation
+    if conn.closed or _connections.get(node_id) is not conn:
+        raise ComputeQueueError("connection_changed")
+    if prefetched and time.monotonic()>=deadline:
+        raise ComputeQueueError("wait_timeout")
     request_id = attempt.id
     queue: asyncio.Queue = asyncio.Queue(maxsize=64)
     conn.pending[request_id] = queue
     terminal = False
+    accepted = started = False
     try:
         # From the moment send is attempted, absence of acknowledgement does
         # not prove non-execution. Do not retry on another endpoint.
         attempt.begin()
         async with asyncio.timeout(15):
-            await conn.send({"type": "run", "id": request_id,
-                             "model": model, "payload": payload})
+            message={"type":"run","id":request_id,"model":model,"payload":payload}
+            if prefetched:
+                message["queue_wait_ms"]=max(1,int((deadline-time.monotonic())*1000))
+            await conn.send(message)
         while True:
             try:
-                item = await _pending_item(conn, queue, _INFERENCE_TIMEOUT)
+                timeout=_INFERENCE_TIMEOUT
+                if conn.prefetch_capable and not accepted:
+                    timeout=min(timeout,15)
+                if prefetched and not started:
+                    remaining=deadline-time.monotonic()
+                    if remaining<=0:
+                        raise asyncio.TimeoutError
+                    timeout=min(timeout,remaining)
+                item = await _pending_item(conn, queue, timeout)
             except asyncio.TimeoutError as exc:
-                raise ComputeInferenceError("uncertain", "timeout", 504) from exc
+                reason="queue_start_timeout" if prefetched and not started else "timeout"
+                raise ComputeInferenceError("uncertain", reason, 504) from exc
             if item is _TRANSPORT_LOST:
                 raise ComputeInferenceError("uncertain", "transport_lost")
-            if item.get("type") == "chunk":
+            kind=item.get("type")
+            if kind=="accepted" and conn.prefetch_capable:
+                accepted=True
+                continue
+            if kind=="started" and conn.prefetch_capable:
+                if not accepted or started:
+                    raise ComputeInferenceError("uncertain","invalid_start_ack")
+                started=True
+                with _reservation_lock:
+                    _started_reservations[token]=(conn,model)
+                continue
+            if kind=="chunk":
+                if conn.prefetch_capable and not started:
+                    raise ComputeInferenceError("uncertain","missing_start_ack")
                 try:
                     data = base64.b64decode(item["body"], validate=True)
                 except (ValueError, TypeError, KeyError) as exc:
@@ -881,9 +1023,14 @@ async def _stream(node_id: str, model: str, payload: dict[str, Any], *,
                 yield data
             elif item.get("type") == "end":
                 terminal = True
+                if conn.prefetch_capable and not started:
+                    raise ComputeInferenceError("failed","missing_start_ack")
                 if item.get("status") != 200:
                     raise ComputeInferenceError("failed", "worker_end_error")
                 return
+            elif item.get("type") == "cancelled" and conn.prefetch_capable:
+                terminal=True
+                raise ComputeInferenceError("cancelled","worker_cancelled")
             elif item.get("type") == "error":
                 terminal = True
                 # Untrusted text cannot prove the worker rejected before execution.
@@ -893,16 +1040,34 @@ async def _stream(node_id: str, model: str, payload: dict[str, Any], *,
     except Exception as exc:
         raise ComputeInferenceError("uncertain", "dispatch_or_transport_error") from exc
     finally:
-        _forget_pending(conn, request_id, queue)
-        if not terminal and not conn.closed and _connections.get(node_id) is conn:
-            # Starlette cancels streaming using an AnyIO cancellation scope.
-            # Shield bounded cleanup, not inference itself.
-            with CancelScope(shield=True):
-                try:
-                    async with asyncio.timeout(2):
-                        await conn.send({"type": "cancel", "id": request_id})
-                except Exception:
-                    pass
+        # A negotiated worker may still hold the pending request or be
+        # promoting it. Never reuse its lease without a terminal acknowledgement.
+        with _reservation_lock:
+            _started_reservations.pop(token,None)
+        try:
+            if not terminal and not conn.closed and _connections.get(node_id) is conn:
+                with CancelScope(shield=True):
+                    try:
+                        async with asyncio.timeout(2):
+                            await conn.send({"type":"cancel","id":request_id})
+                            if conn.prefetch_capable:
+                                while True:
+                                    item=await _pending_item(conn,queue,2)
+                                    if item is _TRANSPORT_LOST:
+                                        break
+                                    if item.get("type") in ("cancelled","end","error"):
+                                        terminal=True
+                                        break
+                    except Exception:
+                        pass
+        finally:
+            if conn.prefetch_capable and not terminal and not conn.closed and _connections.get(node_id) is conn:
+                # Also fence if cleanup itself was externally cancelled.
+                _disconnect_pending(conn)
+                task=asyncio.create_task(_close_replaced_connection(conn))
+                _retiring_connections.add(task)
+                task.add_done_callback(_retiring_connections.discard)
+            _forget_pending(conn,request_id,queue)
 
 
 def model_recommendations(row: dict[str, Any]) -> dict[str, Any]:
@@ -1117,28 +1282,46 @@ class _ComputeStreamingResponse(StreamingResponse):
 
 
 async def forward(endpoint: dict[str, Any], payload: dict[str, Any], *,
-                  request_id: str | None = None) -> Response:
-    """Bridge OpenAI-compatible inference over WSS with one audit per attempt."""
+                  request_id: str | None = None, candidates=None,
+                  on_selected=None, disconnected=None) -> Response:
+    """Bridge inference via one compatible-pool reservation and WSS audit."""
     visibility = payload.pop("aiproxy_visibility", "private")
     if visibility not in ("private", "public"):
         raise HTTPException(400, "Invalid aiproxy_visibility")
     payload = prepare_worker_thinking(payload)
-    node_id = endpoint["node_id"]
-    current = _record(node_id)
-    if not current or current["revoked"]:
-        raise HTTPException(403, "Compute node has been revoked or removed")
-    if visibility == "private" and not bool(current["allow_private"]):
-        raise HTTPException(403, "This compute node is not trusted for private requests")
-    token = await _reserve(node_id)
-    if token is None:
-        raise HTTPException(503, "Compute worker busy or disconnected")
-    conn = _connections.get(node_id)
-    if conn is None or conn.closed:
-        _release(node_id, token)
-        raise HTTPException(503, "Compute node is offline")
-    streaming = bool(payload.get("stream"))
-    attempt = _InferenceAttempt(node_id, endpoint["model"], request_id, streaming)
-    source = _stream(node_id, endpoint["model"], payload, visibility=visibility, attempt=attempt)
+    pool=[]
+    seen=set()
+    denied_private=False
+    for e in candidates or [endpoint]:
+        node=e["node_id"]
+        if e.get("model")!=endpoint["model"] or node in seen:
+            continue
+        seen.add(node)
+        current=_record(node)
+        if not current or current["revoked"]:
+            continue
+        if visibility=="private" and not bool(current["allow_private"]):
+            denied_private=True
+            continue
+        if core.provider_cooldown_remaining(e)>0 or core.provider_preflight_skip_reason(payload,e):
+            continue
+        pool.append(e)
+    if not pool:
+        if denied_private:
+            raise HTTPException(403,"This compute node is not trusted for private requests")
+        raise HTTPException(403,"No eligible compute worker (revoked, removed or unavailable)")
+    endpoint,token,conn,prefetched,deadline=await _reserve_pool(pool,disconnected=disconnected)
+    node_id=endpoint["node_id"]
+    try:
+        if on_selected is not None:
+            on_selected(endpoint)
+        streaming = bool(payload.get("stream"))
+        attempt = _InferenceAttempt(node_id, endpoint["model"], request_id, streaming)
+        source = _stream(node_id, endpoint["model"], payload, visibility=visibility, attempt=attempt,
+                         reservation=(token,conn,prefetched,deadline))
+    except BaseException:
+        _release(node_id,token)
+        raise
 
     async def cleanup(outcome, reason):
         with CancelScope(shield=True):
@@ -1150,6 +1333,21 @@ async def forward(endpoint: dict[str, Any], payload: dict[str, Any], *,
 
     if not streaming:
         outcome, reason = "uncertain", "unexpected_error"
+        watcher=None
+        if disconnected is not None:
+            parent=asyncio.current_task()
+
+            async def watch_disconnect():
+                while True:
+                    try:
+                        if await disconnected():
+                            parent.cancel()
+                            return
+                    except Exception:
+                        return
+                    await asyncio.sleep(.2)
+
+            watcher=asyncio.create_task(watch_disconnect())
         try:
             chunks: list[bytes] = []
             total = 0
@@ -1181,7 +1379,13 @@ async def forward(endpoint: dict[str, Any], payload: dict[str, Any], *,
                 raise ComputeInferenceError("uncertain", "unexpected_error") from exc
             raise
         finally:
-            await cleanup(outcome, reason)
+            if watcher is not None:
+                watcher.cancel()
+            try:
+                await cleanup(outcome, reason)
+            finally:
+                if watcher is not None:
+                    await asyncio.gather(watcher,return_exceptions=True)
 
     async def reserved_stream():
         outcome, reason = "uncertain", "unexpected_error"
@@ -1380,13 +1584,17 @@ async def compute_ws(ws: WebSocket):
                                                and data["catalog_protocol"] == 1),
                               update_capable=(type(data.get("update_protocol")) is int
                                               and data["update_protocol"] == 1),
+                              prefetch_capable=(os.getenv("AIPROXY_COMPUTE_PREFETCH_ENABLED","1")=="1"
+                                                and type(data.get("prefetch_protocol")) is int
+                                                and data["prefetch_protocol"]==1),
                               build_revision=(data["build_revision"]
                                               if isinstance(data.get("build_revision"), str)
                                               and re.fullmatch(r"[0-9a-f]{40}",
                                                                data["build_revision"])
                                               else ""))
         await _activate_connection(conn)
-        await conn.send({"type": "auth_ok", "protocol": 1})
+        await conn.send({"type":"auth_ok","protocol":1,
+                         **({"prefetch_protocol":1} if conn.prefetch_capable else {})})
         # A node's policy may differ from the globally approved model list.
         await _send_node_policy(conn)
         await _send_release_notice(conn)
@@ -1453,7 +1661,9 @@ async def compute_ws(ws: WebSocket):
                 # ACK only after committing to SQLite; the worker can replay
                 # pending events after an interrupted WSS connection.
                 await conn.send({"type": "diagnostic_ack", "seq": safe["seq"]})
-            elif kind in ("chunk", "result", "end", "error"):
+            elif kind in ("chunk","result","end","error","accepted","started","cancelled"):
+                if kind in ("accepted","started","cancelled") and not conn.prefetch_capable:
+                    continue
                 pending = conn.pending.get(str(message.get("id") or ""))
                 if pending:
                     try:
@@ -1509,6 +1719,11 @@ async def list_nodes() -> dict[str, Any]:
     with _db() as db:
         rows = db.execute("SELECT * FROM ComputeNodes ORDER BY created_at DESC").fetchall()
     return {"nodes": [_public_node(dict(row)) for row in rows]}
+
+
+@router.get("/admin/api/compute/queue", dependencies=[Depends(core.verify_admin)])
+async def compute_queue_status():
+    return JSONResponse(queue_status(),headers={"Cache-Control":"no-store"})
 
 
 @router.get("/admin/api/compute/live", dependencies=[Depends(core.verify_admin)])
@@ -1646,8 +1861,8 @@ async def remove_node_permanently(node_id: str) -> dict[str, Any]:
             db.execute("DELETE FROM ComputeEvents WHERE node_id=?", (node_id,))
             db.execute("DELETE FROM ComputeInferenceAttempts WHERE node_id=?", (node_id,))
         with _reservation_lock:
-            _reservations.pop(node_id, None)
-            _reservation_waiters.pop(node_id, None)
+            for token in (_reservations.pop(node_id,None),_prefetch_reservations.pop(node_id,None)):
+                _started_reservations.pop(token,None)
         if conn:
             try:
                 await conn.ws.close(code=1008)

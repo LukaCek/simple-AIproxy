@@ -347,7 +347,7 @@ async def chat_completions(
         )
 
     from compute_scheduler import order_candidates
-    from compute_plane import ComputeInferenceError
+    from compute_plane import ComputeInferenceError, ComputeQueueError, candidate_pool
     if requested_model == "local/auto":
         from compute_plane import automatic_endpoints
         try:
@@ -369,6 +369,8 @@ async def chat_completions(
     started_monotonic = time.monotonic()
     started_at = datetime.utcnow().isoformat()
     last_error: Optional[str] = None
+    last_queue_error = None
+    pooled_compute_indices = set()
     fallback_client_error = _impl.free_pool_can_fallback_bad_request(requested_model, payload, len(endpoints))
     first_client_error: Optional[tuple[int, bytes, str, str, str, str, str]] = None
     unavailable_skip: Optional[tuple[str, str, str]] = None
@@ -434,7 +436,9 @@ async def chat_completions(
             **({"health_category": health_category} if health_category else {}),
         )
 
-    for endpoint in endpoints:
+    for endpoint_index, endpoint in enumerate(endpoints):
+        if endpoint_index in pooled_compute_indices:
+            continue
         provider_name = str(endpoint.get("name", "unknown"))
         provider_model = str(endpoint.get("model") or "")
         provider_payload = _impl.prepare_provider_chat_payload(
@@ -497,7 +501,20 @@ async def chat_completions(
                     last_error = "Compute node is not trusted for private requests"
                     continue
                 from compute_plane import forward as compute_forward
-                compute_response = await compute_forward(endpoint, dict(provider_payload), request_id=request_id)
+                pool = candidate_pool(endpoints, endpoint_index)
+                pooled_compute_indices.update(range(endpoint_index + 1, endpoint_index + len(pool)))
+
+                def selected(worker):
+                    nonlocal endpoint, provider_name, provider_model
+                    endpoint = worker
+                    provider_name = str(worker.get("name", "unknown"))
+                    provider_model = str(worker.get("model") or "")
+
+                compute_response = await compute_forward(
+                    endpoint, dict(provider_payload), request_id=request_id,
+                    candidates=pool, on_selected=selected,
+                    disconnected=request.is_disconnected,
+                )
                 compute_returned = True
                 if isinstance(compute_response, StreamingResponse):
                     # StreamingResponse is merely *prepared* here. The worker
@@ -854,6 +871,13 @@ async def chat_completions(
         except asyncio.CancelledError:
             shadow_finish("stream_cancelled")
             raise
+        except ComputeQueueError as exc:
+            last_queue_error = exc
+            last_error = str(exc.detail)
+            record_attempt(number, provider_name, provider_model, exc.status_code,
+                           "compute_queue_skip", last_error,
+                           attempt_started_at, attempt_started_monotonic)
+            continue
         except ComputeInferenceError as exc:
             error_msg = str(exc)
             record_attempt(number, provider_name, provider_model, exc.status_code,
@@ -913,13 +937,17 @@ async def chat_completions(
 
     ended_at, first_ms, total_ms = timing(None)
     last_endpoint = endpoints[-1] if endpoints else {}
+    queue_failed = last_queue_error is not None and last_error == str(last_queue_error.detail)
+    final_status = last_queue_error.status_code if queue_failed else 502
     _impl.insert_log(
         api_key_value, api_key_name, requested_model, requested_model,
         str(last_endpoint.get("name", "unknown")),
-        str(last_endpoint.get("model", "unknown")), 502, started_at, None,
+        str(last_endpoint.get("model", "unknown")), final_status, started_at, None,
         ended_at, first_ms, total_ms, prompt_text, None, last_error,
         request_id=request_id,
     )
+    if queue_failed:
+        raise last_queue_error
     raise HTTPException(
         status_code=status.HTTP_502_BAD_GATEWAY,
         detail=last_error or "All provider endpoints failed",

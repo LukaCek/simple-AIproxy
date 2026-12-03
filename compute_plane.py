@@ -192,7 +192,7 @@ def candidate_pool(endpoints, index):
     return pool
 
 
-async def _reserve_pool(candidates, *, timeout=None, disconnected=None):
+async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_prefetch=True):
     """One bounded FIFO across compatible pools; prefer idle over prefetch.
 
     No worker payloads are copied to the scheduler. Waiters hold only node IDs
@@ -231,7 +231,7 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None):
                         earlier.update(eligible)
                 online = [(e,_connections.get(e["node_id"])) for e in candidates]
                 online = [(e,c) for e,c in online if c is not None and not c.closed]
-                for prefetch in (False,True):
+                for prefetch in ((False,True) if allow_prefetch else (False,)):
                     for e,conn in online:
                         node=e["node_id"]
                         if node in earlier:
@@ -802,15 +802,21 @@ async def _activate_connection(conn: "NodeConnection") -> None:
 
 
 async def _dispatch(node_id: str, message: dict[str, Any], *, timeout: float = 900.0):
-    conn = _connections.get(node_id)
-    if conn is None:
-        raise RuntimeError("Node is offline")
+    # Admin install/load/test commands use the same exclusive slot. They
+    # never take a prefetch lease or race an already-reserved inference.
+    _,token,conn,_,_=await _reserve_pool(
+        [{"node_id":node_id,"model":message.get("model")}],allow_prefetch=False)
     request_id = uuid.uuid4().hex
     queue: asyncio.Queue = asyncio.Queue(maxsize=64)
     conn.pending[request_id] = queue
     message = {**message, "id": request_id}
+    terminal=False
     try:
-        await conn.send(message)
+        if conn.closed or _connections.get(node_id) is not conn:
+            terminal=True
+            raise RuntimeError("Worker connection changed")
+        async with asyncio.timeout(15):
+            await conn.send(message)
         while True:
             try:
                 item = await _pending_item(conn, queue, timeout)
@@ -819,11 +825,21 @@ async def _dispatch(node_id: str, message: dict[str, Any], *, timeout: float = 9
             if item is _TRANSPORT_LOST:
                 raise RuntimeError("Worker disconnected")
             if item.get("type") == "error":
+                terminal=True
                 raise RuntimeError(str(item.get("error", "Worker error"))[:500])
             if item.get("type") in ("result", "end"):
+                terminal=True
                 return item
     finally:
         _forget_pending(conn, request_id, queue)
+        if not terminal and not conn.closed and _connections.get(node_id) is conn:
+            # An interrupted maintenance command may still change the model.
+            # Do not let the same session accept inference until it reconnects.
+            _disconnect_pending(conn)
+            task=asyncio.create_task(_close_replaced_connection(conn))
+            _retiring_connections.add(task)
+            task.add_done_callback(_retiring_connections.discard)
+        _release(node_id,token)
 
 
 _active_inference_attempts: set[str] = set()
@@ -1317,6 +1333,21 @@ async def forward(endpoint: dict[str, Any], payload: dict[str, Any], *,
 
     if not streaming:
         outcome, reason = "uncertain", "unexpected_error"
+        watcher=None
+        if disconnected is not None:
+            parent=asyncio.current_task()
+
+            async def watch_disconnect():
+                while True:
+                    try:
+                        if await disconnected():
+                            parent.cancel()
+                            return
+                    except Exception:
+                        return
+                    await asyncio.sleep(.2)
+
+            watcher=asyncio.create_task(watch_disconnect())
         try:
             chunks: list[bytes] = []
             total = 0
@@ -1348,7 +1379,13 @@ async def forward(endpoint: dict[str, Any], payload: dict[str, Any], *,
                 raise ComputeInferenceError("uncertain", "unexpected_error") from exc
             raise
         finally:
-            await cleanup(outcome, reason)
+            if watcher is not None:
+                watcher.cancel()
+            try:
+                await cleanup(outcome, reason)
+            finally:
+                if watcher is not None:
+                    await asyncio.gather(watcher,return_exceptions=True)
 
     async def reserved_stream():
         outcome, reason = "uncertain", "unexpected_error"

@@ -13,6 +13,12 @@
     <div id="live-workers" class="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3"></div>
     <p id="live-runtime-status" role="status" class="mt-2 text-xs text-slate-500">Connecting to live telemetry…</p>
     <div class="mt-4 border-t border-slate-200 pt-4">
+      <h3 class="font-semibold">Global compute queue</h3>
+      <p id="compute-queue-status" role="status" class="mt-2 text-sm text-slate-600">Loading queue…</p>
+      <div id="compute-queue-workers" class="mt-2 grid grid-cols-2 sm:grid-cols-4 gap-2"></div>
+      <p class="text-xs text-slate-500 mt-1">One active reservation and at most one prefetch per upgraded worker. Reservations are not proof of running inference. In-memory queue.</p>
+    </div>
+    <div class="mt-4 border-t border-slate-200 pt-4">
       <div class="flex flex-wrap justify-between items-center gap-2">
         <h3 class="font-semibold">Inference reliability</h3>
         <label class="text-xs">Period <select id="reliability-hours" class="rounded-lg border p-2"><option value="24">Last 24h</option><option value="168">Last 7 days</option><option value="1">Last hour</option></select></label>
@@ -595,6 +601,26 @@ async function refreshReliability() {
 document.getElementById("reliability-hours").onchange=refreshReliability;
 refreshReliability();
 setInterval(refreshReliability,10000);
+let computeQueuePending=false;
+async function refreshComputeQueue(){
+  if(computeQueuePending||document.hidden)return;
+  computeQueuePending=true;
+  const status=document.getElementById("compute-queue-status");
+  try{
+    const res=await fetch("/admin/api/compute/queue",{cache:"no-store",signal:AbortSignal.timeout(3000)});
+    if(!res.ok)throw Error("unavailable");
+    const q=await res.json();
+    status.textContent=q.waiting+"/"+q.capacity+" waiting · "+q.reserved+" reserved · "+q.prefetch_reserved+" prefetch · "+q.prefetch_capable_workers+" upgraded workers · wait limit "+q.wait_seconds+" s";
+    const rows=[["Assigned",q.counts.assigned||0],["Prefetched",q.counts.prefetched||0],["Wait timeout",q.counts.timed_out||0],["Full",q.counts.full||0]];
+    const cells=rows.map(([label,value])=>{
+      const cell=document.createElement("div");cell.className="rounded-lg bg-slate-50 p-2 text-xs";
+      cell.textContent=label+": "+value;return cell;
+    });
+    document.getElementById("compute-queue-workers").replaceChildren(...cells);
+  }catch(e){status.textContent="Queue status unavailable.";}
+  finally{computeQueuePending=false;}
+}
+refreshComputeQueue();setInterval(refreshComputeQueue,3000);
 let refreshingNodes = false;
 async function refreshNodeStatuses(force = false) {
   if(refreshingNodes || document.hidden || (!liveEnabled && !force)) return;

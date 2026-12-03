@@ -1184,7 +1184,8 @@ def save_group(group_name: str, description: str, strategy: str, members: List[D
     if not members:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="At least one group member is required")
     with config_lock:
-        data = config_data
+        import copy
+        data = copy.deepcopy(config_data)
         groups = data.setdefault("groups", {})
         if not isinstance(groups, dict):
             groups = {}
@@ -1229,16 +1230,22 @@ def save_group(group_name: str, description: str, strategy: str, members: List[D
 
 def delete_group(group_name: str) -> None:
     with config_lock:
-        groups = config_data.get("groups", {})
+        import copy
+        updated = copy.deepcopy(config_data)
+        groups = updated.get("groups", {})
         if not isinstance(groups, dict) or group_name not in groups:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Group '{group_name}' not found")
         groups.pop(group_name)
         from routing_preferences import move_or_remove
-        move_or_remove(config_data, group_name)
-        save_config(config_data)
+        move_or_remove(updated, group_name)
+        save_config(updated)
 
 
 async def test_group_prompt(group_name: str, prompt: str) -> Dict[str, Any]:
+    from routing_preferences import for_request
+    import sys
+    if for_request(sys.modules[__name__], group_name) is not None:
+        return await test_group_model(group_name, group_name, prompt)
     endpoints = resolve_group(group_name)
     payload = {"model": None, "messages": [{"role": "user", "content": prompt}]}
     last_error = None
@@ -1864,11 +1871,41 @@ async def test_provider_model(provider_name: str, model_name: str, prompt: str, 
         return {"success": False, "provider": provider_name, "status_code": 500, "response": message, "assistant_text": message, "curl_command": curl_command}
 
 
+async def _test_routed_group(group_name: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Opted-in groups use the real API path, including WSS and privacy gates."""
+    key = create_api_key("Admin group routing test")
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://simpleai-admin-internal",
+                                     follow_redirects=False) as client:
+            response = await asyncio.wait_for(client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer " + key},
+                json={**payload, "stream": False, "aiproxy_visibility": "private",
+                      "max_tokens": 256}), timeout=PROVIDER_TEST_TIMEOUT_SECONDS)
+        with get_db_connection() as conn:
+            row = conn.execute("SELECT provider_name FROM Logs WHERE api_key=? ORDER BY id DESC LIMIT 1",
+                               (key,)).fetchone()
+        output = response.text
+        assistant = extract_chat_message_text(output) if response.status_code == 200 else output
+        return {"success": response.status_code == 200,
+                "provider": row["provider_name"] if row else "group:" + group_name,
+                "target_type": "group", "status_code": response.status_code,
+                "response": output, "assistant_text": assistant}
+    finally:
+        with get_db_connection() as conn:
+            conn.execute("DELETE FROM API_Keys WHERE key=?", (key,))
+
+
 async def test_group_model(group_name: str, model_name: str, prompt: str, image_data_url: str = "") -> Dict[str, Any]:
     if model_name != group_name:
         message = f"Group playground model must be '{group_name}'"
         return {"success": False, "provider": f"group:{group_name}", "target_type": "group", "status_code": 400, "response": message, "assistant_text": message}
     payload = {"model": group_name, "messages": build_playground_messages(prompt, image_data_url)}
+    from routing_preferences import for_request
+    import sys
+    if for_request(sys.modules[__name__], group_name) is not None:
+        return await _test_routed_group(group_name, payload)
     prompt_text = truncate_text(prompt + ("\n[image attached]" if image_data_url else ""))
     started_monotonic = time.monotonic()
     started_at = datetime.utcnow().isoformat()
@@ -2883,6 +2920,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                     candidates=pool, on_selected=selected,
                     disconnected=request.is_disconnected,
                     **queue_budget.options(),
+                    **({"free_pool_scope": True} if fallback_client_error else {}),
                 )
                 compute_returned = True
                 if isinstance(output, StreamingResponse):

@@ -49,9 +49,15 @@ def _live_provider(name: str) -> dict[str, Any] | None:
 
 def resolve_audio_endpoints(model: str) -> list[dict[str, Any]]:
     """Resolve a client-facing model/group to transcription-capable providers."""
+    import routing_preferences as routing
+    preference = routing.for_request(_impl, model)
+    if preference is not None and preference.provider_selection == "worker_only":
+        raise HTTPException(503, "Worker Only group has no supported transcription backend")
     try:
-        resolved = _impl.resolve_requested_model(model)
+        resolved = routing.apply(_impl.resolve_requested_model(model), preference)
     except HTTPException:
+        if preference is not None:
+            raise
         resolved = []
 
     endpoints: list[dict[str, Any]] = []
@@ -63,7 +69,7 @@ def resolve_audio_endpoints(model: str) -> list[dict[str, Any]]:
             endpoints.append(merged)
 
     # Direct fallback also preserves provider-only fields such as api_key_env.
-    if not endpoints:
+    if not endpoints and preference is None:
         for provider in _impl.config_data.get("providers", []):
             if not isinstance(provider, dict):
                 continue

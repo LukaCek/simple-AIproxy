@@ -120,3 +120,11 @@ def test_compute_stream_error_is_not_logged_as_success(tmp_path, monkeypatch):
     assert logs[0][3] == "interrupted"
     # The partial message is retained for diagnosis without marking it success.
     assert logs[0][2] is None or "partial" in logs[0][2]
+
+
+
+def test_production_group_preferences_json_and_sse(tmp_path, monkeypatch):
+    # Run the same policy regression with full_entrypoint installed, including
+    # the actual true-streaming adapter, in this isolated CI process.
+    from test_routing_preferences import test_chat_preferences_apply_to_json_and_sse_and_never_replay
+    test_chat_preferences_apply_to_json_and_sse_and_never_replay(tmp_path, monkeypatch)

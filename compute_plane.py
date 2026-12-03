@@ -1283,7 +1283,8 @@ class _ComputeStreamingResponse(StreamingResponse):
 
 async def forward(endpoint: dict[str, Any], payload: dict[str, Any], *,
                   request_id: str | None = None, candidates=None,
-                  on_selected=None, disconnected=None) -> Response:
+                  on_selected=None, disconnected=None, queue_timeout=None,
+                  allow_prefetch=True, free_pool_scope=False) -> Response:
     """Bridge inference via one compatible-pool reservation and WSS audit."""
     visibility = payload.pop("aiproxy_visibility", "private")
     if visibility not in ("private", "public"):
@@ -1303,14 +1304,17 @@ async def forward(endpoint: dict[str, Any], payload: dict[str, Any], *,
         if visibility=="private" and not bool(current["allow_private"]):
             denied_private=True
             continue
-        if core.provider_cooldown_remaining(e)>0 or core.provider_preflight_skip_reason(payload,e):
+        if (core.provider_cooldown_remaining(e)>0
+                or (free_pool_scope and core.provider_cooldown_remaining(e, scope=core.FREE_POOL_UNAVAILABLE_SCOPE)>0)
+                or core.provider_preflight_skip_reason(payload,e)):
             continue
         pool.append(e)
     if not pool:
         if denied_private:
             raise HTTPException(403,"This compute node is not trusted for private requests")
         raise HTTPException(403,"No eligible compute worker (revoked, removed or unavailable)")
-    endpoint,token,conn,prefetched,deadline=await _reserve_pool(pool,disconnected=disconnected)
+    endpoint,token,conn,prefetched,deadline=await _reserve_pool(
+        pool, timeout=queue_timeout, disconnected=disconnected, allow_prefetch=allow_prefetch)
     node_id=endpoint["node_id"]
     try:
         if on_selected is not None:

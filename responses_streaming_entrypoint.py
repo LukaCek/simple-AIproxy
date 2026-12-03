@@ -347,7 +347,10 @@ async def chat_completions(
         )
 
     from compute_scheduler import order_candidates
-    from compute_plane import ComputeInferenceError, ComputeQueueError, candidate_pool
+    from compute_plane import ComputeInferenceError, ComputeQueueError, candidate_pool, _wait_timeout
+    import routing_preferences as routing
+    preference = routing.for_request(_impl, requested_model)
+    queue_budget = routing.QueueBudget(preference, _wait_timeout())
     if requested_model == "local/auto":
         from compute_plane import automatic_endpoints
         try:
@@ -358,13 +361,13 @@ async def chat_completions(
             raise HTTPException(status_code=404, detail="No worker model supports the requested automatic tier")
     else:
         candidates = _impl.resolve_requested_model(requested_model)
-    endpoints = order_candidates(candidates, payload)
+    endpoints = routing.apply(order_candidates(candidates, payload), preference)
     api_key_value = api_key_record["key"]
     api_key_name = api_key_record["name"] if "name" in api_key_record.keys() else None
     prompt_text = _impl.extract_prompt(payload)
     request_id = uuid.uuid4().hex
     import adaptive_router
-    adaptive_router.observe(requested_model, endpoints, payload, request_id)
+    adaptive_router.observe(requested_model, endpoints, payload, request_id, preference=preference)
     attempt_no = 0
     started_monotonic = time.monotonic()
     started_at = datetime.utcnow().isoformat()
@@ -514,6 +517,8 @@ async def chat_completions(
                     endpoint, dict(provider_payload), request_id=request_id,
                     candidates=pool, on_selected=selected,
                     disconnected=request.is_disconnected,
+                    **queue_budget.options(),
+                    **({"free_pool_scope": True} if fallback_client_error else {}),
                 )
                 compute_returned = True
                 if isinstance(compute_response, StreamingResponse):

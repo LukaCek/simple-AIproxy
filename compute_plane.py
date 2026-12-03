@@ -59,7 +59,7 @@ _reservations: dict[str, str] = {}
 # a negotiated worker, and only after its current request reports started.
 _prefetch_reservations: dict[str, str] = {}
 _started_reservations: dict[str, tuple[Any, str]] = {}
-_queue_waiters: OrderedDict[str, tuple[frozenset[str], float]] = OrderedDict()
+_queue_waiters: OrderedDict[str, tuple[frozenset[str], float, float]] = OrderedDict()
 _queue_counts = Counter()
 _MAX_QUEUE = 256
 _installed = False
@@ -202,14 +202,16 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None):
     """
     timeout = _wait_timeout() if timeout is None else timeout
     token = uuid.uuid4().hex
-    deadline = time.monotonic() + max(0, timeout)
+    enqueued_at = time.monotonic()
+    deadline = enqueued_at + max(0, timeout)
     ids = frozenset(e["node_id"] for e in candidates)
     with _reservation_lock:
         if len(_queue_waiters) >= _MAX_QUEUE:
             _queue_counts["full"] += 1
             raise ComputeQueueError("full",429)
-        _queue_waiters[token] = (ids,deadline)
+        _queue_waiters[token] = (ids,deadline,enqueued_at)
         _queue_counts["enqueued"] += 1
+    first_pass = True
     try:
         while True:
             if disconnected is not None and await disconnected():
@@ -217,8 +219,12 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None):
             now = time.monotonic()
             with _reservation_lock:
                 # Earlier requests only contend for workers they can use.
+                if not first_pass and now>=deadline:
+                    _queue_counts["timed_out"]+=1
+                    raise ComputeQueueError("wait_timeout")
+                first_pass = False
                 earlier = set()
-                for tid,(eligible,expires) in _queue_waiters.items():
+                for tid,(eligible,expires,_) in _queue_waiters.items():
                     if tid == token:
                         break
                     if expires >= now:
@@ -283,7 +289,7 @@ def queue_status():
         return {"mode":"global","waiting":len(_queue_waiters),"capacity":_MAX_QUEUE,
                 "wait_seconds":_wait_timeout(),"reserved":len(_reservations),
                 "prefetch_reserved":len(_prefetch_reservations),
-                "oldest_wait_seconds":round(max((now-(d-_wait_timeout()) for _,d in _queue_waiters.values()),default=0),2),
+                "oldest_wait_seconds":round(max((now-t for _,_,t in _queue_waiters.values()),default=0),2),
                 "prefetch_capable_workers":sum(c.prefetch_capable and not c.closed for c in list(_connections.values())),
                 "counts":dict(_queue_counts)}
 
@@ -941,6 +947,8 @@ async def _stream(node_id: str, model: str, payload: dict[str, Any], *,
     token,conn,prefetched,deadline = reservation
     if conn.closed or _connections.get(node_id) is not conn:
         raise ComputeQueueError("connection_changed")
+    if prefetched and time.monotonic()>=deadline:
+        raise ComputeQueueError("wait_timeout")
     request_id = attempt.id
     queue: asyncio.Queue = asyncio.Queue(maxsize=64)
     conn.pending[request_id] = queue
@@ -961,7 +969,10 @@ async def _stream(node_id: str, model: str, payload: dict[str, Any], *,
                 if conn.prefetch_capable and not accepted:
                     timeout=min(timeout,15)
                 if prefetched and not started:
-                    timeout=min(timeout,max(.001,deadline-time.monotonic()))
+                    remaining=deadline-time.monotonic()
+                    if remaining<=0:
+                        raise asyncio.TimeoutError
+                    timeout=min(timeout,remaining)
                 item = await _pending_item(conn, queue, timeout)
             except asyncio.TimeoutError as exc:
                 reason="queue_start_timeout" if prefetched and not started else "timeout"
@@ -1029,14 +1040,13 @@ async def _stream(node_id: str, model: str, payload: dict[str, Any], *,
                                         break
                     except Exception:
                         pass
-                    if conn.prefetch_capable and not terminal and not conn.closed:
-                        # Fencing the connection also marks the other request
-                        # uncertain. No automatic replay after a send attempt.
-                        _disconnect_pending(conn)
-                        task=asyncio.create_task(_close_replaced_connection(conn))
-                        _retiring_connections.add(task)
-                        task.add_done_callback(_retiring_connections.discard)
         finally:
+            if conn.prefetch_capable and not terminal and not conn.closed and _connections.get(node_id) is conn:
+                # Also fence if cleanup itself was externally cancelled.
+                _disconnect_pending(conn)
+                task=asyncio.create_task(_close_replaced_connection(conn))
+                _retiring_connections.add(task)
+                task.add_done_callback(_retiring_connections.discard)
             _forget_pending(conn,request_id,queue)
 
 
@@ -1261,6 +1271,7 @@ async def forward(endpoint: dict[str, Any], payload: dict[str, Any], *,
     payload = prepare_worker_thinking(payload)
     pool=[]
     seen=set()
+    denied_private=False
     for e in candidates or [endpoint]:
         node=e["node_id"]
         if e.get("model")!=endpoint["model"] or node in seen:
@@ -1270,12 +1281,15 @@ async def forward(endpoint: dict[str, Any], payload: dict[str, Any], *,
         if not current or current["revoked"]:
             continue
         if visibility=="private" and not bool(current["allow_private"]):
+            denied_private=True
             continue
         if core.provider_cooldown_remaining(e)>0 or core.provider_preflight_skip_reason(payload,e):
             continue
         pool.append(e)
     if not pool:
-        raise HTTPException(403,"No eligible compute worker")
+        if denied_private:
+            raise HTTPException(403,"This compute node is not trusted for private requests")
+        raise HTTPException(403,"No eligible compute worker (revoked, removed or unavailable)")
     endpoint,token,conn,prefetched,deadline=await _reserve_pool(pool,disconnected=disconnected)
     node_id=endpoint["node_id"]
     try:

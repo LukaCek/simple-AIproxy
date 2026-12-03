@@ -115,7 +115,7 @@ def capability(config,k):
     by_provider=by_provider if isinstance(by_provider,dict) else {}
     p=by_provider.get(k[0])
     c=p.get(k[1]) if isinstance(p,dict) else None
-    if not isinstance(c,dict) or c.get("tier") not in TIERS:
+    if not isinstance(c,dict) or not isinstance(c.get("tier"),str) or c.get("tier") not in TIERS:
         return None
     return {"tier":c["tier"], **{f:c.get(f) is True for f in ("tools","vision","structured","reasoning")}}
 
@@ -150,7 +150,7 @@ def signals(path,now):
     if hs:
         coverage=hs.get("coverage",{})
         for p in hs.get("windows",{}).get(24,[]):
-            if not p.get("configured") or coverage.get("cloud_truncated" if p.get("type")=="provider" else "worker_truncated"):
+            if not p.get("configured") or coverage.get("cloud_truncated" if p.get("type")=="provider" else "compute_truncated"):
                 continue
             for m in p.get("models",[]):
                 if m.get("configured") and not m.get("stale"):
@@ -197,14 +197,29 @@ def quota_score(row,codex,now):
     return min((50+(v-50)*w for v,w in values),default=50)
 
 
+def cooldown_active(core,endpoint,free_scope):
+    """Read legacy state without the lazy deletion performed by its getter."""
+    k=core.provider_cooldown_key(endpoint)
+    now=time.monotonic()
+    with core.provider_cooldowns_lock:
+        return (core.provider_cooldowns.get(k,0)>now or
+                (free_scope and core.provider_cooldowns.get(f"{core.FREE_POOL_UNAVAILABLE_SCOPE}::{k}",0)>now))
+
+
 def rank(core,group,endpoints,payload,config,now):
     analysis=analyze(payload)
     profile,allow_models=policy(config,group)
+    with core.config_lock:
+        groups=core.config_data.get("groups",{})
+        allow_models=allow_models and isinstance(groups,dict) and group in groups and group not in ("codex","local/auto")
     h,q,c,cb=signals(str(core.DB_PATH),now)
     rows=[]
     fallback=core.free_pool_can_fallback_bad_request(group,payload,len(endpoints))
     # Existing resolution is authoritative. Never expand nested groups or the
     # configured candidate set. Preserve local/auto and model aliases by default.
+    # Oversized/unsupported envelopes are advisory abstentions, not a second
+    # expensive full-payload serialization for each candidate.
+    bounded_preflight=not analysis["context_partial"] and analysis["context_chars"]<=32768 and not analysis["vision"]
     for index,e in enumerate(endpoints[:MAX_CANDIDATES]):
         k=key(e)
         if not safe_key(k):
@@ -215,9 +230,9 @@ def rank(core,group,endpoints,payload,config,now):
             reason="privacy"
         elif e.get("oauth_reauth_required"):
             reason="reauth"
-        elif core.provider_cooldown_remaining(e)>0 or (fallback and core.provider_cooldown_remaining(e,scope=core.FREE_POOL_UNAVAILABLE_SCOPE)>0):
+        elif cooldown_active(core,e,fallback):
             reason="legacy_cooldown"
-        elif core.provider_preflight_skip_reason(core.prepare_provider_chat_payload(payload,e,str(e.get("model") or "")),e):
+        elif bounded_preflight and not analysis["tools"] and core.provider_preflight_skip_reason(core.prepare_provider_chat_payload(payload,e,str(e.get("model") or "")),e):
             reason="legacy_preflight"
         cap=capability(config,k)
         if cap is None:
@@ -244,7 +259,7 @@ def rank(core,group,endpoints,payload,config,now):
         rows.append({"provider":provider_health.label(str(e.get("name") or "")),
                      "identity":provider_health.label(k[0]),"model":provider_health.label(k[1]),
                      "position":index,"eligible":reason is None,"reason":reason,
-                     "capability":fit,"local":worker,"score":round(max(0,min(100,score)),2),
+                     "capability":fit,"capability_tier":cap["tier"] if cap else None,"local":worker,"score":round(max(0,min(100,score)),2),
                      "health":round(reliability,2),"quota":round(quota,2),
                      "speed":speed,"priority":round(priority,2),"circuit_shadow":circuit})
     eligible=[r for r in rows if r["eligible"]]
@@ -257,6 +272,11 @@ def rank(core,group,endpoints,payload,config,now):
         fit=[r for r in pool if r["capability"]=="fit"]
         if fit and analysis["confidence"]!="uncertain":
             pool=fit
+            # Economy profiles prefer the lowest reviewed tier that meets the
+            # requirements, not a model whose capability is merely unknown.
+            if profile=="quota_saver":
+                minimum=min(TIERS[r["capability_tier"]] for r in pool)
+                pool=[r for r in pool if TIERS[r["capability_tier"]]==minimum]
         elif baseline:
             pool=[r for r in pool if r["model"]==baseline["model"]]
     if group=="local/auto" and baseline:
@@ -273,7 +293,7 @@ def rank(core,group,endpoints,payload,config,now):
         pool=sorted(pool,key=lambda r:(-r["score"],r["position"]))
     suggested=pool[0] if pool else None
     # No recommendation from a truncated candidate universe.
-    if len(endpoints)>MAX_CANDIDATES or len(rows)!=len(endpoints):
+    if len(endpoints)>MAX_CANDIDATES or len(rows)!=len(endpoints) or not bounded_preflight or analysis["tools"]:
         suggested=None
     def brief(r):
         return {k:r[k] for k in ("provider","model","identity","position")} if r else None
@@ -333,7 +353,7 @@ class Observer:
     def status(self):
         with self.lock:
             return {"mode":"disabled" if self.disabled else "shadow","enforcement":False,
-                    "classifier":"heuristic_v1","retained":len(self.recent),
+                    "classifier":"heuristic_v1","status":"ok","retained":len(self.recent),
                     **{k:self.counts[k] for k in ("decisions","abstained","different_suggestion","unknown_complexity","observer_errors")}}
 
     def read(self,group="",limit=10):
@@ -346,6 +366,7 @@ class Observer:
                              "Complexity is heuristic, not a calibrated quality prediction.",
                              "Model changes require explicit per-group opt-in and operator-reviewed capabilities; unknown capability never proves fit.",
                              "Cloud speed is neutral until workload-comparable timings exist.",
+                             "Complex or unsupported envelopes may abstain from a recommendation; existing preflight remains authoritative.",
                              "Quota estimates are not account balances; circuit state is advisory.",
                              "Actual outcomes are recorded attempts, not proof of semantic correctness.",
                              "In-memory history is bounded and resets on process restart."]}

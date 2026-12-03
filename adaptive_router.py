@@ -197,6 +197,39 @@ def quota_score(row,codex,now):
     return min((50+(v-50)*w for v,w in values),default=50)
 
 
+def bounded_envelope(payload):
+    """Bound extra shadow work even for large tool schemas and nested content."""
+    stack=[(payload,0)]
+    budget=65536
+    nodes=0
+    while stack:
+        item,depth=stack.pop()
+        nodes+=1
+        if nodes>2048 or depth>24:
+            return False
+        if isinstance(item,str):
+            budget-=len(item)
+            if budget<0:
+                return False
+        elif isinstance(item,dict):
+            if len(item)>2048-nodes-len(stack):
+                return False
+            for k,v in item.items():
+                if not isinstance(k,str):
+                    return False
+                budget-=len(k)
+                stack.append((v,depth+1))
+        elif isinstance(item,list):
+            if len(item)>2048-nodes-len(stack):
+                return False
+            stack.extend((v,depth+1) for v in item)
+        elif item is not None and type(item) not in (int,float,bool):
+            return False
+        if budget<0:
+            return False
+    return True
+
+
 def cooldown_active(core,endpoint,free_scope):
     """Read legacy state without the lazy deletion performed by its getter."""
     k=core.provider_cooldown_key(endpoint)
@@ -219,7 +252,7 @@ def rank(core,group,endpoints,payload,config,now):
     # configured candidate set. Preserve local/auto and model aliases by default.
     # Oversized/unsupported envelopes are advisory abstentions, not a second
     # expensive full-payload serialization for each candidate.
-    bounded_preflight=not analysis["context_partial"] and analysis["context_chars"]<=32768 and not analysis["vision"]
+    bounded_preflight=not analysis["context_partial"] and not analysis["vision"] and bounded_envelope(payload)
     for index,e in enumerate(endpoints[:MAX_CANDIDATES]):
         k=key(e)
         if not safe_key(k):
@@ -232,7 +265,7 @@ def rank(core,group,endpoints,payload,config,now):
             reason="reauth"
         elif cooldown_active(core,e,fallback):
             reason="legacy_cooldown"
-        elif bounded_preflight and not analysis["tools"] and core.provider_preflight_skip_reason(core.prepare_provider_chat_payload(payload,e,str(e.get("model") or "")),e):
+        elif bounded_preflight and core.provider_preflight_skip_reason(core.prepare_provider_chat_payload(payload,e,str(e.get("model") or "")),e):
             reason="legacy_preflight"
         cap=capability(config,k)
         if cap is None:
@@ -279,8 +312,13 @@ def rank(core,group,endpoints,payload,config,now):
                 pool=[r for r in pool if TIERS[r["capability_tier"]]==minimum]
         elif baseline:
             pool=[r for r in pool if r["model"]==baseline["model"]]
+    if analysis["tools"] or analysis["vision"] or analysis["structured"] or analysis["reasoning"]:
+        # For explicit feature requirements a missing capability record is
+        # not positive evidence; do not make a speculative recommendation.
+        pool=[r for r in pool if r["capability"]=="fit"]
     if group=="local/auto" and baseline:
         pool=[r for r in pool if r["model"]==baseline["model"]]
+    pool=[r for r in pool if r["capability"]!="insufficient"]
     if pool and all(r["local"] for r in pool) and len({r["model"] for r in pool})==1:
         for r in pool:
             latency=predict_latency(endpoints[r["position"]],payload)
@@ -293,7 +331,7 @@ def rank(core,group,endpoints,payload,config,now):
         pool=sorted(pool,key=lambda r:(-r["score"],r["position"]))
     suggested=pool[0] if pool else None
     # No recommendation from a truncated candidate universe.
-    if len(endpoints)>MAX_CANDIDATES or len(rows)!=len(endpoints) or not bounded_preflight or analysis["tools"]:
+    if len(endpoints)>MAX_CANDIDATES or len(rows)!=len(endpoints) or not bounded_preflight:
         suggested=None
     def brief(r):
         return {k:r[k] for k in ("provider","model","identity","position")} if r else None
@@ -366,7 +404,7 @@ class Observer:
                              "Complexity is heuristic, not a calibrated quality prediction.",
                              "Model changes require explicit per-group opt-in and operator-reviewed capabilities; unknown capability never proves fit.",
                              "Cloud speed is neutral until workload-comparable timings exist.",
-                             "Complex or unsupported envelopes may abstain from a recommendation; existing preflight remains authoritative.",
+                             "Large/unsupported envelopes or unknown required capabilities may abstain; existing preflight remains authoritative.",
                              "Quota estimates are not account balances; circuit state is advisory.",
                              "Actual outcomes are recorded attempts, not proof of semantic correctness.",
                              "In-memory history is bounded and resets on process restart."]}

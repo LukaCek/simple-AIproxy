@@ -245,10 +245,12 @@ def _workers(core, compute) -> list[dict]:
 
 
 def _groups(core) -> list[dict]:
+    from routing_preferences import describe
     with core.config_lock:
         entries = core.config_data.get("groups", {})
         return [{"name": _read_safe(name), "description": _read_safe(group.get("description"), 240),
                  "strategy": _read_safe(group.get("strategy"), 40),
+                 "routing_preferences": describe(core.config_data, name),
                  "members": [{k: _read_safe(v) for k,v in member.items()
                               if k in ("group", "provider", "model")}
                              for member in group.get("members", []) if isinstance(member, dict)]}
@@ -471,7 +473,8 @@ async def execute(name: str, args: dict, app) -> dict:
                 (latest["family"],now)).fetchone())
         import quota_manager
         import adaptive_router
-        return {"status":"ok","service":"SimpleAI Proxy","adaptive_routing":adaptive_router.status(),"compute_queue":compute.queue_status(),"quota_management":quota_manager.status(),"time_utc":datetime.now(timezone.utc).isoformat(),
+        import routing_preferences
+        return {"status":"ok","service":"SimpleAI Proxy","routing_preferences":routing_preferences.status(core),"adaptive_routing":adaptive_router.status(),"compute_queue":compute.queue_status(),"quota_management":quota_manager.status(),"time_utc":datetime.now(timezone.utc).isoformat(),
                 "registered_workers":len(nodes),"online_workers":sum(n["online"] for n in nodes),
                 "models":len(compute.CATALOG),"groups":len(_groups(core)),
                 "providers":len(_providers(core)),

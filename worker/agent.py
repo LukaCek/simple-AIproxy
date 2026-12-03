@@ -1209,10 +1209,8 @@ class Worker:
             self._prefetch_driver.add_done_callback(lambda task: self._prefetch_driver_done(ws,task))
 
     def _prefetch_driver_done(self,ws,task):
-        if task.cancelled():
-            return
-        exc=task.exception()
-        if exc is not None and self._prefetch_session is ws:
+        exc=task.cancelled() or task.exception() is not None
+        if exc and self._prefetch_session is ws:
             # A failed ACK/driver is a session failure, not a dropped job.
             asyncio.create_task(ws.close(code=1011))
 

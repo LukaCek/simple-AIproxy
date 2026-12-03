@@ -239,9 +239,11 @@ def cooldown_active(core,endpoint,free_scope):
                 (free_scope and core.provider_cooldowns.get(f"{core.FREE_POOL_UNAVAILABLE_SCOPE}::{k}",0)>now))
 
 
-def rank(core,group,endpoints,payload,config,now):
+def rank(core,group,endpoints,payload,config,now,preference=None):
     analysis=analyze(payload)
     profile,allow_models=policy(config,group)
+    if preference is not None:
+        profile=preference.profile
     with core.config_lock:
         groups=core.config_data.get("groups",{})
         allow_models=allow_models and isinstance(groups,dict) and group in groups and group not in ("codex","local/auto")
@@ -274,7 +276,8 @@ def rank(core,group,endpoints,payload,config,now):
             fit="insufficient"
         else:
             fit="fit"
-        if worker and e.get("compute_metrics",{}).get("busy"):
+        if worker and e.get("compute_metrics",{}).get("busy") and (
+                preference is None or preference.queue_wait==0):
             reason=reason or "worker_busy"
         health=h.get(k,{})
         raw=numeric(health.get("score"))
@@ -325,8 +328,10 @@ def rank(core,group,endpoints,payload,config,now):
             speed=100/(1+max(0,latency)/10)
             r["score"]=round(max(0,min(100,r["score"]+PROFILES[profile][1]*(speed-50)/100)),2)
             r["speed"]=round(speed,2)
-    if profile=="local_first":
+    if profile=="local_first" or (preference is not None and preference.provider_selection=="prefer_workers"):
         pool=sorted(pool,key=lambda r:(not r["local"],-r["score"],r["position"]))
+    elif preference is not None and preference.profile=="fastest" and preference.provider_selection=="any":
+        pool=sorted(pool,key=lambda r:(r["local"],-r["score"],r["position"]))
     else:
         pool=sorted(pool,key=lambda r:(-r["score"],r["position"]))
     suggested=pool[0] if pool else None
@@ -336,6 +341,7 @@ def rank(core,group,endpoints,payload,config,now):
     def brief(r):
         return {k:r[k] for k in ("provider","model","identity","position")} if r else None
     return {"group":provider_health.label(group),"profile":profile,"model_selection_opt_in":allow_models,
+            "routing_preferences":preference.public() if preference is not None else None,
             "analysis":analysis,"baseline":brief(baseline),"suggested":brief(suggested),
             "candidates":rows[:24],"candidate_count":len(endpoints),
             "truncated":len(rows)>24 or len(rows)!=len(endpoints),
@@ -350,14 +356,14 @@ class Observer:
         self.counts=Counter()
         self.disabled=os.getenv("AIPROXY_ADAPTIVE_ROUTING_MODE","shadow").lower()=="disabled"
 
-    def observe(self,group,endpoints,payload,request_id):
+    def observe(self,group,endpoints,payload,request_id,preference=None):
         if self.disabled:
             return
         try:
             with self.core.config_lock:
                 config=self.core.config_data.get("adaptive_routing",{})
                 config=config if isinstance(config,dict) else {}
-            decision=rank(self.core,group,endpoints,payload,config,time.time())
+            decision=rank(self.core,group,endpoints,payload,config,time.time(),preference=preference)
             with self.lock:
                 self.recent[request_id]=decision
                 self.counts["decisions"]+=1
@@ -413,9 +419,9 @@ class Observer:
 _service=None
 
 
-def observe(group,endpoints,payload,request_id):
+def observe(group,endpoints,payload,request_id,preference=None):
     if _service is not None:
-        _service.observe(group,endpoints,payload,request_id)
+        _service.observe(group,endpoints,payload,request_id,preference=preference)
 
 
 def outcome(request_id,provider,model,action,status,category):

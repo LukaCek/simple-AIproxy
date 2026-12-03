@@ -518,6 +518,7 @@ async def chat_completions(
                     candidates=pool, on_selected=selected,
                     disconnected=request.is_disconnected,
                     **queue_budget.options(),
+                    **({"free_pool_scope": True} if fallback_client_error else {}),
                 )
                 compute_returned = True
                 if isinstance(compute_response, StreamingResponse):

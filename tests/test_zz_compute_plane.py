@@ -1127,7 +1127,7 @@ def test_global_compute_queue_chooses_first_free_compatible_worker(monkeypatch):
         with pytest.raises(asyncio.CancelledError):
             await waiting
         assert plane.queue_status()["waiting"]==0
-        with pytest.raises(plane.ComputeQueueError,match="wait_timeout"):
+        with pytest.raises(plane.ComputeQueueError,match="wait timeout"):
             await plane._reserve_pool(pool,timeout=.01)
         plane._release(a,tp)
         plane._release(b,tf)

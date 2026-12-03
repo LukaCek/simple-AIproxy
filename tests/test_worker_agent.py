@@ -669,3 +669,115 @@ def test_live_slot_counters_are_exact_and_task_scoped():
     assert token_rate((7, 21, 1.0), (8, 31, 2.0)) is None
     assert token_rate((7, 21, 1.0), (7, 1, 2.0)) is None
     assert token_rate((7, 0, 1.0), (7, 0, 2.0)) is None
+
+
+
+def test_prefetch_local_promotion_and_one_pending_limit(tmp_path,monkeypatch):
+    worker=isolated_worker(tmp_path,monkeypatch)
+    ws=object()
+    worker._prefetch_enabled=True
+    worker._prefetch_session=ws
+    sent=[]
+    started=[]
+    gates={cid:asyncio.Event() for cid in ("a"*32,"b"*32,"c"*32,"d"*32)}
+
+    async def send(_ws,msg):
+        sent.append(dict(msg))
+
+    async def inference(_ws,cmd):
+        cid=cmd["id"]
+        started.append(cid)
+        await send(_ws,{"type":"started","id":cid})
+        await gates[cid].wait()
+        worker._prefetch_terminal=True
+        await send(_ws,{"type":"end","id":cid,"status":200})
+
+    monkeypatch.setattr(worker,"send",send)
+    monkeypatch.setattr(worker,"inference",inference)
+
+    def run(cid,waiting=False):
+        return {"type":"run","id":cid,"model":"test-model","payload":{"messages":[]},
+                **({"queue_wait_ms":10000} if waiting else {})}
+
+    async def exercise():
+        a,b,c,d="a"*32,"b"*32,"c"*32,"d"*32
+        try:
+            await worker._accept_prefetch(ws,run(a))
+            for _ in range(100):
+                if started:
+                    break
+                await asyncio.sleep(.001)
+            assert started==[a]
+            await worker._accept_prefetch(ws,run(b,True))
+            await worker._accept_prefetch(ws,run(b,True))  # duplicate ignored
+            await worker._accept_prefetch(ws,run(c,True))
+            assert worker._prefetch_next["id"]==b
+            assert any(m["id"]==c and m["type"]=="error" for m in sent)
+            assert started==[a]
+            await worker._cancel_prefetch(ws,b)
+            assert worker._prefetch_next is None
+            assert sent[-1]=={"type":"cancelled","id":b}
+            await worker._accept_prefetch(ws,run(d,True))
+            gates[a].set()
+            for _ in range(100):
+                if len(started)==2:
+                    break
+                await asyncio.sleep(.001)
+            # No additional proxy request was sent to start d.
+            assert started==[a,d]
+            assert worker._prefetch_next is None
+            gates[d].set()
+            await asyncio.wait_for(worker._prefetch_driver,1)
+            assert worker._prefetch_active is None and not worker.tasks
+            assert [m["id"] for m in sent if m["type"]=="accepted"]==[a,b,d]
+        finally:
+            await worker._stop_prefetch()
+    asyncio.run(exercise())
+
+
+def test_prefetch_cancellation_and_disconnect_never_promote_stale_jobs(tmp_path,monkeypatch):
+    worker=isolated_worker(tmp_path,monkeypatch)
+    ws=object()
+    worker._prefetch_enabled=True
+    worker._prefetch_session=ws
+    sent=[]
+    started=[]
+    unloaded=[]
+    async def send(_ws,msg):
+        sent.append(dict(msg))
+    async def inference(_ws,cmd):
+        started.append(cmd["id"])
+        await send(_ws,{"type":"started","id":cmd["id"]})
+        await asyncio.Event().wait()
+    async def unload():
+        unloaded.append(True)
+    monkeypatch.setattr(worker,"send",send)
+    monkeypatch.setattr(worker,"inference",inference)
+    monkeypatch.setattr(worker,"unload",unload)
+
+    async def exercise():
+        a,b,c="a"*32,"b"*32,"c"*32
+        def run(cid,waiting=False):
+            return {"type":"run","id":cid,"model":"test-model","payload":{},
+                    **({"queue_wait_ms":10000} if waiting else {})}
+        try:
+            await worker._accept_prefetch(ws,run(a))
+            for _ in range(100):
+                if started:
+                    break
+                await asyncio.sleep(.001)
+            await worker._accept_prefetch(ws,run(b,True))
+            await worker._cancel_prefetch(ws,a)
+            for _ in range(100):
+                if len(started)==2:
+                    break
+                await asyncio.sleep(.001)
+            assert started==[a,b] and unloaded==[True]
+            assert sent.index({"type":"cancelled","id":a})<sent.index({"type":"started","id":b})
+            await worker._accept_prefetch(ws,run(c,True))
+            await worker._stop_prefetch()
+            assert started==[a,b]
+            assert not worker.tasks and worker._prefetch_active is None and worker._prefetch_next is None
+        finally:
+            await worker._stop_prefetch()
+    asyncio.run(exercise())

@@ -1,0 +1,72 @@
+{% extends "layout.html" %}
+{% block content %}
+<section class="rounded-3xl border border-slate-200 bg-white p-4 sm:p-6 shadow-sm">
+  <h1 class="text-xl font-semibold">Adaptive Routing</h1>
+  <p class="text-sm text-slate-500">Shadow only · recommendations never alter the actual routing order.</p>
+  <p id="a-status" role="status" class="my-3 text-sm text-slate-600">Loading observations…</p>
+  <div id="a-summary" class="grid grid-cols-2 sm:grid-cols-4 gap-2"></div>
+  <div class="mt-4 flex flex-wrap items-center gap-2">
+    <label for="a-group" class="text-sm">Group</label>
+    <input id="a-group" class="rounded-lg border p-2 text-sm" placeholder="Exact group name">
+    <button id="a-filter" class="rounded-lg border px-3 py-2 text-sm" type="button">Filter</button>
+    <button id="a-refresh" class="rounded-lg border px-3 py-2 text-sm" type="button">Refresh</button>
+  </div>
+  <div id="a-recent" class="mt-4 grid gap-3"></div>
+  <details class="mt-4 text-xs text-slate-600">
+    <summary class="cursor-pointer font-semibold">Policy and limitations</summary>
+    <div id="a-notes" class="mt-2 space-y-1"></div>
+    <p class="mt-2">Configure optional per-group profiles and reviewed model capabilities in Config Editor under adaptive_routing. This release has no active mode. Existing group strategies stay unchanged.</p>
+  </details>
+</section>
+<script>
+(() => {
+  const id=x=>document.getElementById(x);
+  const el=(tag,cls,value)=>{const e=document.createElement(tag);e.className=cls;if(value!==undefined)e.textContent=String(value);return e;};
+  const num=v=>Number.isFinite(v)?v.toLocaleString():"—";
+  const stat=(label,value)=>{const b=el("div","rounded-lg bg-slate-50 p-2");b.append(el("p","text-xs text-slate-500",label),el("p","font-semibold tabular-nums",num(value)));return b;};
+  const endpoint=r=>r?r.provider+" / "+r.model:"—";
+  function decision(d){
+    const box=el("article","rounded-xl border p-3 min-w-0");
+    box.append(el("h2","font-semibold break-words",d.group+" · "+d.profile),el("p","text-xs text-slate-500",new Date(d.at*1000).toLocaleString()));
+    const a=d.analysis||{};
+    box.append(el("p","mt-2 text-sm","Complexity: "+a.tier+" · "+a.confidence+" · "+a.reason),
+      el("p","text-xs text-slate-500","Tools: "+Boolean(a.tools)+" · Vision: "+Boolean(a.vision)+" · Structured: "+Boolean(a.structured)+" · Context characters: "+num(a.context_chars)),
+      el("p","mt-2 text-sm break-words","Baseline: "+endpoint(d.baseline)),
+      el("p","text-sm font-semibold break-words","Shadow recommendation: "+endpoint(d.suggested)),
+      el("p","text-xs text-slate-600 break-words","Actual first recorded attempt: "+endpoint(d.actual_first_recorded)+(d.actual_first_recorded?" · "+d.actual_first_recorded.outcome:"")),
+      el("p","text-xs text-slate-600 break-words","Actual last recorded attempt: "+endpoint(d.actual_last_recorded)+(d.actual_last_recorded?" · "+d.actual_last_recorded.outcome:"")),
+      el("p","text-xs text-slate-500 mt-1","Model selection opt-in: "+d.model_selection_opt_in));
+    const details=el("details","mt-3");
+    details.append(el("summary","cursor-pointer text-sm font-semibold","Candidate scores ("+num(d.candidate_count)+")"));
+    for(const c of d.candidates||[]){
+      const row=el("div","rounded-lg border mt-2 p-2");
+      row.append(el("p","text-sm font-medium break-words",endpoint(c)),
+        el("p","text-xs text-slate-600",c.eligible?"Eligible · capability "+c.capability:"Not recommended · "+c.reason),
+        el("p","text-xs tabular-nums","Score "+num(c.score)+" · Health "+num(c.health)+" · Quota "+num(c.quota)+" · Speed "+num(c.speed)+" · Circuit "+c.circuit_shadow));
+      details.append(row);
+    }
+    if(d.truncated)details.append(el("p","text-xs text-slate-500","Candidate display or analysis truncated."));
+    box.append(details);return box;
+  }
+  let pending=false,group="";
+  async function refresh(){
+    if(pending||document.hidden)return;
+    pending=true;const wanted=group;
+    try{
+      const response=await fetch("/admin/api/adaptive-routing?"+new URLSearchParams({group:wanted,limit:"10"}),{cache:"no-store",signal:AbortSignal.timeout(4000)});
+      if(!response.ok)throw Error("unavailable");
+      const d=await response.json();if(wanted!==group)return;
+      id("a-status").textContent=d.mode+" · enforcement "+d.enforcement+" · "+d.classifier;
+      id("a-summary").replaceChildren(...[["Decisions",d.decisions],["Different suggestion",d.different_suggestion],["Abstained",d.abstained],["Observer errors",d.observer_errors]].map(([k,v])=>stat(k,v)));
+      id("a-recent").replaceChildren(...(d.recent||[]).map(decision));
+      if(!(d.recent||[]).length)id("a-recent").append(el("p","text-sm text-slate-500","No matching observed requests yet."));
+      id("a-notes").replaceChildren(...(d.notes||[]).map(n=>el("p","",n)));
+    }catch(e){id("a-status").textContent="Shadow data unavailable; previous values may be stale.";}
+    finally{pending=false;if(wanted!==group)refresh();}
+  }
+  id("a-filter").onclick=()=>{group=id("a-group").value.trim();refresh();};
+  id("a-refresh").onclick=refresh;
+  refresh();setInterval(refresh,10000);
+})();
+</script>
+{% endblock %}

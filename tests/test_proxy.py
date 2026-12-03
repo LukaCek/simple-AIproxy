@@ -1391,3 +1391,49 @@ def test_quota_observer_does_not_block_json_or_sse(tmp_path, monkeypatch):
         assert not ledger.active
         assert ledger.window(("p","m"),60,quota.time.time())["reported_tokens"]==12
         assert service.errors==0
+
+
+
+def test_adaptive_shadow_preserves_stream_and_json_order(tmp_path, monkeypatch):
+    import adaptive_router as ar
+    import main_impl as core
+
+    setup_key_db(tmp_path, monkeypatch)
+
+    class ShadowClient(FakeChatClient):
+        async def send(self, request, stream=False):
+            if request.extensions["json_payload"].get("stream"):
+                self.hosts.append(request.url.host)
+                self.requests.append(request)
+                return httpx.Response(200,request=request,headers={"content-type":"text/event-stream"},
+                    content=b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n')
+            return await super().send(request, stream=stream)
+
+    fake=ShadowClient()
+    desired_config={
+        "providers":[{"name":"p1","url":"http://p1.local/v1","api_key":"k1","models":["m"]},
+                     {"name":"p2","url":"http://p2.local/v1","api_key":"k2","models":["m"]}],
+        "groups":{"g":{"strategy":"fallback","members":[{"provider":"p1","model":"m"},{"provider":"p2","model":"m"}]}},
+    }
+    observer=ar.Observer(core)
+    observer.disabled=False
+    health={("p1","m"):{"score":10,"effective_attempts":100},
+            ("p2","m"):{"score":99,"effective_attempts":100}}
+    monkeypatch.setattr(ar,"signals",lambda *args:(health,{},{},{}))
+    with TestClient(main.app) as client:
+        monkeypatch.setattr(ar,"_service",observer)
+        monkeypatch.setattr(main,"http_client",fake)
+        main.config_data=desired_config
+        for stream in (False,True):
+            result=client.post("/v1/chat/completions",headers={"Authorization":"Bearer test-key"},
+                               json={"model":"g","stream":stream,"messages":[{"role":"user","content":"test"}]})
+            assert result.status_code==200,result.text
+            if stream:
+                assert "[DONE]" in result.text
+        assert fake.hosts==["p1.local","p1.local"]
+        assert observer.status()["decisions"]==2
+        assert observer.status()["different_suggestion"]==2
+        for d in observer.read()["recent"]:
+            assert d["suggested"]["provider"]=="p2"
+            assert d["actual_last_recorded"]["provider"]=="p1"
+        assert observer.status()["observer_errors"]==0

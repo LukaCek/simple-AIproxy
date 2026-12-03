@@ -43,6 +43,10 @@ _circuit_breaker.install(_impl)
 import quota_manager as _quota_manager
 _quota_manager.install(_impl)
 
+# Shadow recommendations are never applied to the real candidate list.
+import adaptive_router as _adaptive_router
+_adaptive_router.install(_impl)
+
 # Optional remote MCP lives on the existing HTTPS proxy host, no extra port.
 # Access is deny-by-default until a separate MCP token is generated.
 import simpleai_mcp as _simpleai_mcp

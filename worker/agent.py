@@ -313,6 +313,7 @@ class Worker:
         self._prefetch_driver = None
         self._prefetch_child = None
         self._prefetch_cancel = False
+        self._prefetch_terminal = False
         self._prefetch_seen = OrderedDict()
         self.policy = None
         self.policy_revision = 0
@@ -1124,6 +1125,8 @@ class Worker:
         except Exception as exc:
             self._diag("inference", "inference_failed", level="error", model=mid)
             self._diag("inference", error_code(exc), level="error", model=mid)
+            if self._prefetch_enabled:
+                self._prefetch_terminal=True
             await self.send(ws, {"type": "error", "id": cid, "error": str(exc)[:400]})
         finally:
             self.tasks.pop(cid, None)
@@ -1148,6 +1151,8 @@ class Worker:
                             piece = part[offset:offset + 32768]
                             await self.send(ws, {"type": "chunk", "id": cid,
                                                  "body": base64.b64encode(piece).decode()})
+            if self._prefetch_enabled:
+                self._prefetch_terminal=True
             await self.send(ws, {"type": "end", "id": cid, "status": 200})
 
     async def _accept_prefetch(self, ws, cmd):
@@ -1181,7 +1186,7 @@ class Worker:
                 await self.send(ws,{"type":"error","id":cid,"error":"Invalid queue deadline"})
                 return
             cmd["_queue_deadline"]=time.monotonic()+wait/1000
-        if waiting and (wait is None or self._prefetch_active["model"]!=mid):
+        if waiting and not self._prefetch_terminal and (wait is None or self._prefetch_active["model"]!=mid):
             await self.send(ws,{"type":"error","id":cid,"error":"Invalid prefetch"})
             return
         self._prefetch_seen[cid]=None
@@ -1196,6 +1201,7 @@ class Worker:
         if self._prefetch_active is None:
             self._prefetch_active=cmd
             self._prefetch_cancel=False
+            self._prefetch_terminal=False
         else:
             self._prefetch_next=cmd
         if self._prefetch_driver is None or self._prefetch_driver.done():
@@ -1216,8 +1222,10 @@ class Worker:
             cid=cmd["id"]
             try:
                 if self._prefetch_cancel:
+                    self._prefetch_terminal=True
                     await self.send(ws,{"type":"cancelled","id":cid})
                 elif cmd.get("_queue_deadline",float("inf"))<=time.monotonic():
+                    self._prefetch_terminal=True
                     await self.send(ws,{"type":"error","id":cid,"error":"Prefetch deadline expired"})
                 else:
                     child=asyncio.create_task(self.inference(ws,cmd))
@@ -1228,7 +1236,11 @@ class Worker:
                     except asyncio.CancelledError:
                         if self._prefetch_session is not ws or not self._prefetch_cancel:
                             raise
-                        # Child has unwound; only now confirm cancellation.
+                        # Stop the old backend before confirming cancellation.
+                        # No stale generation can share the next runtime slot.
+                        async with self.lock:
+                            await self.unload()
+                        self._prefetch_terminal=True
                         await self.send(ws,{"type":"cancelled","id":cid})
             finally:
                 self.tasks.pop(cid,None)
@@ -1237,6 +1249,7 @@ class Worker:
                 self._prefetch_active=self._prefetch_next
                 self._prefetch_next=None
                 self._prefetch_cancel=False
+                self._prefetch_terminal=False
 
     async def _cancel_prefetch(self,ws,cid):
         if self._prefetch_next and self._prefetch_next["id"]==cid:
@@ -1262,6 +1275,7 @@ class Worker:
         self._prefetch_active=None
         self._prefetch_child=None
         self._prefetch_cancel=False
+        self._prefetch_terminal=False
         self._prefetch_seen.clear()
         self._prefetch_enabled=False
 

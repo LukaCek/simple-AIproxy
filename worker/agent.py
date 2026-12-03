@@ -1,5 +1,6 @@
 """SimpleAI CPU worker: outbound WSS, bounded local llama.cpp process."""
 import asyncio
+from collections import OrderedDict
 import base64
 import hashlib
 import json
@@ -302,6 +303,17 @@ class Worker:
         self.lock = asyncio.Lock()
         self.write_lock = asyncio.Lock()
         self.tasks = {}
+        # Negotiated with the proxy. At most one active inference and one
+        # pending envelope; the runner never waits for a new proxy command
+        # before promoting the pending request.
+        self._prefetch_enabled = False
+        self._prefetch_session = None
+        self._prefetch_active = None
+        self._prefetch_next = None
+        self._prefetch_driver = None
+        self._prefetch_child = None
+        self._prefetch_cancel = False
+        self._prefetch_seen = OrderedDict()
         self.policy = None
         self.policy_revision = 0
         self.policy_generation = 0
@@ -619,8 +631,10 @@ class Worker:
         status = {"installed": [k for k in CATALOG if model_file(k).exists()],
                 "active": self.active if ready else None, "ready": ready,
                 "capabilities": self.capabilities,
-                "busy": self.lock.locked() or bool(self.tasks),
+                "busy": self.lock.locked() or bool(self.tasks) or self._prefetch_active is not None,
                 "running_tasks": 1 if self.lock.locked() else 0,
+                "prefetch_protocol": 1 if self._prefetch_enabled else 0,
+                "prefetch_pending": int(self._prefetch_next is not None),
                 "disk_used_bytes": self._cached_usage(),
                 "disk_limit_bytes": DISK_LIMIT_BYTES,
                 "policy_revision": self.policy_revision,
@@ -658,7 +672,8 @@ class Worker:
         """
         while True:
             await self.send(ws, {"type": "telemetry", "hardware": hardware(), "models": self.status()})
-            if self.policy is not None and (self.reconcile_task is None or self.reconcile_task.done()):
+            if (self.policy is not None and not self.tasks and self._prefetch_active is None
+                    and (self.reconcile_task is None or self.reconcile_task.done())):
                 if any(should_test_model(self.capabilities.get(mid)) for mid in self.policy):
                     self.reconcile_task = asyncio.create_task(self.reconcile(ws))
             for _ in range(15):
@@ -1082,6 +1097,15 @@ class Worker:
                 raise ValueError("Invalid inference payload")
             payload = {**payload, "model": mid}
             async with self.lock:
+                # A queued envelope may outlive a policy change. Check again
+                # at the actual execution boundary, not just at admission.
+                if mid not in CATALOG or (self.policy is not None and mid not in self.policy):
+                    raise RuntimeError("Model disabled before inference")
+                if self._prefetch_enabled:
+                    deadline = msg.get("_queue_deadline")
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise RuntimeError("Prefetch deadline expired")
+                    await self.send(ws, {"type":"started","id":cid})
                 self._activity("preparing inference", mid, "inference")
                 if self.active != mid or not self.status()["ready"]:
                     if self.policy is not None and self.capabilities.get(mid, {}).get("status") != "supported":
@@ -1126,6 +1150,121 @@ class Worker:
                                                  "body": base64.b64encode(piece).decode()})
             await self.send(ws, {"type": "end", "id": cid, "status": 200})
 
+    async def _accept_prefetch(self, ws, cmd):
+        """One pending envelope, in-memory only, scoped to this WSS session."""
+        cid=cmd["id"]
+        if not re.fullmatch(r"[a-f0-9]{32}",cid):
+            await self.send(ws,{"type":"error","id":cid,"error":"Invalid request ID"})
+            return
+        if cid in self._prefetch_seen or (self._prefetch_active and self._prefetch_active["id"]==cid) or (self._prefetch_next and self._prefetch_next["id"]==cid):
+            return  # Do not execute duplicate IDs or terminate a live request.
+        if self._prefetch_session is not ws:
+            await self.send(ws,{"type":"error","id":cid,"error":"Session not ready"})
+            return
+        mid=cmd.get("model")
+        payload=cmd.get("payload")
+        if (mid not in CATALOG or (self.policy is not None and mid not in self.policy)
+                or not isinstance(payload,dict) or len(json.dumps(payload))>256*1024):
+            await self.send(ws,{"type":"error","id":cid,"error":"Invalid inference"})
+            return
+        waiting=self._prefetch_active is not None
+        if self._prefetch_next is not None or (not waiting and self.tasks):
+            await self.send(ws,{"type":"error","id":cid,"error":"Worker busy"})
+            return
+        cmd=dict(cmd)
+        # Ignore private internal fields on the wire. Only a bounded
+        # relative deadline is accepted from the proxy.
+        cmd.pop("_queue_deadline",None)
+        wait=cmd.get("queue_wait_ms")
+        if wait is not None:
+            if type(wait) is not int or not 1<=wait<=600000:
+                await self.send(ws,{"type":"error","id":cid,"error":"Invalid queue deadline"})
+                return
+            cmd["_queue_deadline"]=time.monotonic()+wait/1000
+        if waiting and (wait is None or self._prefetch_active["model"]!=mid):
+            await self.send(ws,{"type":"error","id":cid,"error":"Invalid prefetch"})
+            return
+        self._prefetch_seen[cid]=None
+        while len(self._prefetch_seen)>1024:
+            self._prefetch_seen.popitem(last=False)
+        # Receiver serializes admission and cancellation. The driver cannot
+        # promote a not-yet-acknowledged envelope: there is no await between
+        # committing it to the slot and launching the driver.
+        await self.send(ws,{"type":"accepted","id":cid,"queued":waiting})
+        # The old request may finish while sending the ACK. Re-evaluate the
+        # active slot, so a now-idle worker starts immediately.
+        if self._prefetch_active is None:
+            self._prefetch_active=cmd
+            self._prefetch_cancel=False
+        else:
+            self._prefetch_next=cmd
+        if self._prefetch_driver is None or self._prefetch_driver.done():
+            self._prefetch_driver=asyncio.create_task(self._drive_prefetch(ws))
+            self._prefetch_driver.add_done_callback(lambda task: self._prefetch_driver_done(ws,task))
+
+    def _prefetch_driver_done(self,ws,task):
+        if task.cancelled():
+            return
+        exc=task.exception()
+        if exc is not None and self._prefetch_session is ws:
+            # A failed ACK/driver is a session failure, not a dropped job.
+            asyncio.create_task(ws.close(code=1011))
+
+    async def _drive_prefetch(self,ws):
+        while self._prefetch_session is ws and self._prefetch_active is not None:
+            cmd=self._prefetch_active
+            cid=cmd["id"]
+            try:
+                if self._prefetch_cancel:
+                    await self.send(ws,{"type":"cancelled","id":cid})
+                elif cmd.get("_queue_deadline",float("inf"))<=time.monotonic():
+                    await self.send(ws,{"type":"error","id":cid,"error":"Prefetch deadline expired"})
+                else:
+                    child=asyncio.create_task(self.inference(ws,cmd))
+                    self._prefetch_child=child
+                    self.tasks[cid]=child
+                    try:
+                        await child
+                    except asyncio.CancelledError:
+                        if self._prefetch_session is not ws or not self._prefetch_cancel:
+                            raise
+                        # Child has unwound; only now confirm cancellation.
+                        await self.send(ws,{"type":"cancelled","id":cid})
+            finally:
+                self.tasks.pop(cid,None)
+                self._prefetch_child=None
+            if self._prefetch_session is ws:
+                self._prefetch_active=self._prefetch_next
+                self._prefetch_next=None
+                self._prefetch_cancel=False
+
+    async def _cancel_prefetch(self,ws,cid):
+        if self._prefetch_next and self._prefetch_next["id"]==cid:
+            self._prefetch_next=None
+            await self.send(ws,{"type":"cancelled","id":cid})
+        elif self._prefetch_active and self._prefetch_active["id"]==cid:
+            self._prefetch_cancel=True
+            if self._prefetch_child is not None and not self._prefetch_child.done():
+                self._prefetch_child.cancel()
+        elif cid in self._prefetch_seen:
+            # Already completed/cancelled, no execution remains for this ID.
+            await self.send(ws,{"type":"cancelled","id":cid})
+
+    async def _stop_prefetch(self):
+        # Fence promotion before cancelling children on disconnect. Never
+        # replay work across connections, including an accepted pending job.
+        self._prefetch_session=None
+        self._prefetch_next=None
+        if self._prefetch_driver is not None:
+            self._prefetch_driver.cancel()
+            await asyncio.gather(self._prefetch_driver,return_exceptions=True)
+        self._prefetch_driver=None
+        self._prefetch_active=None
+        self._prefetch_child=None
+        self._prefetch_cancel=False
+        self._prefetch_seen.clear()
+        self._prefetch_enabled=False
+
     async def _receive_ws_messages(self, ws):
         """Handle authenticated commands; no arbitrary proxy-side shell actions."""
         async for raw in ws:
@@ -1138,11 +1277,15 @@ class Worker:
             elif kind == "update_available":
                 queue_host_update_notice(cmd.get("revision"))
             elif kind == "cancel":
+                if self._prefetch_enabled:
+                    await self._cancel_prefetch(ws,cid)
                 task = self.tasks.get(cid)
-                if task:
+                if task and (not self._prefetch_enabled or self._prefetch_active is None or self._prefetch_active["id"]!=cid):
                     task.cancel()
+            elif kind == "run" and cid and self._prefetch_enabled:
+                await self._accept_prefetch(ws,cmd)
             elif kind in ("command", "run") and cid:
-                if len(self.tasks) >= 1:
+                if len(self.tasks) >= 1 or self._prefetch_active is not None:
                     await self.send(ws, {"type": "error", "id": cid,
                                          "error": "Worker busy"})
                     continue
@@ -1171,10 +1314,13 @@ class Worker:
                                    ping_interval=20, ping_timeout=90) as ws:
                     await self.send(ws, {"type": "auth", **identity, "protocol": 1,
                                          "catalog_protocol": 1, "update_protocol": 1,
+                                         "prefetch_protocol": 1,
                                          "build_revision": os.getenv("WORKER_BUILD_REVISION", "")})
                     msg = json.loads(await asyncio.wait_for(ws.recv(), 20))
                     if msg.get("type") != "auth_ok":
                         raise RuntimeError("Authentication rejected")
+                    self._prefetch_enabled = type(msg.get("prefetch_protocol")) is int and msg["prefetch_protocol"]==1
+                    self._prefetch_session = ws if self._prefetch_enabled else None
                     self.connected = True
                     self._wss = ws
                     self._connected_since = int(time.time())
@@ -1224,6 +1370,7 @@ class Worker:
                             self.reconcile_task.cancel()
                             await asyncio.gather(self.reconcile_task, return_exceptions=True)
                         self.reconcile_task = None
+                        await self._stop_prefetch()
                         for task in self.tasks.values():
                             task.cancel()
                         await asyncio.gather(

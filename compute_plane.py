@@ -219,7 +219,7 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None):
             now = time.monotonic()
             with _reservation_lock:
                 # Earlier requests only contend for workers they can use.
-                if not first_pass and now>=deadline:
+                if now>=deadline and (not first_pass or timeout>0):
                     _queue_counts["timed_out"]+=1
                     raise ComputeQueueError("wait_timeout")
                 first_pass = False
@@ -291,7 +291,11 @@ def queue_status():
                 "prefetch_reserved":len(_prefetch_reservations),
                 "oldest_wait_seconds":round(max((now-t for _,_,t in _queue_waiters.values()),default=0),2),
                 "prefetch_capable_workers":sum(c.prefetch_capable and not c.closed for c in list(_connections.values())),
-                "counts":dict(_queue_counts)}
+                "counts":dict(_queue_counts),
+                "nodes":[{"node_id":node,"reserved":int(node in _reservations),
+                          "prefetch_reserved":int(node in _prefetch_reservations),
+                          "prefetch_capable":conn.prefetch_capable}
+                         for node,conn in list(_connections.items())[:250] if not conn.closed]}
 
 
 @contextmanager
@@ -1543,7 +1547,8 @@ async def compute_ws(ws: WebSocket):
                                                and data["catalog_protocol"] == 1),
                               update_capable=(type(data.get("update_protocol")) is int
                                               and data["update_protocol"] == 1),
-                              prefetch_capable=(type(data.get("prefetch_protocol")) is int
+                              prefetch_capable=(os.getenv("AIPROXY_COMPUTE_PREFETCH_ENABLED","1")=="1"
+                                                and type(data.get("prefetch_protocol")) is int
                                                 and data["prefetch_protocol"]==1),
                               build_revision=(data["build_revision"]
                                               if isinstance(data.get("build_revision"), str)

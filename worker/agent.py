@@ -997,16 +997,18 @@ class Worker:
         while self.policy is not None:
             self._reconcile_pending=False
             selected = list(self.policy)
+            version = self.policy_revision
+            generation = self.policy_generation
             if self._runtime is not None:
                 async with self.lock:
                     if self.tasks or self._prefetch_active is not None:
                         self._reconcile_pending=True
                         return
+                    if version != self.policy_revision or generation != self.policy_generation:
+                        continue
                     await self._runtime.prune(set(selected),
                         {mid:self._runtime_fingerprint(mid) for mid in selected})
                     self._sync_runtime()
-            version = self.policy_revision
-            generation = self.policy_generation
             retest = getattr(self, "force_retest", False)
             self.force_retest = False
             # Test from lowest priority first so the preferred model is cached
@@ -1020,6 +1022,7 @@ class Worker:
                 async with self.lock:
                     if self._runtime is not None and (self.tasks or self._prefetch_active is not None):
                         self._reconcile_pending=True
+                        self.force_retest=retest
                         return
                     await self.test_model(mid)
                 await self.telemetry(ws)
@@ -1033,6 +1036,8 @@ class Worker:
                     if self._runtime is not None and (self.tasks or self._prefetch_active is not None):
                         self._reconcile_pending=True
                         return
+                    if version != self.policy_revision or generation != self.policy_generation:
+                        continue
                     if preferred is None:
                         await self.unload()
                     elif not self._model_ready(preferred):

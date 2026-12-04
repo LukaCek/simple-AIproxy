@@ -10,7 +10,6 @@ from dataclasses import dataclass
 import time
 
 MAX_RUNTIMES = 4
-MIB = 1024 ** 2
 
 
 def parse_limit(value):
@@ -150,6 +149,9 @@ class RuntimeManager:
         # Fail impossible requests before destroying working runtimes.
         if required+self._margin()>self.memory_limit():
             raise RuntimeError("Model exceeds multi-runtime RAM limit")
+        if required+self._margin()>self.memory_available()+sum(
+                r.reserved_bytes for r in self.entries.values() if r.model not in protected):
+            raise RuntimeError("Insufficient RAM for requested runtime")
         if mid in self.entries:
             if mid in protected:
                 raise RuntimeError("Runtime is reserved")
@@ -178,6 +180,10 @@ class RuntimeManager:
             await health(runtime)
             if not runtime.alive:
                 raise RuntimeError("llama-server crashed during startup")
+            # Refuse to advertise readiness if startup already consumed the
+            # safety buffer. Actual residency remains subject to kernel limits.
+            if self.memory_available()-sum(r.file_bytes for r in self.entries.values())<self._margin():
+                raise RuntimeError("Runtime startup consumed RAM safety margin")
             runtime.ready=True
             runtime.last_used=time.monotonic()
             runtime.load_seconds=runtime.last_used-started

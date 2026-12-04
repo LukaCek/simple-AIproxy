@@ -1273,3 +1273,105 @@ def test_negotiated_prefetch_dispatches_before_first_completion(tmp_path,monkeyp
                 assert f3.result(timeout=10).status_code==200
                 assert len({r1["id"],r2["id"],r3["id"]})==3
             assert not plane._reservations and not plane._prefetch_reservations
+
+
+
+def test_cross_model_prefetch_requires_fresh_session_residency(monkeypatch):
+    import asyncio
+    import time
+    from collections import Counter, OrderedDict
+    import compute_plane as plane
+    node="node"
+    conn=plane.NodeConnection(ws=None,node_id=node,prefetch_capable=True)
+    for k,v in (("_connections",{node:conn}),("_reservations",{node:"active"}),
+                ("_prefetch_reservations",{}),("_started_reservations",{"active":(conn,"a")}),
+                ("_queue_waiters",OrderedDict()),("_queue_counts",Counter())):
+        monkeypatch.setattr(plane,k,v)
+    async def run():
+        pool=[{"node_id":node,"model":"b"}]
+        for protocol,ready,age in [(False,True,0),(True,False,0),(True,True,31)]:
+            conn.runtime_capable=protocol
+            conn.resident_models=frozenset({"b"}) if ready else frozenset()
+            conn.last_telemetry_at=time.monotonic()-age
+            with pytest.raises(plane.ComputeQueueError) as err:
+                await plane._reserve_pool(pool,timeout=.01)
+            assert err.value.reason=="wait_timeout" and not plane._prefetch_reservations
+        conn.last_telemetry_at=time.monotonic()
+        _,token,_,prefetch,_=await plane._reserve_pool(pool,timeout=1)
+        assert prefetch and plane._prefetch_reservations[node]==token
+        plane._release(node,token)
+        assert plane._reservations[node]=="active"
+    asyncio.run(run())
+
+
+def test_resident_telemetry_rejects_untrusted_fields():
+    import compute_plane as plane
+    a="qwen35-0.8b-q4"
+    b="qwen35-2b-q4"
+    maximum,rows,counts=plane._safe_residency({
+        "runtime_protocol":1,"max_loaded_models":3,
+        "loaded_models":[{"model":a,"ready":True,"port":123,"prompt":"private",
+                          "rss_bytes":123,"reserved_bytes":456,"load_seconds":3.5},
+                         {"model":b,"ready":True,"hits":True,"rss_bytes":-1},
+                         {"model":"not-catalog","ready":True}],
+        "runtime_counts":{"hits":5,"secret":"no"}})
+    assert maximum==3
+    assert rows==[{"model":a,"ready":True,"rss_bytes":123,"reserved_bytes":456,"load_seconds":3.5},
+                  {"model":b,"ready":True}]
+    assert counts=={"hits":5}
+    assert plane._safe_residency({"active":a,"ready":True})==(1,[{"model":a,"ready":True}],{})
+    maximum,rows,counts=plane._safe_residency({"runtime_protocol":1,"max_loaded_models":1,
+        "loaded_models":[{"model":a,"ready":True},{"model":b,"ready":True}]})
+    assert rows==[] and maximum==1
+
+
+def test_two_warm_models_route_and_prefetch_over_real_ws(tmp_path,monkeypatch):
+    import time
+    import compute_plane as plane
+    monkeypatch.setenv("AIPROXY_COMPUTE_QUEUE_WAIT_SECONDS","5")
+    monkeypatch.setenv("AIPROXY_COMPUTE_MULTI_RUNTIME_ENABLED","1")
+    a,b="qwen35-0.8b-q4","qwen35-2b-q4"
+    headers={"Authorization":"Bearer local-test-key"}
+    def body(mid):
+        return {"model":"local/"+mid,"aiproxy_visibility":"public",
+                "messages":[{"role":"user","content":"test"}]}
+    with fixture_client(tmp_path,monkeypatch) as client:
+        identity=enroll_node(client)
+        with client.websocket_connect("/compute/ws") as ws:
+            ws.send_json({"type":"auth","protocol":1,"prefetch_protocol":1,
+                          "runtime_protocol":1,**identity})
+            ack=ws.receive_json()
+            assert ack["runtime_protocol"]==1 and ack["prefetch_protocol"]==1
+            ws.send_json({"type":"telemetry","hardware":{},
+                "models":{"active":a,"ready":True,"runtime_protocol":1,"max_loaded_models":2,
+                          "loaded_models":[{"model":a,"ready":True},{"model":b,"ready":True}]}})
+            for _ in range(100):
+                if plane.endpoints("local/"+a) and plane.endpoints("local/"+b):
+                    break
+                time.sleep(.02)
+            assert plane.endpoints("local/"+a)[0]["compute_metrics"]["warm"]
+            assert plane.endpoints("local/"+b)[0]["compute_metrics"]["warm"]
+            def accepted(run):
+                ws.send_json({"type":"accepted","id":run["id"]})
+            def started(run):
+                ws.send_json({"type":"started","id":run["id"]})
+            def reply(run):
+                ws.send_json({"type":"chunk","id":run["id"],"body":base64.b64encode(b'{"choices":[{"message":{"content":"OK"}}]}').decode()})
+                ws.send_json({"type":"end","id":run["id"],"status":200})
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                first=executor.submit(client.post,"/v1/chat/completions",json=body(a),headers=headers)
+                ra=ws.receive_json()
+                assert ra["type"]=="run" and ra["model"]==a
+                accepted(ra)
+                started(ra)
+                second=executor.submit(client.post,"/v1/chat/completions",json=body(b),headers=headers)
+                rb=ws.receive_json()
+                assert rb["type"]=="run" and rb["model"]==b and rb["queue_wait_ms"]>0
+                accepted(rb)
+                assert plane.queue_status()["prefetch_reserved"]==1
+                reply(ra)
+                started(rb)
+                reply(rb)
+                assert first.result(timeout=10).status_code==200
+                assert second.result(timeout=10).status_code==200
+            assert plane.queue_status()["reserved"]==0 and plane.queue_status()["prefetch_reserved"]==0

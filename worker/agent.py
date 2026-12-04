@@ -651,11 +651,12 @@ class Worker:
     def _sync_runtime(self,mid=None):
         if self._runtime is None:
             return
-        selected=self._runtime.get(mid) if mid else None
-        if selected is None and self.active:
-            selected=self._runtime.get(self.active)
+        selected=self._runtime.get(mid,self._runtime_fingerprint(mid)) if mid and self._model_ready(mid) else None
+        if selected is None and self.active and self._model_ready(self.active):
+            selected=self._runtime.get(self.active,self._runtime_fingerprint(self.active))
         if selected is None:
-            selected=max(self._runtime.loaded(),key=lambda r:r.last_used,default=None)
+            selected=max((r for r in self._runtime.loaded() if self._model_ready(r.model)),
+                         key=lambda r:r.last_used,default=None)
         self.active=selected.model if selected else None
         self.process=selected.process if selected else None
         self.last_load_seconds=selected.load_seconds if selected else None
@@ -674,11 +675,20 @@ class Worker:
                     "loaded_models":[{"model":self.active,"ready":True}]
                     if self.active and self._model_ready(self.active) else []}
         # Only approved, version-matched models may be advertised as ready.
+        rows=[]
+        for row in self._runtime.snapshot():
+            mid=row["model"]
+            if not self._model_ready(mid) or (self.policy is not None and mid not in self.policy):
+                continue
+            pid=getattr(self._runtime.get(mid).process,"pid",None)
+            if type(pid) is int and pid>0:
+                proc=llama_server_process(pid=pid)
+                if proc is not None:
+                    row["rss_bytes"]=proc["rss_bytes"]
+            rows.append(row)
         return {"runtime_protocol":int(self._runtime_negotiated),
                 "max_loaded_models":self.max_loaded_models,
-                "loaded_models":[r for r in self._runtime.snapshot()
-                    if self._model_ready(r["model"]) and
-                    (self.policy is None or r["model"] in self.policy)],
+                "loaded_models":rows,
                 "runtime_counts":{"loads":self._runtime.loads,"hits":self._runtime.hits,
                                   "evictions":self._runtime.evictions}}
 
@@ -962,6 +972,8 @@ class Worker:
                 self.mark_model(mid, "supported", "Actual inference passed",
                                 time.monotonic() - started, benchmark=measured)
             except asyncio.CancelledError:
+                if self._runtime is not None:
+                    await self.unload(mid)
                 raise
             except Exception as exc:
                 if self._runtime is not None:
@@ -1280,7 +1292,7 @@ class Worker:
                 self._activity("generating", mid, "inference")
                 try:
                     await self._inference_stream(ws, cid, mid, payload)
-                except asyncio.CancelledError:
+                except BaseException:
                     if self._runtime is not None:
                         await self.unload(mid)
                     raise

@@ -1277,6 +1277,7 @@ def test_negotiated_prefetch_dispatches_before_first_completion(tmp_path,monkeyp
 
 
 def test_cross_model_prefetch_requires_fresh_session_residency(monkeypatch):
+    import pytest
     import asyncio
     import time
     from collections import Counter, OrderedDict

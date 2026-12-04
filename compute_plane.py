@@ -654,7 +654,7 @@ def _safe_residency(models):
             if type(v) is int and 0<=v<=2**50:
                 row[key]=v
         seconds=entry.get("load_seconds")
-        if type(seconds) in (int,float) and math.isfinite(seconds) and 0<=seconds<=86400:
+        if type(seconds) in (int,float) and 0<=seconds<=86400 and math.isfinite(seconds):
             row["load_seconds"]=round(seconds,3)
         rows.append(row)
     counts=models.get("runtime_counts")

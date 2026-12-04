@@ -781,3 +781,218 @@ def test_prefetch_cancellation_and_disconnect_never_promote_stale_jobs(tmp_path,
         finally:
             await worker._stop_prefetch()
     asyncio.run(exercise())
+
+
+
+class _ResidentProcess:
+    def __init__(self):
+        self.returncode=None
+        self.stopped=0
+
+    def terminate(self):
+        self.stopped+=1
+        self.returncode=0
+
+    def kill(self):
+        self.terminate()
+
+    async def wait(self):
+        return self.returncode
+
+
+def test_runtime_manager_reuses_and_evicts_only_lru():
+    from worker.runtime_manager import RuntimeManager
+    gib=1024**3
+    manager=RuntimeManager(2,18228,lambda:12*gib,lambda:12*gib,lambda:2*gib,lambda:gib//4)
+    launched=[]
+    async def spawn(port):
+        proc=_ResidentProcess()
+        launched.append((port,proc))
+        return proc
+    async def health(runtime):
+        assert runtime.alive
+    async def capture(proc,mid):
+        await asyncio.Event().wait()
+    async def load(mid,protected=()):
+        return await manager.load(mid,(mid,),gib,2*gib,False,spawn,health,capture,protected)
+    async def run():
+        a=await load("a")
+        b=await load("b")
+        assert a.port!=b.port and a.alive and b.alive
+        assert await load("a") is a
+        c=await load("c",{"a"})
+        assert a.alive and c.alive and not b.alive
+        assert c.port==b.port
+        assert manager.loads==3 and manager.hits==1 and manager.evictions==1
+        with pytest.raises(RuntimeError,match="Insufficient RAM"):
+            await load("d",{"a","c"})
+        assert a.alive and c.alive
+        await manager.close()
+        assert not manager.entries and all(not p.returncode is None for _,p in launched)
+    asyncio.run(run())
+
+
+def test_runtime_manager_reservation_uses_weight_and_ledger_and_keeps_protected_model():
+    from worker.runtime_manager import RuntimeManager
+    gib=1024**3
+    available=[8*gib]
+    manager=RuntimeManager("auto",18228,lambda:8*gib,lambda:available[0],
+                           lambda:5*gib,lambda:gib//4)
+    async def spawn(port):
+        return _ResidentProcess()
+    async def health(r): pass
+    async def capture(proc,mid): pass
+    async def run():
+        a=await manager.load("a",("a",),3*gib,4*gib,False,spawn,health,capture)
+        # Adjusted available counts resident mmap as reclaimable. Charge it
+        # back and reserve headroom; a protected model cannot be evicted.
+        available[0]=4*gib
+        with pytest.raises(RuntimeError,match="Insufficient RAM"):
+            await manager.load("b",("b",),gib,2*gib,False,spawn,health,capture,{"a"})
+        assert manager.get("a") is a and a.alive
+        with pytest.raises(RuntimeError,match="exceeds"):
+            await manager.load("huge",("huge",),gib,8*gib,False,spawn,health,capture)
+        assert a.alive
+        await manager.close()
+    asyncio.run(run())
+
+
+def test_runtime_start_failure_and_cancel_reap_only_new_process():
+    from worker.runtime_manager import RuntimeManager
+    gib=1024**3
+    manager=RuntimeManager(3,18228,lambda:20*gib,lambda:20*gib,lambda:2*gib,lambda:gib//4)
+    processes=[]
+    entered=None
+    async def spawn(port):
+        p=_ResidentProcess()
+        processes.append(p)
+        return p
+    async def capture(proc,mid): pass
+    async def health(r):
+        if r.model=="bad":
+            raise RuntimeError("load failed")
+        if r.model=="cancel":
+            entered.set()
+            await asyncio.Event().wait()
+    async def load(mid):
+        return await manager.load(mid,(mid,),gib,2*gib,False,spawn,health,capture)
+    async def run():
+        nonlocal entered
+        entered=asyncio.Event()
+        a=await load("a")
+        with pytest.raises(RuntimeError,match="load failed"):
+            await load("bad")
+        assert a.alive and processes[-1].returncode is not None
+        task=asyncio.create_task(load("cancel"))
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert list(manager.entries)==["a"]
+        assert a.alive and processes[-1].returncode is not None
+        await manager.close()
+    asyncio.run(run())
+
+
+def test_worker_multi_model_routes_to_distinct_ports_and_reuses_resident(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    gib=1024**3
+    monkeypatch.setenv("WORKER_MAX_LOADED_MODELS","2")
+    monkeypatch.setattr(agent,"memory_limit",lambda:20*gib)
+    monkeypatch.setattr(agent,"memory_available",lambda:20*gib)
+    monkeypatch.setattr(agent,"cgroup_memory_used",lambda:2*gib)
+    worker=isolated_worker(tmp_path,monkeypatch)
+    agent.CATALOG["second-model"]=dict(agent.CATALOG["test-model"])
+    for mid in agent.CATALOG:
+        agent.model_file(mid).write_bytes(b"small deterministic model")
+    launches=[]
+    requests=[]
+    class Client:
+        async def __aenter__(self): return self
+        async def __aexit__(self,*args): pass
+        async def get(self,url):
+            return SimpleNamespace(status_code=200)
+        def stream(self,method,url,json):
+            requests.append((url,json["model"]))
+            return Response()
+    class Response:
+        status_code=200
+        async def __aenter__(self): return self
+        async def __aexit__(self,*args): pass
+        async def aiter_bytes(self):
+            yield b'{"choices":[{"message":{"content":"OK"}}]}'
+    async def spawn(*args,**kwargs):
+        proc=_ResidentProcess()
+        launches.append((args,proc))
+        return proc
+    async def capture(proc,mid): pass
+    async def send(ws,msg): pass
+    monkeypatch.setattr(agent.asyncio,"create_subprocess_exec",spawn)
+    monkeypatch.setattr(agent.httpx,"AsyncClient",lambda **kwargs:Client())
+    monkeypatch.setattr(worker,"_capture_backend_errors",capture)
+    monkeypatch.setattr(worker,"send",send)
+    async def run():
+        await worker.load("test-model")
+        await worker.load("second-model")
+        assert len(worker.status()["loaded_models"])==2
+        for mid in ("test-model","second-model","test-model"):
+            await worker.inference(None,{"id":mid,"model":mid,"payload":{"messages":[]}})
+        assert len(launches)==2
+        assert requests==[
+            ("http://127.0.0.1:18228/v1/chat/completions","test-model"),
+            ("http://127.0.0.1:18229/v1/chat/completions","second-model"),
+            ("http://127.0.0.1:18228/v1/chat/completions","test-model")]
+        assert worker.status()["runtime_counts"]["hits"]==3
+        await worker.unload("test-model")
+        assert not launches[1][1].returncode and worker._model_ready("second-model")
+        await worker.unload()
+        assert not worker.status()["loaded_models"]
+    asyncio.run(run())
+
+
+def test_cross_model_prefetch_requires_negotiated_ready_model(tmp_path,monkeypatch):
+    monkeypatch.setenv("WORKER_MAX_LOADED_MODELS","2")
+    worker=isolated_worker(tmp_path,monkeypatch)
+    agent.CATALOG["second-model"]=dict(agent.CATALOG["test-model"])
+    ws=object()
+    worker._prefetch_enabled=True
+    worker._prefetch_session=ws
+    sent=[]
+    started=[]
+    gate=None
+    ready={"test-model","second-model"}
+    async def send(_,msg): sent.append(dict(msg))
+    async def inference(_,cmd):
+        started.append((cmd["model"],cmd.get("_prefetch_warm_required",False)))
+        if cmd["model"]=="test-model":
+            await gate.wait()
+    monkeypatch.setattr(worker,"send",send)
+    monkeypatch.setattr(worker,"inference",inference)
+    monkeypatch.setattr(worker,"_model_ready",lambda mid:mid in ready)
+    def command(cid,mid,waiting=False):
+        return {"id":cid*32,"model":mid,"payload":{},
+                **({"queue_wait_ms":10000} if waiting else {})}
+    async def run():
+        nonlocal gate
+        gate=asyncio.Event()
+        try:
+            await worker._accept_prefetch(ws,command("a","test-model"))
+            await asyncio.sleep(.01)
+            await worker._accept_prefetch(ws,command("b","second-model",True))
+            assert sent[-1]["type"]=="error" and worker._prefetch_next is None
+            worker._runtime_negotiated=True
+            ready.remove("second-model")
+            await worker._accept_prefetch(ws,command("c","second-model",True))
+            assert sent[-1]["type"]=="error" and worker._prefetch_next is None
+            ready.add("second-model")
+            await worker._accept_prefetch(ws,command("d","second-model",True))
+            assert worker._prefetch_next["model"]=="second-model"
+            assert worker._prefetch_next["_prefetch_warm_required"] is True
+            assert started==[("test-model",False)]
+            gate.set()
+            await asyncio.wait_for(worker._prefetch_driver,1)
+            assert started==[("test-model",False),("second-model",True)]
+            assert worker._prefetch_next is None
+        finally:
+            await worker._stop_prefetch()
+    asyncio.run(run())

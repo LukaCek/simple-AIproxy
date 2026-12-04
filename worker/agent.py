@@ -854,6 +854,9 @@ class Worker:
 
     async def ensure_installed(self, mid):
         self._activity("checking disk / downloading", mid)
+        if self._runtime is not None and mid in self._runtime.entries:
+            if self._runtime.entries[mid].fingerprint!=self._runtime_fingerprint(mid):
+                await self.unload(mid)
         protected = (set(self._runtime.entries) if self._runtime is not None
                      else {self.active} if self.active else set())
         if self._prefetch_next:
@@ -1268,14 +1271,14 @@ class Worker:
                 # at the actual execution boundary, not just at admission.
                 if mid not in CATALOG or (self.policy is not None and mid not in self.policy):
                     raise RuntimeError("Model disabled before inference")
+                if msg.get("_prefetch_warm_required") and not self._model_ready(mid):
+                    raise RuntimeError("Prefetched runtime is no longer ready")
                 if self._prefetch_enabled:
                     deadline = msg.get("_queue_deadline")
                     if deadline is not None and time.monotonic() >= deadline:
                         raise RuntimeError("Prefetch deadline expired")
                     await self.send(ws, {"type":"started","id":cid})
                 self._activity("preparing inference", mid, "inference")
-                if msg.get("_prefetch_warm_required") and not self._model_ready(mid):
-                    raise RuntimeError("Prefetched runtime is no longer ready")
                 if not self._model_ready(mid):
                     if self.policy is not None and self.capabilities.get(mid, {}).get("status") != "supported":
                         raise RuntimeError("Model has not passed worker self-test")

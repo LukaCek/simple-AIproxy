@@ -944,7 +944,7 @@ def test_worker_multi_model_routes_to_distinct_ports_and_reuses_resident(tmp_pat
             ("http://127.0.0.1:18228/v1/chat/completions","test-model")]
         assert worker.status()["runtime_counts"]["hits"]==3
         await worker.unload("test-model")
-        assert not launches[1][1].returncode and worker._model_ready("second-model")
+        assert launches[1][1].returncode is None and worker._model_ready("second-model")
         await worker.unload()
         assert not worker.status()["loaded_models"]
     asyncio.run(run())

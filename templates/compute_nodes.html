@@ -140,9 +140,19 @@
         {{ assigned | join(', ') if assigned else 'none (check resource limits / selection)' }}
       </p>
       <p data-node-models class="mt-2 text-sm text-slate-700">
-        Ready: {{ node.models.get('active') if node.models.get('ready') else 'none' }}
+        Ready: {{ node.models.get('loaded_models', []) | map(attribute='model') | join(', ') or 'none' }}
         · Installed: {{ node.models.get('installed', []) | join(', ') or 'none' }}
       </p>
+      <p data-runtime-residency class="mt-1 text-xs text-slate-500">
+        Loaded: {{ node.models.get('loaded_models', []) | length }}/{{ node.models.get('max_loaded_models', 1) }}
+        · Runtime cache hits: {{ node.models.get('runtime_counts', {}).get('hits', 0) }}
+        · One inference, one prefetch
+      </p>
+      <div data-runtime-models class="mt-1 space-y-1 text-xs text-slate-600">
+        {% for runtime in node.models.get('loaded_models', []) %}
+        <p>{{ runtime.model }}{% if runtime.reserved_bytes is defined %} · RAM estimate {{ (runtime.reserved_bytes / 1073741824) | round(2) }} GiB{% endif %}{% if runtime.rss_bytes is defined %} · RSS {{ (runtime.rss_bytes / 1073741824) | round(2) }} GiB{% endif %}{% if runtime.load_seconds is defined %} · loaded in {{ runtime.load_seconds }} s{% endif %}</p>
+        {% endfor %}
+      </div>
       <p data-node-storage class="mt-1 text-xs text-slate-500">
         Model storage: {{ (node.models.get('disk_used_bytes', 0) / 1073741824) | round(2) }} /
         {{ (node.models.get('disk_limit_bytes', 0) / 1073741824) | round(2) }} GiB
@@ -651,8 +661,19 @@ async function refreshNodeStatuses(force = false) {
       if(busy) busy.textContent = "Inference: " + (models.busy ? "Busy" : "Idle") +
         " · " + (models.running_tasks || 0) + " active slot";
       const loaded = card.querySelector("[data-node-models]");
-      if(loaded) loaded.textContent = "Ready: " + (models.ready ? (models.active || "none") : "none") +
+      const residents=Array.isArray(models.loaded_models)?models.loaded_models:[];
+      if(loaded) loaded.textContent = "Ready: " + (residents.map(r=>r.model).join(", ") || "none") +
         " · Installed: " + (installed.join(", ") || "none");
+      const residency=card.querySelector("[data-runtime-residency]");
+      if(residency) residency.textContent="Loaded: "+residents.length+"/"+(models.max_loaded_models||1)+" · Runtime cache hits: "+(models.runtime_counts?.hits||0)+" · One inference, one prefetch";
+      const runtimeRows=card.querySelector("[data-runtime-models]");
+      if(runtimeRows)runtimeRows.replaceChildren(...residents.map(r=>{
+        const p=document.createElement("p");
+        p.textContent=r.model+(Number.isFinite(r.reserved_bytes)?" · RAM estimate "+(r.reserved_bytes/1073741824).toFixed(2)+" GiB":"")+
+          (Number.isFinite(r.rss_bytes)?" · RSS "+(r.rss_bytes/1073741824).toFixed(2)+" GiB":"")+
+          (Number.isFinite(r.load_seconds)?" · loaded in "+r.load_seconds+" s":"");
+        return p;
+      }));
       const storage = card.querySelector("[data-node-storage]");
       if(storage) storage.textContent = "Model storage: " +
         ((models.disk_used_bytes || 0) / 1073741824).toFixed(2) + " / " +

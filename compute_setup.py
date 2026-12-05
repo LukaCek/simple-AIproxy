@@ -38,6 +38,11 @@ def validate_setup(data: dict[str, Any]) -> dict[str, Any]:
     profile = data.get("profile", "manual")
     if profile not in ("manual", "auto_shared", "auto_max"):
         raise ValueError("Invalid resource profile")
+    runtime_limit = data.get("max_loaded_models", "1")
+    if type(runtime_limit) is int:
+        runtime_limit = str(runtime_limit)
+    if runtime_limit not in ("1","2","3","4","auto"):
+        raise ValueError("max_loaded_models must be 1..4 or auto")
     memory = data.get("memory_gb", 4)
     disk = data.get("disk_gb", 8)
     threads = data.get("threads", 2)
@@ -54,7 +59,8 @@ def validate_setup(data: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("threads must not exceed the configured CPU limit")
     return {"name": name, "proxy_url": url.rstrip("/"), "profile": profile,
             "memory_gb": memory, "disk_gb": disk,
-            "threads": threads, "cpus": float(cpus)}
+            "threads": threads, "cpus": float(cpus),
+            "max_loaded_models":runtime_limit}
 
 
 def compose_text(settings: dict[str, Any], *, enrollment_token: str | None = None) -> str:
@@ -109,6 +115,7 @@ def compose_text(settings: dict[str, Any], *, enrollment_token: str | None = Non
         f"      WORKER_THREADS: {json.dumps(threads if profile == 'manual' else '$'+'{WORKER_THREADS}')}\n",
         f"      WORKER_DISK_LIMIT_GB: {json.dumps(disk if profile == 'manual' else '$'+'{WORKER_DISK_BUDGET_GB}')}\n",
         "      WORKER_REASONING: 'on'\n",
+        f"      WORKER_MAX_LOADED_MODELS: {json.dumps(settings.get('max_loaded_models','1'))}\n",
     ]
     if local:
         # Exactly the internal gateway and *public CA* of the isolated

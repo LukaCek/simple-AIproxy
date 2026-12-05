@@ -910,3 +910,16 @@ def test_cpu_worker_image_does_not_download_unused_llama_web_ui():
     assert "-DLLAMA_BUILD_UI=OFF" in dockerfile
     assert "-DLLAMA_USE_PREBUILT_UI=OFF" in dockerfile
     assert "cmake --build build --target llama-server" in dockerfile
+
+
+
+def test_setup_runtime_residency_limit_is_opt_in_and_bounded():
+    assert validate_setup(VALID)["max_loaded_models"]=="1"
+    for value in ("auto","1","2","3","4",2):
+        settings=validate_setup({**VALID,"max_loaded_models":value})
+        service=yaml.safe_load(compose_text(settings))["services"]["compute-worker"]
+        assert service["environment"]["WORKER_MAX_LOADED_MODELS"]==str(value)
+        assert service["mem_limit"]=="4g"
+    for value in (True,0,5,"9","unbounded",[],{}):
+        with pytest.raises(ValueError):
+            validate_setup({**VALID,"max_loaded_models":value})

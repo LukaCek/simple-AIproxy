@@ -23,6 +23,7 @@ from compute_worker_snapshot import (STATUS_FILE, write_snapshot, cgroup_cpu_usa
                                      cgroup_memory_used, llama_server_process, cpu_percent,
                                      active_slot_counter, token_rate)
 from compute_worker_storage import (disk_limit_bytes, used_bytes, install_model, remove_model, verify_model, target_path, prune_to_limit)
+from worker.runtime_manager import RuntimeManager, parse_limit
 
 DATA = Path(os.getenv("WORKER_DATA_DIR", "/data"))
 MODELS = Path(os.getenv("WORKER_MODEL_DIR", "/models"))
@@ -300,6 +301,15 @@ class Worker:
         self.active = None
         self.last_load_seconds = None
         self.backend_log_task = None
+        self.runtime_setting = os.getenv("WORKER_MAX_LOADED_MODELS","1")
+        self.max_loaded_models = parse_limit(self.runtime_setting)
+        # Keep the existing single-model implementation as the default and
+        # rollback path. Both modes retain the same inference/maintenance lock.
+        self._runtime = (RuntimeManager(self.max_loaded_models,PORT,memory_limit,
+                         memory_available,cgroup_memory_used,memory_safety_margin)
+                         if self.max_loaded_models > 1 else None)
+        self._runtime_negotiated = False
+        self._reconcile_pending = False
         self.lock = asyncio.Lock()
         self.write_lock = asyncio.Lock()
         self.tasks = {}
@@ -455,6 +465,7 @@ class Worker:
                     "disk_limit_bytes": state["disk_limit_bytes"],
                     "policy_revision": state["policy_revision"],
                     "capabilities": safe_capabilities,
+                    **self._runtime_status(),
                 },
             }
             write_snapshot(DATA / STATUS_FILE, snapshot)
@@ -627,8 +638,63 @@ class Worker:
             "last_disconnect_code": self._last_disconnect_code,
         }
 
+    def _runtime_fingerprint(self, mid):
+        item=CATALOG.get(mid)
+        return (item["sha256"],item["revision"],item["ctx"],REASONING_MODE) if item else None
+
+    def _model_ready(self,mid):
+        if self._runtime is not None:
+            fingerprint=self._runtime_fingerprint(mid)
+            return fingerprint is not None and self._runtime.get(mid,fingerprint) is not None
+        return bool(self.active==mid and self.process and self.process.returncode is None)
+
+    def _sync_runtime(self,mid=None):
+        if self._runtime is None:
+            return
+        selected=self._runtime.get(mid,self._runtime_fingerprint(mid)) if mid and self._model_ready(mid) else None
+        if selected is None and self.active and self._model_ready(self.active):
+            selected=self._runtime.get(self.active,self._runtime_fingerprint(self.active))
+        if selected is None:
+            selected=max((r for r in self._runtime.loaded() if self._model_ready(r.model)),
+                         key=lambda r:r.last_used,default=None)
+        self.active=selected.model if selected else None
+        self.process=selected.process if selected else None
+        self.last_load_seconds=selected.load_seconds if selected else None
+
+    def _backend_port(self,mid):
+        if self._runtime is None:
+            return PORT
+        runtime=self._runtime.get(mid,self._runtime_fingerprint(mid))
+        if runtime is None:
+            raise RuntimeError("Runtime is not ready")
+        return runtime.port
+
+    def _runtime_status(self):
+        if self._runtime is None:
+            return {"runtime_protocol":0,"max_loaded_models":1,
+                    "loaded_models":[{"model":self.active,"ready":True}]
+                    if self.active and self._model_ready(self.active) else []}
+        # Only approved, version-matched models may be advertised as ready.
+        rows=[]
+        for row in self._runtime.snapshot():
+            mid=row["model"]
+            if not self._model_ready(mid) or (self.policy is not None and mid not in self.policy):
+                continue
+            pid=getattr(self._runtime.get(mid).process,"pid",None)
+            if type(pid) is int and pid>0:
+                proc=llama_server_process(pid=pid)
+                if proc is not None:
+                    row["rss_bytes"]=proc["rss_bytes"]
+            rows.append(row)
+        return {"runtime_protocol":int(self._runtime_negotiated),
+                "max_loaded_models":self.max_loaded_models,
+                "loaded_models":rows,
+                "runtime_counts":{"loads":self._runtime.loads,"hits":self._runtime.hits,
+                                  "evictions":self._runtime.evictions}}
+
     def status(self):
-        ready = bool(self.process and self.process.returncode is None and self.active)
+        self._sync_runtime()
+        ready = bool(self.active and self._model_ready(self.active))
         status = {"installed": [k for k in CATALOG if model_file(k).exists()],
                 "active": self.active if ready else None, "ready": ready,
                 "capabilities": self.capabilities,
@@ -639,6 +705,7 @@ class Worker:
                 "disk_used_bytes": self._cached_usage(),
                 "disk_limit_bytes": DISK_LIMIT_BYTES,
                 "policy_revision": self.policy_revision,
+                **self._runtime_status(),
                 "network": self._network_status()}
         host_updater = read_host_updater_status()
         if host_updater is not None:
@@ -675,7 +742,7 @@ class Worker:
             await self.send(ws, {"type": "telemetry", "hardware": hardware(), "models": self.status()})
             if (self.policy is not None and not self.tasks and self._prefetch_active is None
                     and (self.reconcile_task is None or self.reconcile_task.done())):
-                if any(should_test_model(self.capabilities.get(mid)) for mid in self.policy):
+                if self._reconcile_pending or any(should_test_model(self.capabilities.get(mid)) for mid in self.policy):
                     self.reconcile_task = asyncio.create_task(self.reconcile(ws))
             for _ in range(15):
                 self._publish_snapshot()
@@ -696,7 +763,9 @@ class Worker:
                     container_cpu = (cpu_percent(previous_cpu, (usage, started), cpus)
                                      if usage is not None else None)
                     previous_cpu = (usage, started) if usage is not None else None
-                    proc = llama_server_process()
+                    proc = (llama_server_process(pid=getattr(self.process,"pid",None))
+                            if self._runtime is not None and self.process is not None
+                            else llama_server_process() if self._runtime is None else None)
                     inference_cpu = None
                     if proc is not None:
                         if previous_llama and previous_llama[0] == proc["pid"]:
@@ -713,7 +782,7 @@ class Worker:
                     previous_job = job_key
                     if phase == "generating" and proc is not None:
                         try:
-                            result = await client.get(f"http://127.0.0.1:{PORT}/slots")
+                            result = await client.get(f"http://127.0.0.1:{self._backend_port(self.active)}/slots")
                             if result.status_code == 200 and len(result.content) <= 1024 * 1024:
                                 counter = active_slot_counter(result.json())
                                 if counter is not None and self.phase == phase and self.job_started_at == job:
@@ -785,7 +854,20 @@ class Worker:
 
     async def ensure_installed(self, mid):
         self._activity("checking disk / downloading", mid)
-        evicted = await asyncio.to_thread(download, mid, self.last_used, {self.active} if self.active else set())
+        if self._runtime is not None and mid in self._runtime.entries:
+            if self._runtime.entries[mid].fingerprint!=self._runtime_fingerprint(mid):
+                await self.unload(mid)
+        protected = (set(self._runtime.entries) if self._runtime is not None
+                     else {self.active} if self.active else set())
+        if self._prefetch_next:
+            protected.add(self._prefetch_next["model"])
+        # A to_thread download cannot be cancelled by cancelling its await.
+        # Wait for the bounded disk operation before releasing the worker lock.
+        if self._runtime is not None:
+            from worker.runtime_manager import finish_cleanup
+            evicted = await finish_cleanup(asyncio.to_thread(download,mid,self.last_used,protected))
+        else:
+            evicted = await asyncio.to_thread(download, mid, self.last_used, protected)
         self.last_used[mid] = time.time()
         self._save_state()
         return evicted
@@ -796,7 +878,7 @@ class Worker:
         async with httpx.AsyncClient(timeout=180) as client:
             started = time.monotonic()
             response = await client.post(
-                f"http://127.0.0.1:{PORT}/v1/chat/completions",
+                f"http://127.0.0.1:{self._backend_port(mid)}/v1/chat/completions",
                 json={"model": mid, "stream": False, "max_tokens": 64,
                       "chat_template_kwargs": {"enable_thinking": False},
                       "messages": [{"role": "user",
@@ -815,7 +897,7 @@ class Worker:
             try:
                 started = time.monotonic()
                 perf = await client.post(
-                    f"http://127.0.0.1:{PORT}/v1/chat/completions",
+                    f"http://127.0.0.1:{self._backend_port(mid)}/v1/chat/completions",
                     json={"model": mid, "stream": False, "max_tokens": 64,
                           "chat_template_kwargs": {"enable_thinking": False},
                           "messages": [{"role": "user", "content":
@@ -862,7 +944,10 @@ class Worker:
         self.force_retest = (not catalog_changed and previous == selected
                              and old_version not in (0, version))
         if self.reconcile_task is None or self.reconcile_task.done():
-            self.reconcile_task = asyncio.create_task(self.reconcile(ws))
+            if self._runtime is not None and (self.tasks or self._prefetch_active is not None):
+                self._reconcile_pending=True
+            else:
+                self.reconcile_task = asyncio.create_task(self.reconcile(ws))
 
     async def test_model(self, mid):
         """Perform actual CPU load and inference, with caller holding self.lock."""
@@ -880,17 +965,24 @@ class Worker:
                             "Model plus runtime safety margin exceeds configured cgroup RAM")
         else:
             try:
-                await self.unload()
+                if self._runtime is None:
+                    await self.unload()
                 await self.ensure_installed(mid)
                 await self.load(mid)
                 measured = await self.benchmark(mid)
-                await self.unload()
+                if self._runtime is None:
+                    await self.unload()
                 self.mark_model(mid, "supported", "Actual inference passed",
                                 time.monotonic() - started, benchmark=measured)
             except asyncio.CancelledError:
+                if self._runtime is not None:
+                    await self.unload(mid)
                 raise
             except Exception as exc:
-                await self.unload()
+                if self._runtime is not None:
+                    await self.unload(mid)
+                else:
+                    await self.unload()
                 self.mark_model(mid, "error", str(exc),
                                 time.monotonic() - started)
         return self.capabilities[mid]
@@ -903,9 +995,20 @@ class Worker:
         models than can be cached simultaneously.
         """
         while self.policy is not None:
+            self._reconcile_pending=False
             selected = list(self.policy)
             version = self.policy_revision
             generation = self.policy_generation
+            if self._runtime is not None:
+                async with self.lock:
+                    if self.tasks or self._prefetch_active is not None:
+                        self._reconcile_pending=True
+                        return
+                    if version != self.policy_revision or generation != self.policy_generation:
+                        continue
+                    await self._runtime.prune(set(selected),
+                        {mid:self._runtime_fingerprint(mid) for mid in selected})
+                    self._sync_runtime()
             retest = getattr(self, "force_retest", False)
             self.force_retest = False
             # Test from lowest priority first so the preferred model is cached
@@ -917,6 +1020,10 @@ class Worker:
                 if not should_test_model(previous, force=retest):
                     continue
                 async with self.lock:
+                    if self._runtime is not None and (self.tasks or self._prefetch_active is not None):
+                        self._reconcile_pending=True
+                        self.force_retest=retest
+                        return
                     await self.test_model(mid)
                 await self.telemetry(ws)
             if version != self.policy_revision or generation != self.policy_generation:
@@ -926,10 +1033,16 @@ class Worker:
                              None)
             try:
                 async with self.lock:
+                    if self._runtime is not None and (self.tasks or self._prefetch_active is not None):
+                        self._reconcile_pending=True
+                        return
+                    if version != self.policy_revision or generation != self.policy_generation:
+                        continue
                     if preferred is None:
                         await self.unload()
-                    elif self.active != preferred or not self.status()["ready"]:
-                        await self.unload()
+                    elif not self._model_ready(preferred):
+                        if self._runtime is None:
+                            await self.unload()
                         await self.ensure_installed(preferred)
                         await self.load(preferred)
             except asyncio.CancelledError:
@@ -963,7 +1076,16 @@ class Worker:
             # inference service. Ignore malformed or oversized backend lines.
             pass
 
-    async def unload(self):
+    async def unload(self, mid=None):
+        if self._runtime is not None:
+            if mid is None:
+                await self._runtime.close()
+            else:
+                await self._runtime.unload(mid)
+            self._sync_runtime()
+            return
+        if mid is not None and self.active != mid:
+            return
         if self.process and self.process.returncode is None:
             self._activity("unloading", self.active)
             self.process.terminate()
@@ -978,10 +1100,56 @@ class Worker:
             self.backend_log_task = None
         self.process, self.active = None, None
 
+    async def _load_multi(self,mid,path):
+        fingerprint=self._runtime_fingerprint(mid)
+        if fingerprint is None:
+            raise RuntimeError("Model not approved")
+        size=path.stat().st_size
+        required=model_ram_requirement(size)
+        # Nonstandard large contexts are isolated until their peak RAM has
+        # been measured. A conservative estimate is not a hard memory cap.
+        exclusive=CATALOG[mid]["ctx"]>4096
+        if not self._model_ready(mid):
+            self._activity("loading into RAM",mid)
+
+        async def spawn(port):
+            return await asyncio.create_subprocess_exec(
+                "/usr/local/bin/llama-server","-m",str(path),"--alias",mid,
+                "--host","127.0.0.1","--port",str(port),
+                "-t",str(min(int(os.getenv("WORKER_THREADS","4")),cpu_count())),
+                "-c",str(CATALOG[mid]["ctx"]),"-np","1","-ngl","0",
+                "--no-webui","--no-mmproj","--jinja","--reasoning",REASONING_MODE,
+                stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.PIPE)
+
+        async def health(runtime):
+            async with httpx.AsyncClient(timeout=10,trust_env=False) as client:
+                for _ in range(180):
+                    if not runtime.alive:
+                        raise RuntimeError("llama-server crashed during startup")
+                    try:
+                        result=await client.get(f"http://127.0.0.1:{runtime.port}/health")
+                        if result.status_code==200:
+                            return
+                    except httpx.HTTPError:
+                        pass
+                    await asyncio.sleep(2)
+            raise RuntimeError("llama-server did not become ready")
+
+        protected={self._prefetch_next["model"]} if self._prefetch_next else set()
+        try:
+            await self._runtime.load(mid,fingerprint,size,required,exclusive,spawn,health,
+                                     self._capture_backend_errors,protected)
+        finally:
+            self._sync_runtime(mid)
+            self._publish_snapshot()
+
     async def load(self, mid):
         path = model_file(mid)
         if not path.exists():
             raise RuntimeError("Model not installed")
+        if self._runtime is not None:
+            await self._load_multi(mid,path)
+            return
         if self.active == mid and self.status()["ready"]:
             return
         required = model_ram_requirement(path.stat().st_size)
@@ -1042,7 +1210,7 @@ class Worker:
                     finally:
                         # Preserve normal serving behavior after an explicit
                         # admin benchmark, including failed experiments.
-                        if previous_active and previous_active in CATALOG:
+                        if self._runtime is None and previous_active and previous_active in CATALOG:
                             try:
                                 await self.ensure_installed(previous_active)
                                 await self.load(previous_active)
@@ -1061,13 +1229,19 @@ class Worker:
                             f"exceeds worker RAM limit {memory_limit() // 1024**2} MiB. "
                             "Increase Docker mem_limit or choose a smaller model."
                         )
-                    await self.unload()
+                    if self._runtime is None:
+                        await self.unload()
                     await self.ensure_installed(mid)
                     await self.load(mid)
                 elif action == "unload":
-                    await self.unload()
+                    if self._runtime is None:
+                        await self.unload()
+                    else:
+                        await self.unload(mid)
                 elif action == "delete":
-                    if mid == self.active:
+                    if self._runtime is not None:
+                        await self.unload(mid)
+                    elif mid == self.active:
                         await self.unload()
                     remove_model(MODELS, mid)
                     self.last_used.pop(mid, None)
@@ -1102,23 +1276,34 @@ class Worker:
                 # at the actual execution boundary, not just at admission.
                 if mid not in CATALOG or (self.policy is not None and mid not in self.policy):
                     raise RuntimeError("Model disabled before inference")
+                if msg.get("_prefetch_warm_required") and not self._model_ready(mid):
+                    raise RuntimeError("Prefetched runtime is no longer ready")
                 if self._prefetch_enabled:
                     deadline = msg.get("_queue_deadline")
                     if deadline is not None and time.monotonic() >= deadline:
                         raise RuntimeError("Prefetch deadline expired")
                     await self.send(ws, {"type":"started","id":cid})
                 self._activity("preparing inference", mid, "inference")
-                if self.active != mid or not self.status()["ready"]:
+                if not self._model_ready(mid):
                     if self.policy is not None and self.capabilities.get(mid, {}).get("status") != "supported":
                         raise RuntimeError("Model has not passed worker self-test")
-                    await self.unload()
+                    if self._runtime is None:
+                        await self.unload()
                     await self.ensure_installed(mid)
                     await self.load(mid)
                     await self.telemetry(ws)
+                elif self._runtime is not None:
+                    # Reuse updates LRU and the compatibility active-model view.
+                    await self.load(mid)
                 self.last_used[mid] = time.time()
                 self._save_state()
                 self._activity("generating", mid, "inference")
-                await self._inference_stream(ws, cid, mid, payload)
+                try:
+                    await self._inference_stream(ws, cid, mid, payload)
+                except BaseException:
+                    if self._runtime is not None:
+                        await self.unload(mid)
+                    raise
                 self._diag("inference", "inference_end", model=mid)
         except asyncio.CancelledError:
             raise
@@ -1138,7 +1323,7 @@ class Worker:
     async def _inference_stream(self, ws, cid, mid, payload):
             async with httpx.AsyncClient(timeout=httpx.Timeout(3600, connect=10)) as client:
                 async with client.stream(
-                    "POST", f"http://127.0.0.1:{PORT}/v1/chat/completions", json=payload
+                    "POST", f"http://127.0.0.1:{self._backend_port(mid)}/v1/chat/completions", json=payload
                 ) as res:
                     if res.status_code != 200:
                         body = await res.aread()
@@ -1180,15 +1365,20 @@ class Worker:
         # Ignore private internal fields on the wire. Only a bounded
         # relative deadline is accepted from the proxy.
         cmd.pop("_queue_deadline",None)
+        cmd.pop("_prefetch_warm_required",None)
         wait=cmd.get("queue_wait_ms")
         if wait is not None:
             if type(wait) is not int or not 1<=wait<=600000:
                 await self.send(ws,{"type":"error","id":cid,"error":"Invalid queue deadline"})
                 return
             cmd["_queue_deadline"]=time.monotonic()+wait/1000
-        if waiting and not self._prefetch_terminal and (wait is None or self._prefetch_active["model"]!=mid):
-            await self.send(ws,{"type":"error","id":cid,"error":"Invalid prefetch"})
-            return
+        if waiting and not self._prefetch_terminal:
+            different=self._prefetch_active["model"]!=mid
+            if wait is None or (different and not (self._runtime_negotiated and self._model_ready(mid))):
+                await self.send(ws,{"type":"error","id":cid,"error":"Invalid prefetch"})
+                return
+            if different:
+                cmd["_prefetch_warm_required"]=True
         self._prefetch_seen[cid]=None
         while len(self._prefetch_seen)>1024:
             self._prefetch_seen.popitem(last=False)
@@ -1237,7 +1427,10 @@ class Worker:
                         # Stop the old backend before confirming cancellation.
                         # No stale generation can share the next runtime slot.
                         async with self.lock:
-                            await self.unload()
+                            if self._runtime is not None:
+                                await self.unload(cmd["model"])
+                            else:
+                                await self.unload()
                         self._prefetch_terminal=True
                         await self.send(ws,{"type":"cancelled","id":cid})
             finally:
@@ -1327,12 +1520,15 @@ class Worker:
                     await self.send(ws, {"type": "auth", **identity, "protocol": 1,
                                          "catalog_protocol": 1, "update_protocol": 1,
                                          "prefetch_protocol": 1,
+                                         **({"runtime_protocol":1} if self._runtime is not None else {}),
                                          "build_revision": os.getenv("WORKER_BUILD_REVISION", "")})
                     msg = json.loads(await asyncio.wait_for(ws.recv(), 20))
                     if msg.get("type") != "auth_ok":
                         raise RuntimeError("Authentication rejected")
                     self._prefetch_enabled = type(msg.get("prefetch_protocol")) is int and msg["prefetch_protocol"]==1
                     self._prefetch_session = ws if self._prefetch_enabled else None
+                    self._runtime_negotiated = (self._runtime is not None and self._prefetch_enabled
+                        and type(msg.get("runtime_protocol")) is int and msg["runtime_protocol"]==1)
                     self.connected = True
                     self._wss = ws
                     self._connected_since = int(time.time())
@@ -1389,6 +1585,7 @@ class Worker:
                             heart, diagnostics, receiver, runtime, *list(self.tasks.values()),
                             return_exceptions=True)
                         self.tasks.clear()
+                        self._runtime_negotiated=False
                         self.connected = False
                         self._wss = None
                         self._connected_since = 0

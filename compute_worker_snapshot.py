@@ -82,7 +82,7 @@ def cpu_percent(previous: tuple[int, float] | None, current: tuple[int, float],
     return min(100.0, max(0.0, 100 * delta_us / (wall_us * cpus)))
 
 
-def llama_server_process(proc_root: Path = Path("/proc")) -> dict[str, int] | None:
+def llama_server_process(proc_root: Path = Path("/proc"), *, pid: int | None = None) -> dict[str, int] | None:
     """Read CPU time and resident memory of llama-server, excluding the TUI.
 
     Linux /proc/PID/stat reports CPU time for the entire process, including
@@ -90,7 +90,8 @@ def llama_server_process(proc_root: Path = Path("/proc")) -> dict[str, int] | No
     It does not estimate model-loading percentage (mmap can be lazy).
     """
     try:
-        pids = (item for item in proc_root.iterdir() if item.name.isdigit())
+        pids = ([proc_root / str(pid)] if type(pid) is int and pid > 0 else
+                (item for item in proc_root.iterdir() if item.name.isdigit()))
         for pid_path in pids:
             try:
                 if (pid_path / "comm").read_text().strip() != "llama-server":

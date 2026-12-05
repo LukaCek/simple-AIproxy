@@ -242,12 +242,16 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_pr
                                 continue
                             _reservations[node]=token
                         else:
-                            # Initially prefetch only the same model. A slow
-                            # cold load must not strand the next request.
+                            # Cross-model prefetch requires fresh, session-local
+                            # residency evidence and explicit protocol negotiation.
                             started=_started_reservations.get(current)
+                            cross_ready=(conn.runtime_capable and
+                                         now-conn.last_telemetry_at<=30 and
+                                         e.get("model") in conn.resident_models)
                             if (not conn.prefetch_capable or now>=deadline or
                                     node in _prefetch_reservations or started is None or
-                                    started[0] is not conn or started[1]!=e.get("model")):
+                                    started[0] is not conn or
+                                    (started[1]!=e.get("model") and not cross_ready)):
                                 continue
                             _prefetch_reservations[node]=token
                         _queue_counts["assigned"]+=1
@@ -625,6 +629,40 @@ def _safe_host_updater(raw: object) -> dict[str, Any] | None:
             "timer_enabled": raw["timer_enabled"]}
 
 
+def _safe_residency(models):
+    """Bounded, typed telemetry; never accept ports or arbitrary worker text."""
+    maximum=models.get("max_loaded_models")
+    maximum=maximum if type(maximum) is int and 1<=maximum<=4 else 1
+    protocol=type(models.get("runtime_protocol")) is int and models["runtime_protocol"]==1
+    raw=models.get("loaded_models")
+    if not protocol or not isinstance(raw,list) or len(raw)>maximum:
+        mid=models.get("active")
+        rows=[{"model":mid,"ready":True}] if isinstance(mid,str) and mid in CATALOG and models.get("ready") is True else []
+        return 1,rows,{}
+    rows=[]
+    seen=set()
+    for entry in raw:
+        if not isinstance(entry,dict):
+            continue
+        mid=entry.get("model")
+        if not isinstance(mid,str) or mid not in CATALOG or mid in seen or entry.get("ready") is not True:
+            continue
+        seen.add(mid)
+        row={"model":mid,"ready":True}
+        for key in ("reserved_bytes","rss_bytes","hits"):
+            v=entry.get(key)
+            if type(v) is int and 0<=v<=2**50:
+                row[key]=v
+        seconds=entry.get("load_seconds")
+        if type(seconds) in (int,float) and 0<=seconds<=86400 and math.isfinite(seconds):
+            row["load_seconds"]=round(seconds,3)
+        rows.append(row)
+    counts=models.get("runtime_counts")
+    counts={k:v for k,v in counts.items() if k in ("loads","hits","evictions")
+            and type(v) is int and 0<=v<=2**50} if isinstance(counts,dict) else {}
+    return maximum,rows,counts
+
+
 def _public_node(row: dict[str, Any]) -> dict[str, Any]:
     try:
         hardware = json.loads(row["hardware_json"])
@@ -666,6 +704,10 @@ def _public_node(row: dict[str, Any]) -> dict[str, Any]:
                         safe_bench[name] = round(float(v), 3)
                 safe_capabilities[mid]["benchmark"] = safe_bench
     models["capabilities"] = safe_capabilities
+    maximum,residents,counts=_safe_residency(models)
+    models["max_loaded_models"]=maximum
+    models["loaded_models"]=residents
+    models["runtime_counts"]=counts
     models["busy"] = bool(models.get("busy", False))
     models["running_tasks"] = min(1, _nonnegative_int(models.get("running_tasks")))
     models["disk_used_bytes"] = _nonnegative_int(models.get("disk_used_bytes"))
@@ -724,6 +766,8 @@ class NodeConnection:
     catalog_capable: bool = False
     update_capable: bool = False
     prefetch_capable: bool = False
+    runtime_capable: bool = False
+    resident_models: frozenset[str] = field(default_factory=frozenset)
     build_revision: str = ""
     last_update_notice: str = ""
     last_policy_signature: tuple | None = None
@@ -1135,7 +1179,11 @@ def endpoints(model: str) -> list[dict[str, Any]]:
             models = json.loads(node["models_json"])
         except (ValueError, TypeError):
             continue
+        conn=_connections.get(node["id"])
         current_ready = models.get("active") == model_id and bool(models.get("ready"))
+        if conn is not None and conn.runtime_capable:
+            current_ready=(time.monotonic()-conn.last_telemetry_at<=30 and
+                           model_id in conn.resident_models)
         test_state = models.get("capabilities") if isinstance(models.get("capabilities"), dict) else {}
         verified = isinstance(test_state.get(model_id), dict) and test_state[model_id].get("status") == "supported"
         # Managed routing exposes *tested* models, even when another GGUF
@@ -1591,14 +1639,19 @@ async def compute_ws(ws: WebSocket):
                               prefetch_capable=(os.getenv("AIPROXY_COMPUTE_PREFETCH_ENABLED","1")=="1"
                                                 and type(data.get("prefetch_protocol")) is int
                                                 and data["prefetch_protocol"]==1),
+                              runtime_capable=(os.getenv("AIPROXY_COMPUTE_MULTI_RUNTIME_ENABLED","1")=="1"
+                                                and type(data.get("runtime_protocol")) is int
+                                                and data["runtime_protocol"]==1),
                               build_revision=(data["build_revision"]
                                               if isinstance(data.get("build_revision"), str)
                                               and re.fullmatch(r"[0-9a-f]{40}",
                                                                data["build_revision"])
                                               else ""))
+        conn.runtime_capable=conn.runtime_capable and conn.prefetch_capable
         await _activate_connection(conn)
         await conn.send({"type":"auth_ok","protocol":1,
-                         **({"prefetch_protocol":1} if conn.prefetch_capable else {})})
+                         **({"prefetch_protocol":1} if conn.prefetch_capable else {}),
+                         **({"runtime_protocol":1} if conn.runtime_capable else {})})
         # A node's policy may differ from the globally approved model list.
         await _send_node_policy(conn)
         await _send_release_notice(conn)
@@ -1634,6 +1687,9 @@ async def compute_ws(ws: WebSocket):
                     db.execute("UPDATE ComputeNodes SET last_seen=?,hardware_json=?,models_json=? WHERE id=?",
                                (int(time.time()), json.dumps(hardware), json.dumps(models), node_id))
                 conn.last_telemetry_at = time.monotonic()
+                if conn.runtime_capable:
+                    maximum,residents,_=_safe_residency(models)
+                    conn.resident_models=frozenset(r["model"] for r in residents) if maximum>1 else frozenset()
                 try:
                     previous = json.loads(old["models_json"]) if old else {}
                 except (TypeError, ValueError):

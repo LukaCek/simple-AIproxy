@@ -222,6 +222,9 @@ def _public_worker(node: dict) -> dict:
                        models.get("active") in compute_catalog_ids() else None,
                    "ready": bool(models.get("ready")),
                    "installed": models.get("installed", []),
+                   "loaded_models": models.get("loaded_models", []),
+                   "max_loaded_models": models.get("max_loaded_models",1),
+                   "runtime_counts": models.get("runtime_counts",{}),
                    "busy": bool(models.get("busy")), "disk_limit_bytes": models.get("disk_limit_bytes"),
                    "disk_used_bytes": models.get("disk_used_bytes"),
                    "policy_revision": models.get("policy_revision")

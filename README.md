@@ -418,17 +418,25 @@ python slowbrain_worker.py --worker-id llama-slot-1 --once
 
 It intentionally does not implement llama.cpp, AirLLM, or Accelerate themselves.
 
-## CPU Compute scheduling and setup wizard (draft)
+## CPU Compute scheduling and setup wizard
 
 The optional distributed CPU worker supports measured per-model throughput,
-exclusive single-slot reservations, latency-aware replica scheduling, and the
-opt-in `local/auto` model selection alias. Administrators can configure
-automatic model placement and generate worker Compose + enrollment files at
+exclusive single-inference reservations, a bounded global compute queue,
+negotiated one-item worker prefetch, latency-aware scheduling, and the opt-in
+`local/auto` model selection alias. Administrators can configure automatic
+model placement and generate worker Compose + enrollment files at
 `/admin/compute-setup`.
 
-**Important:** These features are staged on top of draft PR #24 and are not
-production-ready until the release gates pass. See
-[Compute scheduling, security and release gates](docs/COMPUTE_SCHEDULING.md).
+Routing preferences and multi-model runtime residency are opt-in. Existing
+routing groups retain legacy defaults; workers default to one loaded model and
+one active inference. Multi-model residency does not enable concurrent inference.
+Real-hardware multi-residency acceptance is a separate rollout gate.
+
+See the [compute development roadmap](docs/compute-roadmap.md),
+[compute scheduling and security](docs/COMPUTE_SCHEDULING.md),
+[global queue and prefetch](docs/compute-queue.md),
+[routing preferences](docs/routing-preferences.md), and
+[multi-model runtime guide](docs/multi-model-runtime.md).
 
 ## Docker (Local Testing)
 

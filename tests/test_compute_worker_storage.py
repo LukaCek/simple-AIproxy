@@ -92,6 +92,9 @@ def test_used_bytes_skips_symlinks(tmp_path):
 
 
 def test_policy_auto_benchmarks_and_on_demand_model_swap(tmp_path, monkeypatch):
+    # Exercise the explicit single-resident rollback path and its fake process.
+    monkeypatch.setenv("WORKER_MAX_LOADED_MODELS", "1")
+    monkeypatch.setenv("WORKER_MAX_LOADED_MODELS_PINNED", "true")
     payloads = {"a": b"a"*100, "b": b"b"*100}
     catalog = catalog_for(payloads)
     data = tmp_path / "data"

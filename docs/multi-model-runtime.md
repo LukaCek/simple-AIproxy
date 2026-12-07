@@ -2,10 +2,13 @@
 
 The worker remains one container, one WSS session, one active inference and at
 most one prefetched request. No extra service, database, GPU dependency or
-parallel generation. Existing installations default to the legacy single
-runtime (WORKER_MAX_LOADED_MODELS=1). Set the environment variable in the
-worker's Compose service to 2, 3, 4 or auto (auto is capped at four), then
-recreate the worker container without deleting volumes. The setup wizard
+parallel generation. The default is Auto (at most four, subject to RAM admission). A pre-update
+Compose value of 1 without a pin is treated as the legacy default and
+migrates on worker image update. Historical explicit 1 is indistinguishable
+from the old generated default; to retain it, set both
+`WORKER_MAX_LOADED_MODELS=1` and `WORKER_MAX_LOADED_MODELS_PINNED=true`.
+Explicit 2, 3 and 4 are preserved. After a manual setting change, recreate
+the worker without deleting volumes. The setup wizard
 offers the same option. Do not change the existing Docker RAM or CPU limits.
 
 Each resident model owns a private loopback llama-server process and a
@@ -43,7 +46,8 @@ different cold model as a prefetch. A single prefetched envelope is shared
 by all resident models. Older workers/proxies keep their previous protocol.
 Setting AIPROXY_COMPUTE_MULTI_RUNTIME_ENABLED=0 on the proxy disables
 negotiation, not the local worker's residency setting. To revert worker
-behavior, set WORKER_MAX_LOADED_MODELS=1 and recreate the container.
+behavior, set WORKER_MAX_LOADED_MODELS=1 and
+WORKER_MAX_LOADED_MODELS_PINNED=true, then recreate the container.
 
 The existing Compute Nodes UI and read-only MCP list_workers expose
 loaded model IDs, max loaded count, RAM estimates, optional RSS, load
@@ -53,3 +57,18 @@ runtime. Runtime counters are in memory. All process lifecycle tests
 use fake child processes; WSS integration uses simulated workers.
 Production opt-in and actual GGUF memory/throughput measurements are
 separate from CI; start with two on VOBLAK, keep one active inference.
+
+## Smart preload
+
+The proxy checks for an opportunity every 30 seconds. It favors recently
+requested models that are not already warm and, if no trusted worker is
+ready, can warm a small approved model. It only uses a trusted idle worker
+with an installed, self-tested model and a short measured startup time. No
+model is downloaded or displaced speculatively. Already queued requests take
+priority. An existing warm runtime must have an available warm replica
+elsewhere before its worker is used for speculation. A request that arrives
+during a warmup may still wait briefly; no extra inference or prefetch slot
+is introduced. The worker enforces its own RAM admission and short deadline.
+Retries for a model are backed off for five minutes. Disable automatic
+warmups with `AIPROXY_COMPUTE_SMART_PRELOAD=0` on the proxy. This does not
+disable retaining models in RAM after normal inference.

@@ -914,11 +914,14 @@ def test_cpu_worker_image_does_not_download_unused_llama_web_ui():
 
 
 def test_setup_runtime_residency_limit_is_opt_in_and_bounded():
-    assert validate_setup(VALID)["max_loaded_models"]=="1"
+    assert validate_setup(VALID)["max_loaded_models"]=="auto"
     for value in ("auto","1","2","3","4",2):
         settings=validate_setup({**VALID,"max_loaded_models":value})
         service=yaml.safe_load(compose_text(settings))["services"]["compute-worker"]
         assert service["environment"]["WORKER_MAX_LOADED_MODELS"]==str(value)
+        assert service["environment"].get("WORKER_MAX_LOADED_MODELS_PINNED") == (
+            "true" if str(value) == "1" else None
+        )
         assert service["mem_limit"]=="4g"
     for value in (True,0,5,"9","unbounded",[],{}):
         with pytest.raises(ValueError):

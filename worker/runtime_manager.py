@@ -135,7 +135,7 @@ class RuntimeManager:
                 await self.unload(mid)
 
     async def load(self, mid, fingerprint, file_bytes, required, exclusive, spawn,
-                   health, capture, protected=()):
+                   health, capture, protected=(), *, evict=True):
         """Reserve and launch only after a conservative admission decision."""
         for name,r in list(self.entries.items()):
             if not r.alive:
@@ -152,6 +152,8 @@ class RuntimeManager:
         if required+self._margin()>self.memory_available()+sum(
                 r.reserved_bytes for r in self.entries.values() if r.model not in protected):
             raise RuntimeError("Insufficient RAM for requested runtime")
+        if not evict and (mid in self.entries or not self._fits(required, exclusive)):
+            raise RuntimeError("Smart preload would displace a resident model or exceed RAM")
         if mid in self.entries:
             if mid in protected:
                 raise RuntimeError("Runtime is reserved")

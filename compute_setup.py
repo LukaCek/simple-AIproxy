@@ -38,7 +38,7 @@ def validate_setup(data: dict[str, Any]) -> dict[str, Any]:
     profile = data.get("profile", "manual")
     if profile not in ("manual", "auto_shared", "auto_max"):
         raise ValueError("Invalid resource profile")
-    runtime_limit = data.get("max_loaded_models", "1")
+    runtime_limit = data.get("max_loaded_models", "auto")
     if type(runtime_limit) is int:
         runtime_limit = str(runtime_limit)
     if runtime_limit not in ("1","2","3","4","auto"):
@@ -115,8 +115,10 @@ def compose_text(settings: dict[str, Any], *, enrollment_token: str | None = Non
         f"      WORKER_THREADS: {json.dumps(threads if profile == 'manual' else '$'+'{WORKER_THREADS}')}\n",
         f"      WORKER_DISK_LIMIT_GB: {json.dumps(disk if profile == 'manual' else '$'+'{WORKER_DISK_BUDGET_GB}')}\n",
         "      WORKER_REASONING: 'on'\n",
-        f"      WORKER_MAX_LOADED_MODELS: {json.dumps(settings.get('max_loaded_models','1'))}\n",
+        f"      WORKER_MAX_LOADED_MODELS: {json.dumps(settings.get('max_loaded_models','auto'))}\n",
     ]
+    if settings.get("max_loaded_models") == "1":
+        parts.append('      WORKER_MAX_LOADED_MODELS_PINNED: "true"\n')
     if local:
         # Exactly the internal gateway and *public CA* of the isolated
         # home-test stack. No production routing or CA private key is mounted.

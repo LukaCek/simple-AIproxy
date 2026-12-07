@@ -21,6 +21,9 @@ import compute_worker_storage as storage
 
 
 def isolated_worker(tmp_path, monkeypatch, content=b"small deterministic model"):
+    if "WORKER_MAX_LOADED_MODELS" not in os.environ:
+        monkeypatch.setenv("WORKER_MAX_LOADED_MODELS", "1")
+        monkeypatch.setenv("WORKER_MAX_LOADED_MODELS_PINNED", "true")
     models = tmp_path / "models"
     data = tmp_path / "data"
     models.mkdir()
@@ -995,4 +998,63 @@ def test_cross_model_prefetch_requires_negotiated_ready_model(tmp_path,monkeypat
             assert worker._prefetch_next is None
         finally:
             await worker._stop_prefetch()
+    asyncio.run(run())
+
+@pytest.mark.parametrize(("setting", "pinned", "expected"), [
+    (None, None, 4), ("auto", None, 4), ("1", None, 4),
+    ("1", "true", 1), ("2", None, 2), ("3", None, 3), ("4", None, 4),
+])
+def test_worker_residency_default_and_legacy_migration(tmp_path, monkeypatch, setting, pinned, expected):
+    isolated_worker(tmp_path, monkeypatch)
+    if setting is None:
+        monkeypatch.delenv("WORKER_MAX_LOADED_MODELS", raising=False)
+    else:
+        monkeypatch.setenv("WORKER_MAX_LOADED_MODELS", setting)
+    if pinned is None:
+        monkeypatch.delenv("WORKER_MAX_LOADED_MODELS_PINNED", raising=False)
+    else:
+        monkeypatch.setenv("WORKER_MAX_LOADED_MODELS_PINNED", pinned)
+    worker = agent.Worker()
+    assert worker.max_loaded_models == expected
+    assert (worker._runtime is not None) == (expected > 1)
+
+
+def test_smart_preload_worker_checks_local_file_and_never_downloads(tmp_path, monkeypatch):
+    import hashlib
+
+    monkeypatch.setenv("WORKER_MAX_LOADED_MODELS", "auto")
+    worker = isolated_worker(tmp_path, monkeypatch)
+    mid = "test-model"
+    worker._runtime_negotiated = True
+    worker.policy = {mid}
+    worker.capabilities[mid] = {"status": "supported"}
+    path = tmp_path / "installed.gguf"
+    path.write_bytes(b"verified sample")
+    agent.CATALOG[mid].update(ctx=4096, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    monkeypatch.setattr(agent, "model_file", lambda _: path)
+    calls, messages = [], []
+
+    async def load(model, file, *, speculative):
+        calls.append((model, file, speculative))
+
+    async def send(_, message):
+        messages.append(message)
+
+    async def no_install(*_):
+        pytest.fail("Speculation cannot download a model")
+
+    monkeypatch.setattr(worker, "_load_multi", load)
+    monkeypatch.setattr(worker, "send", send)
+    monkeypatch.setattr(worker, "ensure_installed", no_install)
+    message = {"id": "test", "model": mid, "action": "smart_preload", "timeout_seconds": 4}
+
+    async def run():
+        await worker.command(object(), message)
+        assert calls == [(mid, path, True)]
+        assert any(msg["type"] == "result" for msg in messages)
+        path.write_bytes(b"changed")
+        await worker.command(object(), message)
+        assert len(calls) == 1
+        assert messages[-1]["type"] == "error"
+
     asyncio.run(run())

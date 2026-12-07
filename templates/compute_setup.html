@@ -33,9 +33,9 @@
       </label>
       <label class="text-sm font-medium md:col-span-2">Maximum loaded models
         <select id="max-loaded-models" class="mt-1 block w-full rounded-lg border p-2">
-          <option value="1" selected>1 (legacy, safest)</option>
+          <option value="1">1 (strict limit)</option>
           <option value="2">2</option><option value="3">3</option><option value="4">4</option>
-          <option value="auto">Auto (up to 4, RAM permitting)</option>
+          <option value="auto" selected>Auto (up to 4, RAM permitting)</option>
         </select>
         <span class="text-xs text-slate-500">One inference at a time; RAM limits and safety headroom still apply.</span>
       </label>

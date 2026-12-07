@@ -11,6 +11,7 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import time
 
 import httpx
 from huggingface_hub import hf_hub_url
@@ -199,7 +200,7 @@ def install_model(models: Path, mid: str, limit: int, last_used: dict,
     return evicted
 
 
-def verify_model(path: Path, expected_sha: str) -> None:
+def verify_model(path: Path, expected_sha: str, *, deadline: float | None = None) -> None:
     """Hash on first use, then trust only an unchanged file within this process.
 
     Never persist the cache across worker restarts. Symlinks are always hashed
@@ -214,6 +215,8 @@ def verify_model(path: Path, expected_sha: str) -> None:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         while block := stream.read(4 * MIB):
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Model verification deadline exceeded")
             digest.update(block)
     if _file_fingerprint(path) != before:
         raise RuntimeError("Model changed during SHA256 verification")

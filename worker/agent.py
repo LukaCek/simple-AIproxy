@@ -301,10 +301,12 @@ class Worker:
         self.active = None
         self.last_load_seconds = None
         self.backend_log_task = None
-        self.runtime_setting = os.getenv("WORKER_MAX_LOADED_MODELS","1")
+        self.runtime_setting = os.getenv("WORKER_MAX_LOADED_MODELS", "auto")
+        if self.runtime_setting == "1" and os.getenv("WORKER_MAX_LOADED_MODELS_PINNED") != "true":
+            self.runtime_setting = "auto"  # Old generated Compose stored the default as a literal 1.
         self.max_loaded_models = parse_limit(self.runtime_setting)
-        # Keep the existing single-model implementation as the default and
-        # rollback path. Both modes retain the same inference/maintenance lock.
+        # Keep the single-model implementation as an explicit rollback path.
+        # Both modes retain the same inference/maintenance lock.
         self._runtime = (RuntimeManager(self.max_loaded_models,PORT,memory_limit,
                          memory_available,cgroup_memory_used,memory_safety_margin)
                          if self.max_loaded_models > 1 else None)
@@ -1100,7 +1102,7 @@ class Worker:
             self.backend_log_task = None
         self.process, self.active = None, None
 
-    async def _load_multi(self,mid,path):
+    async def _load_multi(self,mid,path,*,speculative=False):
         fingerprint=self._runtime_fingerprint(mid)
         if fingerprint is None:
             raise RuntimeError("Model not approved")
@@ -1138,7 +1140,7 @@ class Worker:
         protected={self._prefetch_next["model"]} if self._prefetch_next else set()
         try:
             await self._runtime.load(mid,fingerprint,size,required,exclusive,spawn,health,
-                                     self._capture_backend_errors,protected)
+                                     self._capture_backend_errors,protected,evict=not speculative)
         finally:
             self._sync_runtime(mid)
             self._publish_snapshot()
@@ -1219,6 +1221,22 @@ class Worker:
                                                 "Restore after test: " + str(exc))
                     if result["status"] != "supported":
                         raise RuntimeError(result.get("reason") or "Model failed CPU self-test")
+                elif action == "smart_preload":
+                    if (not self._runtime_negotiated or self._runtime is None
+                            or self.policy is None or mid not in self.policy
+                            or CATALOG[mid]["ctx"] > 4096
+                            or self.capabilities.get(mid, {}).get("status") != "supported"):
+                        raise RuntimeError("Model not eligible for smart preload")
+                    path = model_file(mid)
+                    if not path.is_file():
+                        raise RuntimeError("Smart preload requires an installed model")
+                    seconds = msg.get("timeout_seconds")
+                    if type(seconds) is not int or not 1 <= seconds <= 15:
+                        raise RuntimeError("Invalid smart preload deadline")
+                    async with asyncio.timeout(seconds):
+                        await asyncio.to_thread(verify_model, path, CATALOG[mid]["sha256"],
+                                                deadline=time.monotonic() + seconds)
+                        await self._load_multi(mid,path,speculative=True)
                 elif action == "load":
                     # Never evict the currently working models to download a
                     # GGUF that cannot fit the configured container RAM cap.
@@ -1520,7 +1538,7 @@ class Worker:
                     await self.send(ws, {"type": "auth", **identity, "protocol": 1,
                                          "catalog_protocol": 1, "update_protocol": 1,
                                          "prefetch_protocol": 1,
-                                         **({"runtime_protocol":1} if self._runtime is not None else {}),
+                                         **({"runtime_protocol":1, "smart_preload_protocol":1} if self._runtime is not None else {}),
                                          "build_revision": os.getenv("WORKER_BUILD_REVISION", "")})
                     msg = json.loads(await asyncio.wait_for(ws.recv(), 20))
                     if msg.get("type") != "auth_ok":

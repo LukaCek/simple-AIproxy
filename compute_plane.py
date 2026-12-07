@@ -64,6 +64,9 @@ _queue_counts = Counter()
 _MAX_QUEUE = 256
 _installed = False
 _release_watch_task: asyncio.Task | None = None
+_smart_preload_task: asyncio.Task | None = None
+_smart_preload_demand: dict[str, float] = {}
+_smart_preload_attempts: dict[str, float] = {}
 _latest_worker_release = ""
 _release_last_checked = 0
 
@@ -767,6 +770,7 @@ class NodeConnection:
     update_capable: bool = False
     prefetch_capable: bool = False
     runtime_capable: bool = False
+    smart_preload_capable: bool = False
     resident_models: frozenset[str] = field(default_factory=frozenset)
     build_revision: str = ""
     last_update_notice: str = ""
@@ -845,11 +849,12 @@ async def _activate_connection(conn: "NodeConnection") -> None:
         task.add_done_callback(_retiring_connections.discard)
 
 
-async def _dispatch(node_id: str, message: dict[str, Any], *, timeout: float = 900.0):
+async def _dispatch(node_id: str, message: dict[str, Any], *, timeout: float = 900.0, idle_only=False):
     # Admin install/load/test commands use the same exclusive slot. They
     # never take a prefetch lease or race an already-reserved inference.
     _,token,conn,_,_=await _reserve_pool(
-        [{"node_id":node_id,"model":message.get("model")}],allow_prefetch=False)
+        [{"node_id":node_id,"model":message.get("model")}],
+        timeout=0 if idle_only else None, allow_prefetch=False)
     request_id = uuid.uuid4().hex
     queue: asyncio.Queue = asyncio.Queue(maxsize=64)
     conn.pending[request_id] = queue
@@ -1361,6 +1366,8 @@ async def forward(endpoint: dict[str, Any], payload: dict[str, Any], *,
         if denied_private:
             raise HTTPException(403,"This compute node is not trusted for private requests")
         raise HTTPException(403,"No eligible compute worker (revoked, removed or unavailable)")
+    if endpoint["model"] in CATALOG:
+        _smart_preload_demand[endpoint["model"]] = time.monotonic()
     endpoint,token,conn,prefetched,deadline=await _reserve_pool(
         pool, timeout=queue_timeout, disconnected=disconnected, allow_prefetch=allow_prefetch)
     node_id=endpoint["node_id"]
@@ -1648,6 +1655,8 @@ async def compute_ws(ws: WebSocket):
                                                                data["build_revision"])
                                               else ""))
         conn.runtime_capable=conn.runtime_capable and conn.prefetch_capable
+        conn.smart_preload_capable=(conn.runtime_capable and
+            type(data.get("smart_preload_protocol")) is int and data["smart_preload_protocol"] == 1)
         await _activate_connection(conn)
         await conn.send({"type":"auth_ok","protocol":1,
                          **({"prefetch_protocol":1} if conn.prefetch_capable else {}),
@@ -2150,6 +2159,107 @@ async def admin_page(request: Request):
     )
 
 
+async def _smart_preload_once():
+    """Warm at most one useful model, without competing with an existing user queue."""
+    now = time.monotonic()
+    work_seconds = min(15, int(_wait_timeout() / 4))
+    if work_seconds < 4:
+        return
+    with _reservation_lock:
+        if _queue_waiters:
+            return
+    policy = _model_policy()
+    approved = set(policy["models"])
+    for model in list(_smart_preload_demand):
+        if model not in approved or now - _smart_preload_demand[model] > 1800:
+            _smart_preload_demand.pop(model, None)
+    for model in list(_smart_preload_attempts):
+        if now - _smart_preload_attempts[model] > 300:
+            _smart_preload_attempts.pop(model, None)
+    rows = []
+    any_ready = False
+    for node_id, conn in list(_connections.items()):
+        if conn.closed or now - conn.last_telemetry_at > 30:
+            continue
+        row = _record(node_id)
+        if not row or row["revoked"] or not row["allow_private"]:
+            continue
+        public = _public_node(row)
+        models = public["models"]
+        residents = [r["model"] for r in models["loaded_models"] if r["ready"]]
+        any_ready |= bool(residents or models.get("ready"))
+        rows.append((node_id, conn, models, public["hardware"], residents))
+    globally_warm = {mid for _, _, _, _, residents in rows for mid in residents}
+    targets = sorted(_smart_preload_demand, key=_smart_preload_demand.get, reverse=True)
+    if not any_ready:
+        # Cold startup fallback: the smallest approved model with proven
+        # installation/capability minimizes unrequested CPU and RAM work.
+        targets += sorted((m for m in approved if m in CATALOG and m not in targets),
+                          key=lambda m: CATALOG[m]["size"])
+    for mid in targets:
+        if (mid not in approved or mid not in CATALOG or mid in globally_warm
+                or mid in _smart_preload_attempts or CATALOG[mid]["ctx"] > 4096):
+            continue
+        for node_id, conn, models, hw, residents in rows:
+            estimate = (models["capabilities"].get(mid, {}).get("benchmark", {})
+                        .get("load_seconds"))
+            spare_warm = {m for other_id, _, state, _, warm in rows
+                          if other_id != node_id and not state.get("busy")
+                          and not state.get("running_tasks")
+                          and other_id not in _reservations and other_id not in _prefetch_reservations
+                          for m in warm}
+            if (not conn.smart_preload_capable or models.get("busy")
+                    or not estimate or estimate > work_seconds / 2
+                    or not set(residents).issubset(spare_warm)
+                    or models.get("running_tasks") or models["max_loaded_models"] <= 1
+                    or len(residents) >= models["max_loaded_models"]
+                    or mid not in models["installed"]
+                    or models["capabilities"].get(mid, {}).get("status") != "supported"
+                    or mid not in _node_policy(node_id, policy)["models"]
+                    or hw.get("memory_available_bytes", 0) <= CATALOG[mid]["size"]):
+                continue
+            with _reservation_lock:
+                if _queue_waiters:
+                    return
+                if node_id in _reservations or node_id in _prefetch_reservations:
+                    continue
+            # _dispatch reserves immediately, so no work can jump an already
+            # queued real request. A new demand arriving during warmup may wait.
+            _smart_preload_attempts[mid] = now
+            try:
+                await _dispatch(node_id, {"type": "command", "action": "smart_preload",
+                                          "model": mid, "timeout_seconds": work_seconds},
+                                timeout=work_seconds + 10, idle_only=True)
+            except Exception:
+                logging.getLogger(__name__).debug("Compute smart preload skipped or failed")
+            return
+
+
+async def _smart_preload_loop():
+    while True:
+        await asyncio.sleep(30)
+        try:
+            await _smart_preload_once()
+        except Exception:
+            logging.getLogger(__name__).exception("Compute smart preload check failed")
+
+
+async def _start_smart_preload():
+    global _smart_preload_task
+    if os.getenv("AIPROXY_COMPUTE_SMART_PRELOAD", "1") != "1":
+        return
+    if _smart_preload_task is None or _smart_preload_task.done():
+        _smart_preload_task = asyncio.create_task(_smart_preload_loop())
+
+
+async def _stop_smart_preload():
+    global _smart_preload_task
+    if _smart_preload_task is not None:
+        _smart_preload_task.cancel()
+        await asyncio.gather(_smart_preload_task, return_exceptions=True)
+        _smart_preload_task = None
+
+
 def install(app):
     global _installed
     if not _installed:
@@ -2157,4 +2267,6 @@ def install(app):
         app.include_router(router)
         app.router.on_startup.append(_start_worker_release_watch)
         app.router.on_shutdown.append(_stop_worker_release_watch)
+        app.router.on_startup.append(_start_smart_preload)
+        app.router.on_shutdown.append(_stop_smart_preload)
         _installed = True

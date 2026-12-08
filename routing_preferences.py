@@ -203,6 +203,6 @@ class QueueBudget:
         now = time.monotonic()
         if self.deadline is None:
             self.deadline = now + self.limit
-        remaining = max(0.0, self.deadline - now)
+        remaining = min(float(self.limit), max(0.0, self.deadline - now))
         return {"queue_timeout": remaining,
                 "allow_prefetch": self.preference.prefetch and remaining > 0}

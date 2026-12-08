@@ -58,6 +58,22 @@ _reservations: dict[str, str] = {}
 # The proxy owns every reservation. At most one extra lease is granted to
 # a negotiated worker, and only after its current request reports started.
 _prefetch_reservations: dict[str, str] = {}
+# New protocol leases are separate from legacy and maintenance reservations.
+_parallel_reservations: dict[str, dict[str, str]] = {}
+_parallel_pending: dict[str, tuple[str, str]] = {}
+
+
+def _node_reserved(node):
+    return (node in _reservations or node in _prefetch_reservations
+            or bool(_parallel_reservations.get(node)) or node in _parallel_pending)
+
+
+def _parallel_ready(conn, model, now):
+    return (getattr(conn, "concurrency_capable", False)
+            and conn.parallel_slots > 1
+            and now - conn.last_telemetry_at <= 30
+            and model in conn.resident_models)
+
 _started_reservations: dict[str, tuple[Any, str]] = {}
 _queue_waiters: OrderedDict[str, tuple[frozenset[str], float, float]] = OrderedDict()
 _queue_counts = Counter()
@@ -195,7 +211,7 @@ def candidate_pool(endpoints, index):
     return pool
 
 
-async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_prefetch=True):
+async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_prefetch=True, inference=False):
     """One bounded FIFO across compatible pools; prefer idle over prefetch.
 
     No worker payloads are copied to the scheduler. Waiters hold only node IDs
@@ -234,27 +250,51 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_pr
                         earlier.update(eligible)
                 online = [(e,_connections.get(e["node_id"])) for e in candidates]
                 online = [(e,c) for e,c in online if c is not None and not c.closed]
-                for prefetch in ((False,True) if allow_prefetch else (False,)):
+                # Preserve idle-first behavior, then use a warm distinct
+                # parallel slot, then one worker-wide prefetch.
+                for phase in (("idle", "parallel", "prefetch") if allow_prefetch
+                              else ("idle", "parallel")):
+                    prefetch = phase == "prefetch"
                     for e,conn in online:
                         node=e["node_id"]
                         if node in earlier:
                             continue
                         current=_reservations.get(node)
-                        if not prefetch:
-                            if current is not None or node in _prefetch_reservations:
+                        active=_parallel_reservations.get(node, {})
+                        model=e.get("model")
+                        warm=inference and _parallel_ready(conn,model,now)
+                        if phase == "idle":
+                            if _node_reserved(node):
                                 continue
-                            _reservations[node]=token
+                            if warm:
+                                _parallel_reservations[node]={token:model}
+                            else:
+                                _reservations[node]=token
+                        elif phase == "parallel":
+                            if (not warm or not active or current is not None
+                                    or node in _parallel_pending
+                                    or node in _prefetch_reservations
+                                    or len(active)>=conn.parallel_slots
+                                    or model in active.values()
+                                    or not all(_started_reservations.get(t,(None,))[0] is conn for t in active)):
+                                continue
+                            active[token]=model
+                        elif active:
+                            if (not warm or now>=deadline or node in _parallel_pending
+                                    or current is not None or node in _prefetch_reservations
+                                    or not all(_started_reservations.get(t,(None,))[0] is conn for t in active)):
+                                continue
+                            _parallel_pending[node]=(token,model)
                         else:
-                            # Cross-model prefetch requires fresh, session-local
-                            # residency evidence and explicit protocol negotiation.
+                            # Legacy one-active / one-pending protocol.
                             started=_started_reservations.get(current)
                             cross_ready=(conn.runtime_capable and
                                          now-conn.last_telemetry_at<=30 and
-                                         e.get("model") in conn.resident_models)
+                                         model in conn.resident_models)
                             if (not conn.prefetch_capable or now>=deadline or
-                                    node in _prefetch_reservations or started is None or
-                                    started[0] is not conn or
-                                    (started[1]!=e.get("model") and not cross_ready)):
+                                    node in _prefetch_reservations or node in _parallel_pending
+                                    or started is None or started[0] is not conn or
+                                    (started[1]!=model and not cross_ready)):
                                 continue
                             _prefetch_reservations[node]=token
                         _queue_counts["assigned"]+=1
@@ -280,6 +320,16 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_pr
 def _release(node_id: str, token: str) -> None:
     with _reservation_lock:
         _started_reservations.pop(token,None)
+        active=_parallel_reservations.get(node_id)
+        if active is not None and token in active:
+            active.pop(token)
+            if not active:
+                _parallel_reservations.pop(node_id,None)
+            return
+        pending=_parallel_pending.get(node_id)
+        if pending is not None and pending[0]==token:
+            _parallel_pending.pop(node_id,None)
+            return
         if _reservations.get(node_id) == token:
             following=_prefetch_reservations.pop(node_id,None)
             if following is None:
@@ -294,14 +344,15 @@ def queue_status():
     with _reservation_lock:
         now=time.monotonic()
         return {"mode":"global","waiting":len(_queue_waiters),"capacity":_MAX_QUEUE,
-                "wait_seconds":_wait_timeout(),"reserved":len(_reservations),
-                "prefetch_reserved":len(_prefetch_reservations),
+                "wait_seconds":_wait_timeout(),"reserved":len(_reservations)+sum(map(len,_parallel_reservations.values())),
+                "prefetch_reserved":len(_prefetch_reservations)+len(_parallel_pending),
                 "oldest_wait_seconds":round(max((now-t for _,_,t in _queue_waiters.values()),default=0),2),
                 "prefetch_capable_workers":sum(c.prefetch_capable and not c.closed for c in list(_connections.values())),
                 "counts":dict(_queue_counts),
-                "nodes":[{"node_id":node,"reserved":int(node in _reservations),
-                          "prefetch_reserved":int(node in _prefetch_reservations),
-                          "prefetch_capable":conn.prefetch_capable}
+                "nodes":[{"node_id":node,"reserved":int(node in _reservations)+len(_parallel_reservations.get(node,{})),
+                          "prefetch_reserved":int(node in _prefetch_reservations or node in _parallel_pending),
+                          "prefetch_capable":conn.prefetch_capable,
+                          "concurrent_slots":conn.parallel_slots if conn.concurrency_capable else 1}
                          for node,conn in list(_connections.items())[:250] if not conn.closed]}
 
 
@@ -771,6 +822,8 @@ class NodeConnection:
     prefetch_capable: bool = False
     runtime_capable: bool = False
     smart_preload_capable: bool = False
+    concurrency_capable: bool = False
+    parallel_slots: int = 1
     resident_models: frozenset[str] = field(default_factory=frozenset)
     build_revision: str = ""
     last_update_notice: str = ""
@@ -1029,6 +1082,11 @@ async def _stream(node_id: str, model: str, payload: dict[str, Any], *,
         attempt.begin()
         async with asyncio.timeout(15):
             message={"type":"run","id":request_id,"model":model,"payload":payload}
+            with _reservation_lock:
+                pending=_parallel_pending.get(node_id)
+                if (token in _parallel_reservations.get(node_id,{})
+                        or (pending is not None and pending[0]==token)):
+                    message["concurrent_run"]=True
             if prefetched:
                 message["queue_wait_ms"]=max(1,int((deadline-time.monotonic())*1000))
             await conn.send(message)
@@ -1058,6 +1116,10 @@ async def _stream(node_id: str, model: str, payload: dict[str, Any], *,
                 started=True
                 with _reservation_lock:
                     _started_reservations[token]=(conn,model)
+                    pending=_parallel_pending.get(node_id)
+                    if pending is not None and pending[0]==token:
+                        _parallel_pending.pop(node_id)
+                        _parallel_reservations.setdefault(node_id,{})[token]=model
                 continue
             if kind=="chunk":
                 if conn.prefetch_capable and not started:
@@ -1209,7 +1271,7 @@ def endpoints(model: str) -> list[dict[str, Any]]:
         public = _public_node(node)
         benchmark = public["models"].get("capabilities", {}).get(model_id, {}).get("benchmark", {})
         with _reservation_lock:
-            reserved = node["id"] in _reservations
+            reserved = _node_reserved(node["id"])
         result.append({
             "name": "compute-" + node["id"][:8], "api_mode": "compute_worker",
             "node_id": node["id"], "model": model_id,
@@ -1369,7 +1431,7 @@ async def forward(endpoint: dict[str, Any], payload: dict[str, Any], *,
     if endpoint["model"] in CATALOG:
         _smart_preload_demand[endpoint["model"]] = time.monotonic()
     endpoint,token,conn,prefetched,deadline=await _reserve_pool(
-        pool, timeout=queue_timeout, disconnected=disconnected, allow_prefetch=allow_prefetch)
+        pool, timeout=queue_timeout, disconnected=disconnected, allow_prefetch=allow_prefetch, inference=True)
     node_id=endpoint["node_id"]
     try:
         if on_selected is not None:
@@ -1657,10 +1719,15 @@ async def compute_ws(ws: WebSocket):
         conn.runtime_capable=conn.runtime_capable and conn.prefetch_capable
         conn.smart_preload_capable=(conn.runtime_capable and
             type(data.get("smart_preload_protocol")) is int and data["smart_preload_protocol"] == 1)
+        conn.concurrency_capable=(conn.runtime_capable
+            and os.getenv("AIPROXY_COMPUTE_CONCURRENT_ENABLED","0")=="1"
+            and type(data.get("concurrency_protocol")) is int
+            and data["concurrency_protocol"]==1)
         await _activate_connection(conn)
         await conn.send({"type":"auth_ok","protocol":1,
                          **({"prefetch_protocol":1} if conn.prefetch_capable else {}),
-                         **({"runtime_protocol":1} if conn.runtime_capable else {})})
+                         **({"runtime_protocol":1} if conn.runtime_capable else {}),
+                         **({"concurrency_protocol":1} if conn.concurrency_capable else {})})
         # A node's policy may differ from the globally approved model list.
         await _send_node_policy(conn)
         await _send_release_notice(conn)
@@ -1699,6 +1766,9 @@ async def compute_ws(ws: WebSocket):
                 if conn.runtime_capable:
                     maximum,residents,_=_safe_residency(models)
                     conn.resident_models=frozenset(r["model"] for r in residents) if maximum>1 else frozenset()
+                if conn.concurrency_capable:
+                    slots=models.get("concurrent_slots")
+                    conn.parallel_slots=min(slots,maximum) if type(slots) is int and 1<=slots<=4 else 1
                 try:
                     previous = json.loads(old["models_json"]) if old else {}
                 except (TypeError, ValueError):
@@ -1930,7 +2000,12 @@ async def remove_node_permanently(node_id: str) -> dict[str, Any]:
             db.execute("DELETE FROM ComputeEvents WHERE node_id=?", (node_id,))
             db.execute("DELETE FROM ComputeInferenceAttempts WHERE node_id=?", (node_id,))
         with _reservation_lock:
-            for token in (_reservations.pop(node_id,None),_prefetch_reservations.pop(node_id,None)):
+            pending=_parallel_pending.pop(node_id,None)
+            tokens=[_reservations.pop(node_id,None),_prefetch_reservations.pop(node_id,None),
+                    *list(_parallel_reservations.pop(node_id,{}))]
+            if pending is not None:
+                tokens.append(pending[0])
+            for token in tokens:
                 _started_reservations.pop(token,None)
         if conn:
             try:
@@ -2206,7 +2281,7 @@ async def _smart_preload_once():
             spare_warm = {m for other_id, _, state, _, warm in rows
                           if other_id != node_id and not state.get("busy")
                           and not state.get("running_tasks")
-                          and other_id not in _reservations and other_id not in _prefetch_reservations
+                          and not _node_reserved(other_id)
                           for m in warm}
             if (not conn.smart_preload_capable or models.get("busy")
                     or not estimate or estimate > work_seconds / 2
@@ -2221,7 +2296,7 @@ async def _smart_preload_once():
             with _reservation_lock:
                 if _queue_waiters:
                     return
-                if node_id in _reservations or node_id in _prefetch_reservations:
+                if _node_reserved(node_id):
                     continue
             # _dispatch reserves immediately, so no work can jump an already
             # queued real request. A new demand arriving during warmup may wait.

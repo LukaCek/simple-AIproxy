@@ -1478,7 +1478,9 @@ def test_v2_negotiates_without_environment_but_telemetry_alone_cannot_enable_par
 def test_concurrency_mode_is_persisted_admin_only(tmp_path,monkeypatch):
     import main_impl as core
     import compute_plane as plane
-    monkeypatch.setattr(core,"CONFIG_PATH",tmp_path/"proxy-config.yaml")
+    path_config=tmp_path/"proxy-config.yaml"
+    path_config.write_text("providers: []\ngroups: {}\n",encoding="utf-8")
+    monkeypatch.setattr(core,"CONFIG_PATH",path_config)
     with fixture_client(tmp_path,monkeypatch) as client:
         path="/admin/api/compute/concurrency"
         assert client.get(path).status_code==401

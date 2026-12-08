@@ -427,10 +427,11 @@ negotiated one-item worker prefetch, latency-aware scheduling, and the opt-in
 model placement and generate worker Compose + enrollment files at
 `/admin/compute-setup`.
 
-Routing preferences and multi-model runtime residency are opt-in. Existing
-routing groups retain legacy defaults; workers default to one loaded model and
-one active inference. Multi-model residency does not enable concurrent inference.
-Real-hardware multi-residency acceptance is a separate rollout gate.
+Routing preferences remain opt-in. Workers default to Auto residency (up to
+four models, subject to RAM admission) and one active inference. Smart Preload
+can warm eligible idle workers without displacing existing runtimes. Multi-model
+residency does not enable concurrent inference; concurrency is a separate
+experimental feature with its own acceptance gates.
 
 See the [compute development roadmap](docs/compute-roadmap.md),
 [compute scheduling and security](docs/COMPUTE_SCHEDULING.md),

@@ -928,11 +928,10 @@ def test_setup_runtime_residency_limit_is_opt_in_and_bounded():
             validate_setup({**VALID,"max_loaded_models":value})
 
 
-def test_concurrency_is_separate_opt_in_and_validated():
-    assert yaml.safe_load(compose_text(validate_setup(VALID)))["services"]["compute-worker"]["environment"]["WORKER_MAX_CONCURRENT_INFERENCE"]=="1"
-    for setting in (2,"auto","4"):
+def test_concurrency_needs_no_worker_configuration():
+    for setting in (1,2,"auto","4"):
         env=yaml.safe_load(compose_text(validate_setup({**VALID,"max_concurrent_inference":setting})))["services"]["compute-worker"]["environment"]
-        assert env["WORKER_MAX_CONCURRENT_INFERENCE"]==str(setting)
+        assert "WORKER_MAX_CONCURRENT_INFERENCE" not in env
     for setting in (True,0,"5",[]):
         with pytest.raises(ValueError):
             validate_setup({**VALID,"max_concurrent_inference":setting})

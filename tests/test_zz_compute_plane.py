@@ -1447,3 +1447,48 @@ def test_concurrent_distinct_models_and_shared_prefetch_over_ws(tmp_path,monkeyp
                 response=second.result(timeout=10)
                 assert response.status_code==200 and "SECOND" in response.text and "FIRST" not in response.text
             assert plane.queue_status()["reserved"]==0 and plane.queue_status()["prefetch_reserved"]==0
+
+
+def test_v2_negotiates_without_environment_but_telemetry_alone_cannot_enable_parallel(tmp_path,monkeypatch):
+    import time
+    import compute_plane as plane
+    monkeypatch.delenv("AIPROXY_COMPUTE_CONCURRENT_ENABLED",raising=False)
+    monkeypatch.setenv("AIPROXY_COMPUTE_MULTI_RUNTIME_ENABLED","1")
+    a,b="qwen35-0.8b-q4","qwen35-2b-q4"
+    with fixture_client(tmp_path,monkeypatch) as client:
+        identity=enroll_node(client)
+        with client.websocket_connect("/compute/ws") as ws:
+            ws.send_json({"type":"auth","protocol":1,"prefetch_protocol":1,
+                          "runtime_protocol":1,"concurrency_protocol":2,**identity})
+            assert ws.receive_json()["concurrency_protocol"]==2
+            ws.send_json({"type":"telemetry","hardware":{},
+                "models":{"active":a,"ready":True,"runtime_protocol":1,"max_loaded_models":2,
+                          "concurrent_max":2,"concurrent_slots":2,"concurrent_ready_models":[a,b],
+                          "calibrated_models":[a,b],
+                          "loaded_models":[{"model":a,"ready":True},{"model":b,"ready":True}]}})
+            for _ in range(100):
+                conn=plane._connections.get(identity["node_id"])
+                if conn and conn.parallel_slots==2:
+                    break
+                time.sleep(.02)
+            assert conn.parallel_slots==2
+            assert not plane._parallel_ready(conn,a,time.monotonic())
+            assert plane._effective_parallel_slots(conn,time.monotonic())==1
+
+def test_concurrency_mode_is_persisted_admin_only(tmp_path,monkeypatch):
+    import main_impl as core
+    import compute_plane as plane
+    path_config=tmp_path/"proxy-config.yaml"
+    path_config.write_text("providers: []\ngroups: {}\n",encoding="utf-8")
+    monkeypatch.setattr(core,"CONFIG_PATH",path_config)
+    with fixture_client(tmp_path,monkeypatch) as client:
+        path="/admin/api/compute/concurrency"
+        assert client.get(path).status_code==401
+        assert client.get(path,auth=ADMIN).json()=={"mode":"auto"}
+        assert client.post(path,auth=ADMIN,json={"mode":"off"}).status_code==403
+        headers={"X-SimpleAI-Admin-Action":"1"}
+        assert client.post(path,auth=ADMIN,headers=headers,json={"mode":"invalid"}).status_code==400
+        assert client.post(path,auth=ADMIN,headers=headers,json={"mode":"off"}).json()=={"mode":"off"}
+        assert core.load_config()["compute_concurrency_mode"]=="off"
+        assert plane.concurrency_mode()=="off"
+        assert client.post(path,auth=ADMIN,headers=headers,json={"mode":"auto"}).json()=={"mode":"auto"}

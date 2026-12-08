@@ -24,6 +24,7 @@ from compute_worker_snapshot import (STATUS_FILE, write_snapshot, cgroup_cpu_usa
                                      active_slot_counter, token_rate)
 from compute_worker_storage import (disk_limit_bytes, used_bytes, install_model, remove_model, verify_model, target_path, prune_to_limit)
 from worker.runtime_manager import RuntimeManager, parse_limit
+from worker.inference_slots import Run, SlotManager, concurrency_limit
 
 DATA = Path(os.getenv("WORKER_DATA_DIR", "/data"))
 MODELS = Path(os.getenv("WORKER_MODEL_DIR", "/models"))
@@ -311,6 +312,23 @@ class Worker:
                          memory_available,cgroup_memory_used,memory_safety_margin)
                          if self.max_loaded_models > 1 else None)
         self._runtime_negotiated = False
+        # The default stays one. Explicit Auto is conservative until real
+        # hardware benchmarks are available. Each process gets a fixed share
+        # of the total CPU thread budget, including prompt/batch threads.
+        cpu = cpu_count()
+        requested = os.getenv("WORKER_MAX_CONCURRENT_INFERENCE","1")
+        desired = (min(4,max(1,cpu//2)) if requested == "auto"
+                   else concurrency_limit(requested,cpu,1))
+        configured = max(1,min(int(os.getenv("WORKER_THREADS","4")),cpu))
+        self._inference_threads = min(configured,max(1,cpu//desired)) if self._runtime is not None else configured
+        self._parallel_max = (concurrency_limit(desired,cpu,self._inference_threads)
+                              if self._runtime is not None else 1)
+        self._slots = None
+        self._slot_lock = asyncio.Lock()
+        self._parallel_session = None
+        self._parallel_payloads = {}
+        self._parallel_finishing = set()
+        self._parallel_broken = False
         self._reconcile_pending = False
         self.lock = asyncio.Lock()
         self.write_lock = asyncio.Lock()
@@ -463,6 +481,8 @@ class Worker:
                     "installed": state["installed"], "active": state["active"],
                     "ready": state["ready"], "busy": state["busy"],
                     "running_tasks": state["running_tasks"],
+                    "prefetch_pending": state["prefetch_pending"],
+                    **{k:state[k] for k in ("concurrent_max","concurrent_slots","concurrent_active","concurrent_active_models") if k in state},
                     "disk_used_bytes": state["disk_used_bytes"],
                     "disk_limit_bytes": state["disk_limit_bytes"],
                     "policy_revision": state["policy_revision"],
@@ -700,15 +720,24 @@ class Worker:
         status = {"installed": [k for k in CATALOG if model_file(k).exists()],
                 "active": self.active if ready else None, "ready": ready,
                 "capabilities": self.capabilities,
-                "busy": self.lock.locked() or bool(self.tasks) or self._prefetch_active is not None,
-                "running_tasks": 1 if self.lock.locked() else 0,
+                "busy": self.lock.locked() or bool(self.tasks) or self._prefetch_active is not None or self._parallel_busy(),
+                "running_tasks": max(int(self.lock.locked()),len(self._slots.active) if self._slots else 0),
                 "prefetch_protocol": 1 if self._prefetch_enabled else 0,
-                "prefetch_pending": int(self._prefetch_next is not None),
+                "prefetch_pending": int(self._prefetch_next is not None or
+                                        (self._slots is not None and self._slots.pending is not None)),
                 "disk_used_bytes": self._cached_usage(),
                 "disk_limit_bytes": DISK_LIMIT_BYTES,
                 "policy_revision": self.policy_revision,
                 **self._runtime_status(),
                 "network": self._network_status()}
+        if self._slots is not None:
+            headroom=self._parallel_headroom()
+            status["concurrent_slots"]=(self._slots.maximum if headroom is not None
+                and headroom >= 2*self._parallel_extra_bytes() and not self._parallel_broken else 1)
+            status["concurrent_max"]=self._slots.maximum
+            status["concurrent_active"]=len(self._slots.active)
+            status["concurrent_ready_models"]=sorted(self._parallel_ready_models())
+            status["concurrent_active_models"]=sorted(r.model for r in self._slots.active.values())
         host_updater = read_host_updater_status()
         if host_updater is not None:
             status["host_updater"] = host_updater
@@ -743,6 +772,7 @@ class Worker:
         while True:
             await self.send(ws, {"type": "telemetry", "hardware": hardware(), "models": self.status()})
             if (self.policy is not None and not self.tasks and self._prefetch_active is None
+                    and not self._parallel_busy()
                     and (self.reconcile_task is None or self.reconcile_task.done())):
                 if self._reconcile_pending or any(should_test_model(self.capabilities.get(mid)) for mid in self.policy):
                     self.reconcile_task = asyncio.create_task(self.reconcile(ws))
@@ -863,6 +893,8 @@ class Worker:
                      else {self.active} if self.active else set())
         if self._prefetch_next:
             protected.add(self._prefetch_next["model"])
+        if self._slots is not None:
+            protected.update(self._slots.protected_models)
         # A to_thread download cannot be cancelled by cancelling its await.
         # Wait for the bounded disk operation before releasing the worker lock.
         if self._runtime is not None:
@@ -946,7 +978,7 @@ class Worker:
         self.force_retest = (not catalog_changed and previous == selected
                              and old_version not in (0, version))
         if self.reconcile_task is None or self.reconcile_task.done():
-            if self._runtime is not None and (self.tasks or self._prefetch_active is not None):
+            if self._runtime is not None and (self.tasks or self._prefetch_active is not None or self._parallel_busy()):
                 self._reconcile_pending=True
             else:
                 self.reconcile_task = asyncio.create_task(self.reconcile(ws))
@@ -1003,7 +1035,7 @@ class Worker:
             generation = self.policy_generation
             if self._runtime is not None:
                 async with self.lock:
-                    if self.tasks or self._prefetch_active is not None:
+                    if self.tasks or self._prefetch_active is not None or self._parallel_busy():
                         self._reconcile_pending=True
                         return
                     if version != self.policy_revision or generation != self.policy_generation:
@@ -1022,7 +1054,7 @@ class Worker:
                 if not should_test_model(previous, force=retest):
                     continue
                 async with self.lock:
-                    if self._runtime is not None and (self.tasks or self._prefetch_active is not None):
+                    if self._runtime is not None and (self.tasks or self._prefetch_active is not None or self._parallel_busy()):
                         self._reconcile_pending=True
                         self.force_retest=retest
                         return
@@ -1035,7 +1067,7 @@ class Worker:
                              None)
             try:
                 async with self.lock:
-                    if self._runtime is not None and (self.tasks or self._prefetch_active is not None):
+                    if self._runtime is not None and (self.tasks or self._prefetch_active is not None or self._parallel_busy()):
                         self._reconcile_pending=True
                         return
                     if version != self.policy_revision or generation != self.policy_generation:
@@ -1118,7 +1150,8 @@ class Worker:
             return await asyncio.create_subprocess_exec(
                 "/usr/local/bin/llama-server","-m",str(path),"--alias",mid,
                 "--host","127.0.0.1","--port",str(port),
-                "-t",str(min(int(os.getenv("WORKER_THREADS","4")),cpu_count())),
+                "-t",str(self._inference_threads),
+                *(["-tb",str(self._inference_threads)] if self._parallel_max>1 else []),
                 "-c",str(CATALOG[mid]["ctx"]),"-np","1","-ngl","0",
                 "--no-webui","--no-mmproj","--jinja","--reasoning",REASONING_MODE,
                 stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.PIPE)
@@ -1138,6 +1171,8 @@ class Worker:
             raise RuntimeError("llama-server did not become ready")
 
         protected={self._prefetch_next["model"]} if self._prefetch_next else set()
+        if self._slots is not None:
+            protected.update(self._slots.protected_models)
         try:
             await self._runtime.load(mid,fingerprint,size,required,exclusive,spawn,health,
                                      self._capture_backend_errors,protected,evict=not speculative)
@@ -1338,7 +1373,7 @@ class Worker:
             # the next 15-second heartbeat before the scheduler scores us.
             await self.telemetry(ws)
 
-    async def _inference_stream(self, ws, cid, mid, payload):
+    async def _inference_stream(self, ws, cid, mid, payload, *, send_end=True):
             async with httpx.AsyncClient(timeout=httpx.Timeout(3600, connect=10)) as client:
                 async with client.stream(
                     "POST", f"http://127.0.0.1:{self._backend_port(mid)}/v1/chat/completions", json=payload
@@ -1354,9 +1389,177 @@ class Worker:
                             piece = part[offset:offset + 32768]
                             await self.send(ws, {"type": "chunk", "id": cid,
                                                  "body": base64.b64encode(piece).decode()})
-            if self._prefetch_enabled:
-                self._prefetch_terminal=True
-            await self.send(ws, {"type": "end", "id": cid, "status": 200})
+            if send_end:
+                if self._prefetch_enabled:
+                    self._prefetch_terminal=True
+                await self.send(ws, {"type": "end", "id": cid, "status": 200})
+
+    def _parallel_busy(self):
+        return bool(self._slots and (self._slots.active or self._slots.pending is not None))
+
+    @staticmethod
+    def _parallel_extra_bytes():
+        # Additional conservative buffer above the full resident model
+        # estimate. This is a gate, not a measured per-context peak.
+        return 512 * 1024**2
+
+    def _parallel_headroom(self):
+        if self._runtime is None or cgroup_memory_used() is None:
+            return None
+        residents=list(self._runtime.entries.values())
+        margin=max(memory_safety_margin(),memory_limit()//10)
+        return max(0,min(memory_limit()-sum(r.reserved_bytes for r in residents),
+                         memory_available()-sum(r.file_bytes for r in residents))-margin)
+
+    def _parallel_ready_models(self):
+        return {mid for mid in CATALOG if CATALOG[mid]["ctx"]<=4096
+                and (self.policy is None or mid in self.policy)
+                and self._model_ready(mid)}
+
+    async def _parallel_admit(self,ws,cmd):
+        cid,mid=cmd.get("id"),cmd.get("model")
+        payload=cmd.get("payload")
+        async with self._slot_lock:
+            slots=self._slots
+            if (slots is None or self._parallel_session is not ws or self._parallel_broken
+                    or self.lock.locked() or self._prefetch_active is not None
+                    or any(t not in slots.active for t in self.tasks)):
+                await self.send(ws,{"type":"error","id":cid,"error":"Worker unavailable for concurrent inference"})
+                return
+            if not isinstance(cid,str) or not re.fullmatch(r"[a-f0-9]{32}",cid):
+                await self.send(ws,{"type":"error","id":cid,"error":"Invalid request ID"})
+                return
+            if cid in slots.seen or cid in self._prefetch_seen:
+                return
+            if (not isinstance(mid,str) or mid not in CATALOG or not isinstance(payload,dict)
+                    or len(json.dumps(payload))>256*1024):
+                await self.send(ws,{"type":"error","id":cid,"error":"Invalid inference"})
+                return
+            wait=cmd.get("queue_wait_ms")
+            if wait is not None and (type(wait) is not int or not 1<=wait<=600000):
+                await self.send(ws,{"type":"error","id":cid,"error":"Invalid queue deadline"})
+                return
+            now=time.monotonic()
+            run=Run(cid,mid,self._parallel_extra_bytes(),now+(wait/1000 if wait is not None else 15))
+            outcome=slots.offer(run,ready=self._parallel_ready_models(),
+                                ram_headroom=self._parallel_headroom(),now=now,
+                                allow_prefetch=wait is not None)
+            if outcome not in ("active","prefetch"):
+                await self.send(ws,{"type":"error","id":cid,"error":"Concurrent admission "+outcome})
+                return
+            self._parallel_payloads[cid]={**payload,"model":mid}
+            await self.send(ws,{"type":"accepted","id":cid,"queued":outcome=="prefetch"})
+            if outcome=="active":
+                await self._parallel_launch(ws,run)
+
+    async def _parallel_launch(self,ws,run):
+        # Called under the admission lock. Wait until the coroutine has
+        # entered its cancellation handler before the receiver accepts cancel.
+        entered=asyncio.Event()
+        payload=self._parallel_payloads.pop(run.id)
+        task=asyncio.create_task(self._parallel_run(ws,run,payload,entered))
+        self.tasks[run.id]=task
+        task.add_done_callback(lambda t:self._prefetch_driver_done(ws,t))
+        await entered.wait()
+
+    async def _parallel_run(self,ws,run,payload,entered):
+        cid,mid=run.id,run.model
+        slots=self._slots
+        terminal={"type":"end","id":cid,"status":200}
+        started=False
+        entered.set()
+        try:
+            if (slots.closed or self._parallel_session is not ws
+                    or time.monotonic()>=run.deadline or mid not in self._parallel_ready_models()):
+                raise RuntimeError("Concurrent runtime no longer ready")
+            runtime=self._runtime.get(mid,self._runtime_fingerprint(mid))
+            if runtime is None:
+                raise RuntimeError("Concurrent runtime disappeared")
+            runtime.last_used=time.monotonic()
+            runtime.hits+=1
+            self._runtime.hits+=1
+            self._sync_runtime(mid)
+            self.last_used[mid]=time.time()
+            self._save_state()
+            self._activity("generating",mid,"inference")
+            started=True
+            await self.send(ws,{"type":"started","id":cid})
+            await self._inference_stream(ws,cid,mid,payload,send_end=False)
+            self._diag("inference","inference_end",model=mid)
+        except asyncio.CancelledError:
+            terminal={"type":"cancelled","id":cid}
+        except Exception as exc:
+            self._diag("inference","inference_failed",level="error",model=mid)
+            terminal={"type":"error","id":cid,"error":str(exc)[:400]}
+        self._parallel_finishing.add(cid)
+        try:
+            if started and terminal["type"]!="end":
+                # Never acknowledge cancellation until that model's backend
+                # is stopped. Other model processes are not touched.
+                async with self.lock:
+                    await self.unload(mid)
+            async with self._slot_lock:
+                slots.release(cid)
+                self.tasks.pop(cid,None)
+                if self._parallel_session is ws and not slots.closed:
+                    await self.send(ws,terminal)
+                    await self._parallel_promote(ws)
+                    if not self._parallel_busy():
+                        self._activity("idle")
+                    await self.telemetry(ws)
+        except BaseException:
+            self._parallel_broken=True
+            slots.fence()
+            raise
+        finally:
+            self._parallel_finishing.discard(cid)
+
+    async def _parallel_promote(self,ws):
+        slots=self._slots
+        if slots is None or slots.pending is None:
+            return
+        status,run=slots.promote(ready=self._parallel_ready_models(),
+                                 ram_headroom=self._parallel_headroom(),now=time.monotonic())
+        if status=="active":
+            await self._parallel_launch(ws,run)
+        elif status=="rejected" or (status=="waiting" and not slots.active):
+            if run is None:
+                run=slots.cancel_pending(slots.pending.id)
+            self._parallel_payloads.pop(run.id,None)
+            await self.send(ws,{"type":"error","id":run.id,"error":"Concurrent prefetch unavailable"})
+
+    async def _parallel_cancel(self,ws,cid):
+        async with self._slot_lock:
+            slots=self._slots
+            if slots is None or cid not in slots.seen:
+                return False
+            if slots.cancel_pending(cid) is not None:
+                self._parallel_payloads.pop(cid,None)
+                await self.send(ws,{"type":"cancelled","id":cid})
+            elif cid in slots.active:
+                task=self.tasks.get(cid)
+                if task is not None and cid not in self._parallel_finishing and not task.cancelling():
+                    task.cancel()
+            else:
+                await self.send(ws,{"type":"cancelled","id":cid})
+            return True
+
+    async def _stop_parallel(self):
+        slots=self._slots
+        self._parallel_session=None
+        if slots is not None:
+            slots.fence()
+            # Include tasks already completing cleanup after a fence.
+            tasks=[(cid,task) for cid,task in self.tasks.items() if cid in slots.seen]
+            for cid,task in tasks:
+                if not task.done() and not task.cancelling() and cid not in self._parallel_finishing:
+                    task.cancel()
+            await asyncio.gather(*(task for _,task in tasks),return_exceptions=True)
+            for cid,_ in tasks:
+                self.tasks.pop(cid,None)
+        self._slots=None
+        self._parallel_payloads.clear()
+        self._parallel_finishing.clear()
 
     async def _accept_prefetch(self, ws, cmd):
         """One pending envelope, in-memory only, scoped to this WSS session."""
@@ -1364,10 +1567,12 @@ class Worker:
         if not re.fullmatch(r"[a-f0-9]{32}",cid):
             await self.send(ws,{"type":"error","id":cid,"error":"Invalid request ID"})
             return
+        if (self._slots is not None and cid in self._slots.seen):
+            return
         if cid in self._prefetch_seen or (self._prefetch_active and self._prefetch_active["id"]==cid) or (self._prefetch_next and self._prefetch_next["id"]==cid):
             return  # Do not execute duplicate IDs or terminate a live request.
-        if self._prefetch_session is not ws:
-            await self.send(ws,{"type":"error","id":cid,"error":"Session not ready"})
+        if self._prefetch_session is not ws or self._parallel_busy():
+            await self.send(ws,{"type":"error","id":cid,"error":"Session not ready or concurrent inference busy"})
             return
         mid=cmd.get("model")
         payload=cmd.get("payload")
@@ -1500,15 +1705,19 @@ class Worker:
             elif kind == "update_available":
                 queue_host_update_notice(cmd.get("revision"))
             elif kind == "cancel":
+                if await self._parallel_cancel(ws,cid):
+                    continue
                 if self._prefetch_enabled:
                     await self._cancel_prefetch(ws,cid)
                 task = self.tasks.get(cid)
                 if task and (not self._prefetch_enabled or self._prefetch_active is None or self._prefetch_active["id"]!=cid):
                     task.cancel()
+            elif kind == "run" and cid and cmd.get("concurrent_run") is True:
+                await self._parallel_admit(ws,cmd)
             elif kind == "run" and cid and self._prefetch_enabled:
                 await self._accept_prefetch(ws,cmd)
             elif kind in ("command", "run") and cid:
-                if len(self.tasks) >= 1 or self._prefetch_active is not None:
+                if len(self.tasks) >= 1 or self._prefetch_active is not None or self._parallel_busy():
                     await self.send(ws, {"type": "error", "id": cid,
                                          "error": "Worker busy"})
                     continue
@@ -1539,6 +1748,7 @@ class Worker:
                                          "catalog_protocol": 1, "update_protocol": 1,
                                          "prefetch_protocol": 1,
                                          **({"runtime_protocol":1, "smart_preload_protocol":1} if self._runtime is not None else {}),
+                                         **({"concurrency_protocol":1} if self._parallel_max>1 and not self._parallel_broken else {}),
                                          "build_revision": os.getenv("WORKER_BUILD_REVISION", "")})
                     msg = json.loads(await asyncio.wait_for(ws.recv(), 20))
                     if msg.get("type") != "auth_ok":
@@ -1547,6 +1757,11 @@ class Worker:
                     self._prefetch_session = ws if self._prefetch_enabled else None
                     self._runtime_negotiated = (self._runtime is not None and self._prefetch_enabled
                         and type(msg.get("runtime_protocol")) is int and msg["runtime_protocol"]==1)
+                    if (self._runtime_negotiated and self._parallel_max>1 and not self._parallel_broken
+                            and type(msg.get("concurrency_protocol")) is int and msg["concurrency_protocol"]==1):
+                        self._slots=SlotManager(self._parallel_max,cpu_budget=cpu_count(),
+                                                threads_per_run=self._inference_threads)
+                        self._parallel_session=ws
                     self.connected = True
                     self._wss = ws
                     self._connected_since = int(time.time())
@@ -1597,6 +1812,7 @@ class Worker:
                             await asyncio.gather(self.reconcile_task, return_exceptions=True)
                         self.reconcile_task = None
                         await self._stop_prefetch()
+                        await self._stop_parallel()
                         for task in self.tasks.values():
                             task.cancel()
                         await asyncio.gather(

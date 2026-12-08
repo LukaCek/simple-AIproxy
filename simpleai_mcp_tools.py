@@ -225,6 +225,12 @@ def _public_worker(node: dict) -> dict:
                    "loaded_models": models.get("loaded_models", []),
                    "max_loaded_models": models.get("max_loaded_models",1),
                    "runtime_counts": models.get("runtime_counts",{}),
+                   "running_tasks": models.get("running_tasks",0),
+                   "concurrent_max": models.get("concurrent_max",1),
+                   "concurrent_slots": models.get("concurrent_slots",1),
+                   "concurrent_active": models.get("concurrent_active",0),
+                   "concurrent_active_models": models.get("concurrent_active_models",[]),
+                   "prefetch_pending": models.get("prefetch_pending",0),
                    "busy": bool(models.get("busy")), "disk_limit_bytes": models.get("disk_limit_bytes"),
                    "disk_used_bytes": models.get("disk_used_bytes"),
                    "policy_revision": models.get("policy_revision")

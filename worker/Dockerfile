@@ -26,7 +26,7 @@ WORKDIR /app
 COPY worker/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 COPY compute_catalog.py compute_worker_diagnostics.py compute_worker_storage.py compute_worker_snapshot.py worker/agent.py worker/tui.py /app/
-COPY worker/runtime_manager.py /app/worker/runtime_manager.py
+COPY worker/runtime_manager.py worker/inference_slots.py /app/worker/
 RUN mkdir /data /models && chown -R 10001:10001 /data /models
 USER 10001:10001
 CMD ["python", "agent.py"]

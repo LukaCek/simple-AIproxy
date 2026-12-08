@@ -23,6 +23,7 @@ services:
       WORKER_THREADS: "4"
       WORKER_MAX_LOADED_MODELS: "${WORKER_MAX_LOADED_MODELS:-auto}"
       WORKER_MAX_LOADED_MODELS_PINNED: "${WORKER_MAX_LOADED_MODELS_PINNED:-false}"
+      WORKER_MAX_CONCURRENT_INFERENCE: "${WORKER_MAX_CONCURRENT_INFERENCE:-1}"
       WORKER_REASONING: "on"
       # Storage *application* quota in GiB (includes models and temporary .part
       # downloads, independent of the physical named-volume capacity).

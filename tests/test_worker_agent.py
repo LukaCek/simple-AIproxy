@@ -1058,3 +1058,75 @@ def test_smart_preload_worker_checks_local_file_and_never_downloads(tmp_path, mo
         assert messages[-1]["type"] == "error"
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure",[False,True])
+def test_parallel_worker_distinct_models_and_independent_cancellation(tmp_path, monkeypatch, failure):
+    from types import SimpleNamespace
+    from worker.inference_slots import SlotManager
+    worker=isolated_worker(tmp_path,monkeypatch)
+    catalog={m:{"ctx":4096} for m in ("a","b","c")}
+    monkeypatch.setattr(agent,"CATALOG",catalog)
+    worker.policy=list(catalog)
+    ready=set(catalog)
+    runtimes={m:SimpleNamespace(last_used=0,hits=0) for m in catalog}
+    worker._runtime=SimpleNamespace(get=lambda mid,*_:runtimes[mid],hits=0)
+    monkeypatch.setattr(worker,"_runtime_fingerprint",lambda mid:mid)
+    monkeypatch.setattr(worker,"_model_ready",lambda mid:mid in ready)
+    monkeypatch.setattr(worker,"_sync_runtime",lambda *_:None)
+    monkeypatch.setattr(worker,"_parallel_headroom",lambda:4*1024**3)
+    monkeypatch.setattr(worker,"_activity",lambda *a,**k:None)
+    monkeypatch.setattr(worker,"_diag",lambda *a,**k:None)
+    monkeypatch.setattr(worker,"_save_state",lambda:None)
+
+    async def run():
+        events={m:asyncio.Event() for m in catalog}
+        finish={m:asyncio.Event() for m in catalog}
+        unloaded=[]
+        messages=[]
+        class Socket:
+            async def close(self,**kwargs):
+                pass
+        ws=Socket()
+        worker._slots=SlotManager("2",cpu_budget=4,threads_per_run=2)
+        worker._parallel_session=ws
+        async def send(ws,msg):
+            messages.append(msg)
+        async def stream(ws,cid,mid,payload,**kwargs):
+            events[mid].set()
+            await finish[mid].wait()
+            if mid=="a" and failure:
+                raise RuntimeError("simulated backend failure")
+        async def unload(mid):
+            unloaded.append(mid)
+            ready.discard(mid)
+        async def telemetry(ws):
+            pass
+        monkeypatch.setattr(worker,"send",send)
+        monkeypatch.setattr(worker,"_inference_stream",stream)
+        monkeypatch.setattr(worker,"unload",unload)
+        monkeypatch.setattr(worker,"telemetry",telemetry)
+        a,b,c=("a"*32,"b"*32,"c"*32)
+        await worker._parallel_admit(ws,{"id":a,"model":"a","payload":{}})
+        await worker._parallel_admit(ws,{"id":b,"model":"b","payload":{}})
+        await asyncio.wait_for(events["a"].wait(),2)
+        await asyncio.wait_for(events["b"].wait(),2)
+        await worker._parallel_admit(ws,{"id":c,"model":"c","payload":{},"queue_wait_ms":10000})
+        assert worker._slots.pending.id==c
+        assert not events["c"].is_set()
+        if failure:
+            finish["a"].set()
+        else:
+            assert await worker._parallel_cancel(ws,a)
+        await asyncio.wait_for(events["c"].wait(),2)
+        assert unloaded==["a"]
+        assert set(worker._slots.active)=={b,c}
+        assert any(m["id"]==a and m["type"]==("error" if failure else "cancelled") for m in messages if "id" in m)
+        finish["b"].set()
+        finish["c"].set()
+        await asyncio.gather(*list(worker.tasks.values()))
+        assert not worker._parallel_busy()
+        assert {"type":"end","id":b,"status":200} in messages
+        assert {"type":"end","id":c,"status":200} in messages
+        await worker._stop_parallel()
+    asyncio.run(run())

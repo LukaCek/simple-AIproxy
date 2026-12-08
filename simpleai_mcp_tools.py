@@ -97,6 +97,8 @@ TOOLS = [
     spec("set_model_policy", "Enable chosen model IDs globally; triggers worker policy sync and tests.",
          {"models":{"type":"array","items":string("Approved model ID",maxlen=80),"maxItems":80},
           **CONFIRM},("models","confirm"),write=True),
+    spec("set_concurrency_mode","Enable measured automatic worker concurrency or stop admitting additional parallel runs; existing leases drain.",
+         {"mode":{"type":"string","enum":["auto","off"]},**CONFIRM},("mode","confirm"),write=True),
     spec("set_placement", "Choose automatic or manual worker placement.", 
          {"mode":{"type":"string","enum":["manual","auto"]},**CONFIRM},("mode","confirm"),write=True),
     spec("set_provider_models", "Safely update only the advertised model IDs of an existing provider; preserves API keys, OAuth data and backend URL.",
@@ -231,6 +233,7 @@ def _public_worker(node: dict) -> dict:
                    "concurrent_active": models.get("concurrent_active",0),
                    "concurrent_active_models": models.get("concurrent_active_models",[]),
                    "concurrency_calibration": models.get("concurrency_calibration"),
+                   "concurrency_state": models.get("concurrency_state"),
                    "prefetch_pending": models.get("prefetch_pending",0),
                    "busy": bool(models.get("busy")), "disk_limit_bytes": models.get("disk_limit_bytes"),
                    "disk_used_bytes": models.get("disk_used_bytes"),
@@ -599,6 +602,9 @@ async def execute(name: str, args: dict, app) -> dict:
     if name == "set_model_policy":
         _confirm(args)
         return {"policy":await compute.change_model_policy(_Body({"models":args["models"]}))}
+    if name == "set_concurrency_mode":
+        _confirm(args)
+        return await compute.update_concurrency(_Body({"mode":args["mode"]}))
     if name == "set_placement":
         _confirm(args)
         return await compute.update_placement(_Body({"mode":args["mode"]}))

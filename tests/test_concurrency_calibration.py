@@ -89,3 +89,64 @@ def test_proxy_requires_matching_session_calibration():
     assert not cp._parallel_ready(c,"a",now)
     c.worker_calibrated_models={"a","b"}
     assert not cp._parallel_ready(c,"a",now+101)
+
+
+def test_auto_calibration_scheduler_respects_idle_trust_and_proxy_off(monkeypatch):
+    import time
+    import compute_plane as cp
+    a,b="qwen35-0.8b-q4","qwen35-2b-q4"
+    pair=(a,b)
+    config={"compute_concurrency_mode":"auto"}
+    monkeypatch.setattr(cp.core,"config_data",config)
+    conn=cp.NodeConnection(ws=None,node_id="worker",concurrency_capable=True,auto_concurrency=True,
+                           parallel_slots=1,parallel_ready_models=frozenset(pair),
+                           connected_at=time.monotonic()-120)
+    monkeypatch.setattr(cp,"_connections",{"worker":conn})
+    for key in ("_queue_waiters","_reservations","_prefetch_reservations",
+                "_parallel_reservations","_parallel_pending","_calibration_attempts","_smart_preload_demand"):
+        monkeypatch.setattr(cp,key,{})
+    monkeypatch.setattr(cp,"_wait_timeout",lambda:60)
+    state={"revoked":False,"allow_private":False,
+           "models":{"busy":False,"running_tasks":0,"capabilities":{
+               m:{"status":"supported","benchmark":{"generation_tps":20}} for m in pair}},
+           "hardware":{"memory_limit_bytes":LIMIT}}
+    monkeypatch.setattr(cp,"_record",lambda _:state)
+    monkeypatch.setattr(cp,"_public_node",lambda row:row)
+    calls=[]
+    events=[]
+    async def dispatch(*args,**kwargs):
+        calls.append((args,kwargs))
+        r=report()
+        r["models"]=list(pair)
+        return {"calibration":r}
+    monkeypatch.setattr(cp,"_dispatch",dispatch)
+    monkeypatch.setattr(cp,"_event",lambda *a,**k:events.append((a,k)))
+    async def run():
+        await cp._auto_calibrate_once()
+        assert not calls
+        state["allow_private"]=True
+        config["compute_concurrency_mode"]="off"
+        await cp._auto_calibrate_once()
+        assert not calls
+        config["compute_concurrency_mode"]="auto"
+        cp._queue_waiters["customer"]=True
+        await cp._auto_calibrate_once()
+        assert not calls
+        cp._queue_waiters.clear()
+        cp._smart_preload_demand[a]=time.monotonic()
+        await cp._auto_calibrate_once()
+        assert not calls
+        cp._smart_preload_demand.clear()
+        await cp._auto_calibrate_once()
+        assert len(calls)==1 and events
+        assert conn.calibration["approved"]
+        assert calls[0][1]["idle_only"] is True
+        assert cp._effective_parallel_slots(conn,time.monotonic())==1
+        conn.worker_calibrated_models=set(pair)
+        conn.parallel_slots=2
+        assert cp._effective_parallel_slots(conn,time.monotonic())==2
+        config["compute_concurrency_mode"]="off"
+        assert cp._effective_parallel_slots(conn,time.monotonic())==1
+        await cp._auto_calibrate_once()
+        assert len(calls)==1
+    asyncio.run(run())

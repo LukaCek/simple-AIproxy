@@ -18,9 +18,9 @@ short probe runtime. It reserves the same exclusive maintenance slot. No model
 downloads or speculative eviction for calibration. A newly arriving request can
 wait briefly; the benchmark is bounded to 20s plus backend cleanup. If a probe
 is interrupted, stop the two isolated backends before releasing the reservation.
-On disconnect no replay, approval expires. The proxy checks and worker independently
+On disconnect no replay, approval expires. The central Compute Nodes mode is Auto by default; Off is persisted in the existing proxy config and stops admitting additional parallel runs without cancelling already-dispatched work. The same setting is exposed to the admin API and MCP operate scope. No container recreation is needed to change it. The proxy checks and worker independently
 enforces live RAM, model readiness, matching runtime identities and calibration.
-Calibration is retried at most once per worker per hour. Existing Smart Preload
+Calibration is retried at most once per worker per hour, selecting another eligible pair if the last attempt was not beneficial. Existing Smart Preload
 remains independent. A worker may stay sequential if it never has two eligible
 warm models; we do not force a disruptive warmup just to obtain a result.
 
@@ -35,7 +35,7 @@ of long-context performance. One calibrated pair per session, expires after one
 hour or if a runtime disappears; proxy scheduler does not use a second slot
 until its own validated result and worker telemetry agree. No permanent proof
 of throughput from one short calibration. Future work: longer and representative
-context profiles, central override, live performance decay and >2 slots.
+context profiles, live performance decay and >2 slots.
 
 ## Release gates
 Exact-head proxy/worker tests and native AMD64/ARM64 builds. Real calibration

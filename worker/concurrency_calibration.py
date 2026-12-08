@@ -36,7 +36,10 @@ def evaluate(report, pair, limit):
         a, b, wall = row.get("serial"), row.get("parallel"), row.get("wall")
         if (not isinstance(a, list) or not isinstance(b, list) or len(a)!=2 or len(b)!=2
                 or not all(_seconds(v) for v in a+b) or not _seconds(wall)
-                or row.get("counts") != [TOKENS]*4 or not max(b) <= wall <= sum(b)+0.25):
+                or not isinstance(row.get("counts"),list)
+                or len(row["counts"])!=4
+                or any(type(n) is not int or n!=TOKENS for n in row["counts"])
+                or not max(b) <= wall <= sum(b)+0.25):
             return None
         serial.append(2*TOKENS/sum(a))
         parallel.append(2*TOKENS/wall)
@@ -70,7 +73,7 @@ async def measure(pair, probe, memory_used, limit, *, budget=BUDGET):
 
     async def one(mid):
         count,elapsed=await probe(mid)
-        if count!=TOKENS or not _seconds(elapsed):
+        if type(count) is not int or count!=TOKENS or not _seconds(elapsed):
             raise RuntimeError("Incomplete calibration sample")
         return count,elapsed
 

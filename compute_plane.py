@@ -69,6 +69,14 @@ def _node_reserved(node):
             or bool(_parallel_reservations.get(node)) or node in _parallel_pending)
 
 
+def concurrency_mode():
+    # Read the proxy's durable config snapshot, never a worker environment
+    # variable or database I/O in the admission lock.
+    config=getattr(core,"config_data",{})
+    value=config.get("compute_concurrency_mode","auto") if isinstance(config,dict) else "off"
+    return "auto" if value=="auto" else "off"
+
+
 def _calibrated_models(conn, now):
     if (getattr(conn,"auto_concurrency",False) and conn.calibration
             and conn.calibration.get("approved") and now<conn.calibration_until):
@@ -77,7 +85,7 @@ def _calibrated_models(conn, now):
 
 
 def _effective_parallel_slots(conn, now):
-    if not getattr(conn,"concurrency_capable",False):
+    if concurrency_mode()!="auto" or not getattr(conn,"concurrency_capable",False):
         return 1
     if getattr(conn,"auto_concurrency",False) and len(_calibrated_models(conn,now))!=2:
         return 1
@@ -367,6 +375,7 @@ def queue_status():
                 "oldest_wait_seconds":round(max((now-t for _,_,t in _queue_waiters.values()),default=0),2),
                 "prefetch_capable_workers":sum(c.prefetch_capable and not c.closed for c in list(_connections.values())),
                 "counts":dict(_queue_counts),
+                "concurrency_mode":concurrency_mode(),
                 "nodes":[{"node_id":node,"reserved":int(node in _reservations)+len(_parallel_reservations.get(node,{})),
                           "prefetch_reserved":int(node in _prefetch_reservations or node in _parallel_pending),
                           "prefetch_capable":conn.prefetch_capable,
@@ -482,7 +491,7 @@ _EVENT_TYPES = frozenset({
     "model_loaded", "model_unloaded", "operation_started", "operation_succeeded",
     "operation_failed", "private_access_enabled", "private_access_disabled",
     "revoked", "removed", "worker_diagnostic", "update_offered",
-    "connection_replaced",
+    "connection_replaced", "concurrency_calibration",
 })
 _MODEL_STATES = frozenset({"untested", "testing", "supported", "unsupported", "error"})
 
@@ -787,6 +796,10 @@ def _public_node(row: dict[str, Any]) -> dict[str, Any]:
     models["concurrent_max"]=max_slots
     models["concurrent_slots"]=min(max_slots,_effective_parallel_slots(conn,time.monotonic())) if concurrent else 1
     models["concurrency_calibration"]=conn.calibration if concurrent and getattr(conn,"auto_concurrency",False) else None
+    models["concurrency_state"]=("disabled" if concurrency_mode()!="auto" else
+        "approved" if models["concurrent_slots"]>1 else
+        "sequential" if models["concurrency_calibration"] and not models["concurrency_calibration"]["approved"] else
+        "uncalibrated" if concurrent else "legacy_or_single_core")
     models["concurrent_active"]=min(max_slots,_nonnegative_int(models.get("concurrent_active"))) if concurrent else 0
     active_models=models.get("concurrent_active_models")
     models["concurrent_active_models"]=list(dict.fromkeys(
@@ -859,6 +872,7 @@ class NodeConnection:
     calibration: dict | None = None
     calibration_until: float = 0.0
     worker_calibrated_models: set[str] = field(default_factory=set)
+    calibration_tried: dict[tuple[str,str],float] = field(default_factory=dict)
     parallel_slots: int = 1
     parallel_ready_models: frozenset[str] = field(default_factory=frozenset)
     resident_models: frozenset[str] = field(default_factory=frozenset)
@@ -2202,6 +2216,27 @@ async def change_model_policy(request: Request) -> dict[str, Any]:
     return policy
 
 
+@router.get("/admin/api/compute/concurrency", dependencies=[Depends(core.verify_admin)])
+async def concurrency_settings():
+    return {"mode":concurrency_mode()}
+
+
+@router.post("/admin/api/compute/concurrency", dependencies=[Depends(require_admin_write)])
+async def update_concurrency(request: Request):
+    data=await request.json()
+    mode=data.get("mode") if isinstance(data,dict) else None
+    if mode not in ("auto","off"):
+        raise HTTPException(400,"mode must be auto or off")
+    import copy
+    with core.config_lock:
+        updated=copy.deepcopy(core.config_data)
+        updated["compute_concurrency_mode"]=mode
+        core.save_config(updated)
+    # Admission consults this config on every decision. Existing leases drain;
+    # disabling does not terminate a user's already-dispatched inference.
+    return {"mode":concurrency_mode()}
+
+
 @router.get("/admin/api/compute/placement", dependencies=[Depends(core.verify_admin)])
 async def placement_settings() -> dict[str, str]:
     return {"mode": _placement_mode()}
@@ -2279,6 +2314,7 @@ async def admin_page(request: Request):
         {"nodes": [_public_node(dict(r)) for r in rows], "catalog": CATALOG,
          "built_in_models": frozenset(BUILTIN_CATALOG),
          "policy": global_policy, "placement_mode": mode,
+         "concurrency_mode":concurrency_mode(),
          "assignments": {r["id"]: _node_policy(r["id"], global_policy)["models"] for r in rows},
          "recommendations": {r["id"]: model_recommendations(dict(r)) for r in rows}},
     )
@@ -2371,6 +2407,8 @@ async def _smart_preload_loop():
 
 async def _auto_calibrate_once():
     """One bounded calibration on an idle trusted worker; never cold-load."""
+    if concurrency_mode()!="auto" or _wait_timeout()<CALIBRATION_BUDGET+5:
+        return
     now=time.monotonic()
     with _reservation_lock:
         if _queue_waiters:
@@ -2402,16 +2440,27 @@ async def _auto_calibrate_once():
                 rates[mid]=rate
         if len(rates)<2:
             continue
-        pair=tuple(sorted(sorted(rates,key=lambda m:(-rates[m],m))[:2]))
-        expected=2*CALIBRATION_ROUNDS*CALIBRATION_TOKENS*sum(1/rates[m] for m in pair)
-        if expected>CALIBRATION_BUDGET*.65:
+        from itertools import combinations
+        eligible_pairs=[]
+        for pair in combinations(sorted(rates),2):
+            expected=2*CALIBRATION_ROUNDS*CALIBRATION_TOKENS*sum(1/rates[m] for m in pair)
+            if expected<=CALIBRATION_BUDGET*.65:
+                eligible_pairs.append((pair,expected))
+        if not eligible_pairs:
             continue
+        preferred=tuple(conn.calibration["models"]) if conn.calibration and conn.calibration["approved"] else ()
+        pair=min(eligible_pairs,key=lambda entry:(
+            0 if entry[0]==preferred else 1,
+            conn.calibration_tried.get(entry[0],-1e10),entry[1],entry[0]))[0]
+        if len(conn.calibration_tried)>=100:
+            conn.calibration_tried.clear()
         with _reservation_lock:
             if _queue_waiters:
                 return
             if _node_reserved(node_id):
                 continue
         _calibration_attempts[node_id]=now
+        conn.calibration_tried[pair]=now
         try:
             reply=await _dispatch(node_id,{"type":"command","action":"calibrate_concurrency",
                                            "model":pair[0],"models":list(pair)},
@@ -2420,8 +2469,9 @@ async def _auto_calibrate_once():
             if _connections.get(node_id) is conn:
                 conn.calibration=result
                 conn.calibration_until=time.monotonic()+CALIBRATION_TTL
-                _event(node_id,"concurrency_calibration",status="approved" if result and result["approved"] else "sequential",
-                       detail="bounded pair throughput calibration")
+                _event(node_id,"concurrency_calibration",status="ok" if result and result["approved"] else "info",
+                       detail=("approved" if result and result["approved"] else "sequential")
+                              + (" gain="+str(result["minimum_gain"]) if result else " invalid_sample"))
         except Exception:
             if _connections.get(node_id) is conn:
                 conn.calibration=None

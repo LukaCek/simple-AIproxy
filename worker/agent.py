@@ -1452,14 +1452,21 @@ class Worker:
         self._calibration_until=0
         self._calibration_runtimes=()
         self._activity("benchmarking",pair[0],"concurrency calibration")
+        # Only backends with uncertain in-flight HTTP work need destructive
+        # cleanup. Refusing RAM before a probe must not unload healthy models.
+        uncertain=set()
         async with httpx.AsyncClient(timeout=BUDGET,trust_env=False) as client:
             async def probe(mid):
                 started=time.monotonic()
+                uncertain.add(mid)
                 response=await client.post(
                     f"http://127.0.0.1:{self._backend_port(mid)}/completion",
                     json={"prompt":"Continue this sequence: 1, 2, 3, 4, 5,",
                           "n_predict":TOKENS,"temperature":0,"ignore_eos":True,
                           "cache_prompt":False,"stream":False})
+                # A complete HTTP reply means the backend request is terminal,
+                # even if its status or timing schema is unsuitable for scoring.
+                uncertain.discard(mid)
                 response.raise_for_status()
                 timings=response.json().get("timings",{})
                 return timings.get("predicted_n"),time.monotonic()-started
@@ -1469,7 +1476,7 @@ class Worker:
                 # A cancelled HTTP request does not prove its generation stopped.
                 # Stop the two isolated backends before releasing maintenance.
                 try:
-                    for mid in pair:
+                    for mid in sorted(uncertain):
                         await self.unload(mid)
                 except BaseException:
                     self._parallel_broken=True

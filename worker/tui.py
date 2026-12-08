@@ -141,12 +141,13 @@ class Monitor:
     def resource_panels(self, sample: dict[str, Any], width: int) -> Any:
         status = sample["status"] or {}
         state = safe_dict(status.get("models"))
-        cpu = sample["cpu"]
+        multi = len(state.get("loaded_models") or []) > 1
+        cpu = sample["container_cpu"] if multi else sample["cpu"]
         used = state.get("disk_used_bytes")
         limit = state.get("disk_limit_bytes")
         rows = [
-            ("Inference CPU", f"{cpu:.0f}%" if cpu is not None else ("Measuring…" if sample["llama_pid"] else "Not running"),
-             progress_bar(cpu, 100), sparkline(self.cpu_history), "cyan"),
+            ("Container CPU (multiple runtimes)" if multi else "Inference CPU", f"{cpu:.0f}%" if cpu is not None else ("Measuring…" if sample["llama_pid"] else "Not running"),
+             progress_bar(cpu, 100), "Includes other container activity" if multi else sparkline(self.cpu_history), "cyan"),
             ("Container CPU", f"{sample['container_cpu']:.0f}%" if sample["container_cpu"] is not None else "Measuring…",
              progress_bar(sample["container_cpu"], 100), "Includes TUI display activity", "yellow"),
             ("Container RAM", f"{human_bytes(sample['ram_used'])} / {human_bytes(sample['ram_limit'])}",
@@ -181,6 +182,9 @@ class Monitor:
         if not sample["fresh"]:
             label = "Snapshot missing or stale — worker may be stopped"
             color = "yellow"
+        elif state.get("concurrent_active",0):
+            label = f"RUNNING {state['concurrent_active']} inference(s) on " + ", ".join(state.get("concurrent_active_models") or [])
+            color = "green"
         elif phase == "generating":
             label = f"RUNNING inference on {current or '?'}"
             color = "green"
@@ -198,6 +202,8 @@ class Monitor:
         table.add_row(Text(f"Task: {status.get('current_kind') or 'none'} · CPU backend: llama.cpp",
                            style="dim"),
                       Text(f"Policy rev {state.get('policy_revision', '—')}", style="dim"))
+        if state.get("concurrent_max",1)>1 and sample["fresh"]:
+            table.add_row(Text(f"Slots: {state.get('concurrent_active',0)}/{state['concurrent_max']} · Prefetch: {state.get('prefetch_pending',0)}/1",style="dim"))
         rss = sample.get("llama_rss")
         if rss is not None:
             # RSS is a real measurement, but mmap/page cache makes it unsuitable
@@ -220,6 +226,12 @@ class Monitor:
         active = state.get("active") if state.get("ready") else None
         current = status.get("current_model")
         phase = status.get("phase", "")
+        resident={r["model"] for r in state.get("loaded_models",[]) if isinstance(r,dict) and r.get("ready") and "model" in r}
+        if active:
+            resident.add(active)
+        generating_models=set(state.get("concurrent_active_models") or [])
+        if not state.get("concurrent_active",0) and phase=="generating" and current:
+            generating_models.add(current)
         table = Table(box=box.SIMPLE_HEAVY, expand=True, show_lines=False, header_style="bold cyan")
         table.add_column("Model", ratio=3)
         table.add_column("Approved", justify="center", no_wrap=True)
@@ -245,8 +257,8 @@ class Monitor:
                     disk_state = f"{fraction:.0f}%"
                 except (OSError, KeyError, ZeroDivisionError):
                     disk_state = "Fetching"
-            ram_state = "Loaded" if active == mid else "—"
-            generating = "●" if phase == "generating" and current == mid and sample["fresh"] else "—"
+            ram_state = "Loaded" if mid in resident else "—"
+            generating = "●" if mid in generating_models and sample["fresh"] else "—"
             table.add_row(Text(str(model["name"]), style="bold" if generating == "●" else ""),
                           Text("Yes" if mid in policy else "—", style="green" if mid in policy else "dim"),
                           Text(test, style="green" if test == "supported" else "yellow" if test == "testing" else "dim"),

@@ -72,7 +72,7 @@ def _parallel_ready(conn, model, now):
     return (getattr(conn, "concurrency_capable", False)
             and conn.parallel_slots > 1
             and now - conn.last_telemetry_at <= 30
-            and model in conn.resident_models)
+            and model in conn.parallel_ready_models)
 
 _started_reservations: dict[str, tuple[Any, str]] = {}
 _queue_waiters: OrderedDict[str, tuple[frozenset[str], float, float]] = OrderedDict()
@@ -763,7 +763,20 @@ def _public_node(row: dict[str, Any]) -> dict[str, Any]:
     models["loaded_models"]=residents
     models["runtime_counts"]=counts
     models["busy"] = bool(models.get("busy", False))
-    models["running_tasks"] = min(1, _nonnegative_int(models.get("running_tasks")))
+    conn=_connections.get(row["id"])
+    concurrent=bool(conn and getattr(conn,"concurrency_capable",False))
+    max_slots=min(maximum,max(1,_nonnegative_int(models.get("concurrent_max")))) if concurrent else 1
+    models["concurrent_max"]=max_slots
+    models["concurrent_slots"]=min(max_slots,max(1,_nonnegative_int(models.get("concurrent_slots")))) if concurrent else 1
+    models["concurrent_active"]=min(max_slots,_nonnegative_int(models.get("concurrent_active"))) if concurrent else 0
+    active_models=models.get("concurrent_active_models")
+    models["concurrent_active_models"]=list(dict.fromkeys(
+        mid for mid in active_models[:MAX_CATALOG_MODELS]
+        if isinstance(mid,str) and mid in CATALOG
+    ))[:max_slots] if concurrent and isinstance(active_models,list) else []
+    models["concurrent_ready_models"]=sorted(conn.parallel_ready_models) if concurrent else []
+    models["running_tasks"] = min(max_slots, _nonnegative_int(models.get("running_tasks")))
+    models["prefetch_pending"]=min(1,_nonnegative_int(models.get("prefetch_pending")))
     models["disk_used_bytes"] = _nonnegative_int(models.get("disk_used_bytes"))
     models["disk_limit_bytes"] = _nonnegative_int(models.get("disk_limit_bytes"))
     models["host_updater"] = _safe_host_updater(models.get("host_updater"))
@@ -824,6 +837,7 @@ class NodeConnection:
     smart_preload_capable: bool = False
     concurrency_capable: bool = False
     parallel_slots: int = 1
+    parallel_ready_models: frozenset[str] = field(default_factory=frozenset)
     resident_models: frozenset[str] = field(default_factory=frozenset)
     build_revision: str = ""
     last_update_notice: str = ""
@@ -1769,6 +1783,12 @@ async def compute_ws(ws: WebSocket):
                 if conn.concurrency_capable:
                     slots=models.get("concurrent_slots")
                     conn.parallel_slots=min(slots,maximum) if type(slots) is int and 1<=slots<=4 else 1
+                    eligible=models.get("concurrent_ready_models")
+                    conn.parallel_ready_models=frozenset(
+                        mid for mid in eligible[:MAX_CATALOG_MODELS]
+                        if isinstance(mid,str) and mid in conn.resident_models
+                        and mid in CATALOG and CATALOG[mid]["ctx"]<=4096
+                    ) if isinstance(eligible,list) else frozenset()
                 try:
                     previous = json.loads(old["models_json"]) if old else {}
                 except (TypeError, ValueError):

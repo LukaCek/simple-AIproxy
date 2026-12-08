@@ -481,6 +481,8 @@ class Worker:
                     "installed": state["installed"], "active": state["active"],
                     "ready": state["ready"], "busy": state["busy"],
                     "running_tasks": state["running_tasks"],
+                    "prefetch_pending": state["prefetch_pending"],
+                    **{k:state[k] for k in ("concurrent_max","concurrent_slots","concurrent_active","concurrent_active_models") if k in state},
                     "disk_used_bytes": state["disk_used_bytes"],
                     "disk_limit_bytes": state["disk_limit_bytes"],
                     "policy_revision": state["policy_revision"],
@@ -732,7 +734,10 @@ class Worker:
             headroom=self._parallel_headroom()
             status["concurrent_slots"]=(self._slots.maximum if headroom is not None
                 and headroom >= 2*self._parallel_extra_bytes() and not self._parallel_broken else 1)
+            status["concurrent_max"]=self._slots.maximum
             status["concurrent_active"]=len(self._slots.active)
+            status["concurrent_ready_models"]=sorted(self._parallel_ready_models())
+            status["concurrent_active_models"]=sorted(r.model for r in self._slots.active.values())
         host_updater = read_host_updater_status()
         if host_updater is not None:
             status["host_updater"] = host_updater
@@ -1424,7 +1429,7 @@ class Worker:
             if not isinstance(cid,str) or not re.fullmatch(r"[a-f0-9]{32}",cid):
                 await self.send(ws,{"type":"error","id":cid,"error":"Invalid request ID"})
                 return
-            if cid in slots.seen:
+            if cid in slots.seen or cid in self._prefetch_seen:
                 return
             if (not isinstance(mid,str) or mid not in CATALOG or not isinstance(payload,dict)
                     or len(json.dumps(payload))>256*1024):
@@ -1561,6 +1566,8 @@ class Worker:
         cid=cmd["id"]
         if not re.fullmatch(r"[a-f0-9]{32}",cid):
             await self.send(ws,{"type":"error","id":cid,"error":"Invalid request ID"})
+            return
+        if (self._slots is not None and cid in self._slots.seen):
             return
         if cid in self._prefetch_seen or (self._prefetch_active and self._prefetch_active["id"]==cid) or (self._prefetch_next and self._prefetch_next["id"]==cid):
             return  # Do not execute duplicate IDs or terminate a live request.

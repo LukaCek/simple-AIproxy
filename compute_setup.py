@@ -43,6 +43,11 @@ def validate_setup(data: dict[str, Any]) -> dict[str, Any]:
         runtime_limit = str(runtime_limit)
     if runtime_limit not in ("1","2","3","4","auto"):
         raise ValueError("max_loaded_models must be 1..4 or auto")
+    concurrency = data.get("max_concurrent_inference","1")
+    if type(concurrency) is int:
+        concurrency = str(concurrency)
+    if concurrency not in ("1","2","3","4","auto"):
+        raise ValueError("max_concurrent_inference must be 1..4 or auto")
     memory = data.get("memory_gb", 4)
     disk = data.get("disk_gb", 8)
     threads = data.get("threads", 2)
@@ -60,7 +65,7 @@ def validate_setup(data: dict[str, Any]) -> dict[str, Any]:
     return {"name": name, "proxy_url": url.rstrip("/"), "profile": profile,
             "memory_gb": memory, "disk_gb": disk,
             "threads": threads, "cpus": float(cpus),
-            "max_loaded_models":runtime_limit}
+            "max_loaded_models":runtime_limit,"max_concurrent_inference":concurrency}
 
 
 def compose_text(settings: dict[str, Any], *, enrollment_token: str | None = None) -> str:
@@ -116,6 +121,7 @@ def compose_text(settings: dict[str, Any], *, enrollment_token: str | None = Non
         f"      WORKER_DISK_LIMIT_GB: {json.dumps(disk if profile == 'manual' else '$'+'{WORKER_DISK_BUDGET_GB}')}\n",
         "      WORKER_REASONING: 'on'\n",
         f"      WORKER_MAX_LOADED_MODELS: {json.dumps(settings.get('max_loaded_models','auto'))}\n",
+        f"      WORKER_MAX_CONCURRENT_INFERENCE: {json.dumps(settings.get('max_concurrent_inference','1'))}\n",
     ]
     if settings.get("max_loaded_models") == "1":
         parts.append('      WORKER_MAX_LOADED_MODELS_PINNED: "true"\n')

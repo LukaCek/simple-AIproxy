@@ -132,7 +132,7 @@
       </div>
       <p data-node-busy class="mt-1 text-xs text-slate-500">
         Inference: {{ 'Busy' if node.models.get('busy') else 'Idle' }} ·
-        {{ node.models.get('running_tasks', 0) }} active slot
+        {{ node.models.get('running_tasks', 0) }}/{{ node.models.get('concurrent_max', 1) }} active slots
       </p>
       <p class="mt-2 text-sm text-slate-700">
         <strong>Assigned in {{ placement_mode }} mode:</strong>
@@ -146,7 +146,7 @@
       <p data-runtime-residency class="mt-1 text-xs text-slate-500">
         Loaded: {{ node.models.get('loaded_models', []) | length }}/{{ node.models.get('max_loaded_models', 1) }}
         · Runtime cache hits: {{ node.models.get('runtime_counts', {}).get('hits', 0) }}
-        · One inference, one prefetch
+        · Up to {{ node.models.get('concurrent_slots', 1) }} admitted slots, one prefetch
       </p>
       <div data-runtime-models class="mt-1 space-y-1 text-xs text-slate-600">
         {% for runtime in node.models.get('loaded_models', []) %}
@@ -659,13 +659,13 @@ async function refreshNodeStatuses(force = false) {
       }
       const busy = card.querySelector("[data-node-busy]");
       if(busy) busy.textContent = "Inference: " + (models.busy ? "Busy" : "Idle") +
-        " · " + (models.running_tasks || 0) + " active slot";
+        " · " + (models.running_tasks || 0) + "/" + (models.concurrent_max || 1) + " active slots";
       const loaded = card.querySelector("[data-node-models]");
       const residents=Array.isArray(models.loaded_models)?models.loaded_models:[];
       if(loaded) loaded.textContent = "Ready: " + (residents.map(r=>r.model).join(", ") || "none") +
         " · Installed: " + (installed.join(", ") || "none");
       const residency=card.querySelector("[data-runtime-residency]");
-      if(residency) residency.textContent="Loaded: "+residents.length+"/"+(models.max_loaded_models||1)+" · Runtime cache hits: "+(models.runtime_counts?.hits||0)+" · One inference, one prefetch";
+      if(residency) residency.textContent="Loaded: "+residents.length+"/"+(models.max_loaded_models||1)+" · Runtime cache hits: "+(models.runtime_counts?.hits||0)+" · Up to "+(models.concurrent_slots||1)+" admitted slots, one prefetch";
       const runtimeRows=card.querySelector("[data-runtime-models]");
       if(runtimeRows)runtimeRows.replaceChildren(...residents.map(r=>{
         const p=document.createElement("p");

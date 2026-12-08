@@ -12,7 +12,7 @@ def test_parallel_reservations_share_single_prefetch_and_maintenance_is_exclusiv
         monkeypatch.setattr(cp,name,{})
     conn=cp.NodeConnection(ws=None,node_id="worker",prefetch_capable=True,
                            runtime_capable=True,concurrency_capable=True,
-                           parallel_slots=2,resident_models=frozenset({"a","b","c"}))
+                           parallel_slots=2,parallel_ready_models=frozenset({"a","b","c"}),resident_models=frozenset({"a","b","c"}))
     monkeypatch.setattr(cp,"_connections",{"worker":conn})
     def pool(mid):
         return [{"node_id":"worker","model":mid}]
@@ -45,7 +45,7 @@ def test_idle_worker_preferred_to_parallel_and_legacy_default(monkeypatch):
                  "_parallel_reservations", "_parallel_pending", "_queue_waiters"):
         monkeypatch.setattr(cp,name,{})
     a=cp.NodeConnection(ws=None,node_id="a",prefetch_capable=True,runtime_capable=True,
-                        concurrency_capable=True,parallel_slots=2,resident_models=frozenset({"a","b"}))
+                        concurrency_capable=True,parallel_slots=2,parallel_ready_models=frozenset({"a","b"}),resident_models=frozenset({"a","b"}))
     b=cp.NodeConnection(ws=None,node_id="b")
     monkeypatch.setattr(cp,"_connections",{"a":a,"b":b})
     async def run():
@@ -66,7 +66,7 @@ def test_stale_ready_telemetry_does_not_grant_parallel_slot(monkeypatch):
         monkeypatch.setattr(cp,name,{})
     conn=cp.NodeConnection(ws=None,node_id="worker",prefetch_capable=True,
                            runtime_capable=True,concurrency_capable=True,
-                           parallel_slots=2,resident_models=frozenset({"a","b"}),
+                           parallel_slots=2,parallel_ready_models=frozenset({"a","b"}),resident_models=frozenset({"a","b"}),
                            last_telemetry_at=time.monotonic()-31)
     monkeypatch.setattr(cp,"_connections",{"worker":conn})
     async def run():

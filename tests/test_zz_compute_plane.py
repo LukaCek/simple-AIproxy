@@ -1376,3 +1376,74 @@ def test_two_warm_models_route_and_prefetch_over_real_ws(tmp_path,monkeypatch):
                 assert first.result(timeout=10).status_code==200
                 assert second.result(timeout=10).status_code==200
             assert plane.queue_status()["reserved"]==0 and plane.queue_status()["prefetch_reserved"]==0
+
+
+def test_concurrent_distinct_models_and_shared_prefetch_over_ws(tmp_path,monkeypatch):
+    import time
+    import compute_plane as plane
+    monkeypatch.setenv("AIPROXY_COMPUTE_CONCURRENT_ENABLED","1")
+    monkeypatch.setenv("AIPROXY_COMPUTE_QUEUE_WAIT_SECONDS","5")
+    monkeypatch.setenv("AIPROXY_COMPUTE_MULTI_RUNTIME_ENABLED","1")
+    a,b="qwen35-0.8b-q4","qwen35-2b-q4"
+    headers={"Authorization":"Bearer local-test-key"}
+    def body(mid):
+        return {"model":"local/"+mid,"stream":True,"aiproxy_visibility":"public",
+                "messages":[{"role":"user","content":"test"}]}
+    with fixture_client(tmp_path,monkeypatch) as client:
+        identity=enroll_node(client)
+        with client.websocket_connect("/compute/ws") as ws:
+            ws.send_json({"type":"auth","protocol":1,"prefetch_protocol":1,
+                          "runtime_protocol":1,"concurrency_protocol":1,**identity})
+            ack=ws.receive_json()
+            assert ack["concurrency_protocol"]==1
+            ws.send_json({"type":"telemetry","hardware":{},
+                "models":{"active":a,"ready":True,"runtime_protocol":1,"max_loaded_models":2,
+                          "concurrent_max":2,"concurrent_slots":2,"concurrent_ready_models":[a,b],
+                          "loaded_models":[{"model":a,"ready":True},{"model":b,"ready":True}]}})
+            for _ in range(100):
+                conn=plane._connections.get(identity["node_id"])
+                if conn and conn.parallel_slots==2 and plane.endpoints("local/"+a) and plane.endpoints("local/"+b):
+                    break
+                time.sleep(.02)
+            assert plane._connections[identity["node_id"]].parallel_slots==2
+            def ack_run(run,start=True):
+                ws.send_json({"type":"accepted","id":run["id"]})
+                if start:
+                    ws.send_json({"type":"started","id":run["id"]})
+            def chunk(run,word):
+                raw=("data: "+json.dumps({"choices":[{"delta":{"content":word}}]})+"\n\n").encode()
+                ws.send_json({"type":"chunk","id":run["id"],"body":base64.b64encode(raw).decode()})
+            def finish(run):
+                ws.send_json({"type":"chunk","id":run["id"],"body":base64.b64encode(b"data: [DONE]\n\n").decode()})
+                ws.send_json({"type":"end","id":run["id"],"status":200})
+            with ThreadPoolExecutor(max_workers=3) as executor:
+                first=executor.submit(client.post,"/v1/chat/completions",json=body(a),headers=headers)
+                ra=ws.receive_json()
+                assert ra["type"]=="run" and ra["model"]==a and ra["concurrent_run"] is True
+                ack_run(ra)
+                second=executor.submit(client.post,"/v1/chat/completions",json=body(b),headers=headers)
+                rb=ws.receive_json()
+                assert rb["type"]=="run" and rb["model"]==b and rb["concurrent_run"] is True
+                assert "queue_wait_ms" not in rb
+                ack_run(rb)
+                third=executor.submit(client.post,"/v1/chat/completions",json=body(a),headers=headers)
+                rc=ws.receive_json()
+                assert rc["concurrent_run"] is True and rc["queue_wait_ms"]>0
+                ack_run(rc,False)
+                assert plane.queue_status()["reserved"]==2
+                assert plane.queue_status()["prefetch_reserved"]==1
+                chunk(ra,"FIRST")
+                chunk(rb,"SECOND")
+                finish(ra)
+                ws.send_json({"type":"started","id":rc["id"]})
+                chunk(rc,"THIRD")
+                finish(rc)
+                result_a=first.result(timeout=10)
+                result_c=third.result(timeout=10)
+                assert result_a.status_code==200 and "FIRST" in result_a.text
+                assert result_c.status_code==200 and "THIRD" in result_c.text
+                assert not second.done()
+                finish(rb)
+                response=second.result(timeout=10)
+                assert response.status_code==200 and "SECOND" in response.text and "FIRST" not in response.text
+            assert plane.queue_status()["reserved"]==0 and plane.queue_status()["prefetch_reserved"]==0

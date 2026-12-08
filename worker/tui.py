@@ -226,7 +226,7 @@ class Monitor:
         active = state.get("active") if state.get("ready") else None
         current = status.get("current_model")
         phase = status.get("phase", "")
-        resident={r["model"] for r in state.get("loaded_models",[]) if isinstance(r,dict) and r.get("ready") and "model" in r}
+        resident={r["model"] for r in (state.get("loaded_models") or []) if isinstance(r,dict) and r.get("ready") and "model" in r}
         if active:
             resident.add(active)
         generating_models=set(state.get("concurrent_active_models") or [])

@@ -1060,7 +1060,8 @@ def test_smart_preload_worker_checks_local_file_and_never_downloads(tmp_path, mo
     asyncio.run(run())
 
 
-def test_parallel_worker_distinct_models_and_independent_cancellation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure",[False,True])
+def test_parallel_worker_distinct_models_and_independent_cancellation(tmp_path, monkeypatch, failure):
     from types import SimpleNamespace
     from worker.inference_slots import SlotManager
     worker=isolated_worker(tmp_path,monkeypatch)
@@ -1094,6 +1095,8 @@ def test_parallel_worker_distinct_models_and_independent_cancellation(tmp_path, 
         async def stream(ws,cid,mid,payload,**kwargs):
             events[mid].set()
             await finish[mid].wait()
+            if mid=="a" and failure:
+                raise RuntimeError("simulated backend failure")
         async def unload(mid):
             unloaded.append(mid)
             ready.discard(mid)
@@ -1111,11 +1114,14 @@ def test_parallel_worker_distinct_models_and_independent_cancellation(tmp_path, 
         await worker._parallel_admit(ws,{"id":c,"model":"c","payload":{},"queue_wait_ms":10000})
         assert worker._slots.pending.id==c
         assert not events["c"].is_set()
-        assert await worker._parallel_cancel(ws,a)
+        if failure:
+            finish["a"].set()
+        else:
+            assert await worker._parallel_cancel(ws,a)
         await asyncio.wait_for(events["c"].wait(),2)
         assert unloaded==["a"]
         assert set(worker._slots.active)=={b,c}
-        assert {"type":"cancelled","id":a} in messages
+        assert any(m["id"]==a and m["type"]==("error" if failure else "cancelled") for m in messages if "id" in m)
         finish["b"].set()
         finish["c"].set()
         await asyncio.gather(*list(worker.tasks.values()))

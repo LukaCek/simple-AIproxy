@@ -261,3 +261,15 @@ def test_chat_preferences_apply_to_json_and_sse_and_never_replay(tmp_path,monkey
     fake.calls.clear()
     assert call().status_code==503
     assert not fake.calls and not seen
+
+
+def test_queue_budget_never_exceeds_limit_due_to_float_rounding(monkeypatch):
+    now = [1.05]
+    monkeypatch.setattr(rp, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    assert (now[0] + 7) - now[0] > 7
+    budget = rp.QueueBudget(rp.parse({"max_queue_wait_seconds":7}),60)
+    assert budget.options()["queue_timeout"] == 7
+    now[0] += 2
+    assert 0 < budget.options()["queue_timeout"] <= 5.000000000000002
+    now[0] += 6
+    assert budget.options()["queue_timeout"] == 0

@@ -121,7 +121,6 @@ def compose_text(settings: dict[str, Any], *, enrollment_token: str | None = Non
         f"      WORKER_DISK_LIMIT_GB: {json.dumps(disk if profile == 'manual' else '$'+'{WORKER_DISK_BUDGET_GB}')}\n",
         "      WORKER_REASONING: 'on'\n",
         f"      WORKER_MAX_LOADED_MODELS: {json.dumps(settings.get('max_loaded_models','auto'))}\n",
-        f"      WORKER_MAX_CONCURRENT_INFERENCE: {json.dumps(settings.get('max_concurrent_inference','1'))}\n",
     ]
     if settings.get("max_loaded_models") == "1":
         parts.append('      WORKER_MAX_LOADED_MODELS_PINNED: "true"\n')

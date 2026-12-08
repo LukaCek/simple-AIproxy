@@ -146,7 +146,7 @@
       <p data-runtime-residency class="mt-1 text-xs text-slate-500">
         Loaded: {{ node.models.get('loaded_models', []) | length }}/{{ node.models.get('max_loaded_models', 1) }}
         · Runtime cache hits: {{ node.models.get('runtime_counts', {}).get('hits', 0) }}
-        · Up to {{ node.models.get('concurrent_slots', 1) }} admitted slots, one prefetch
+        · Up to {{ node.models.get('concurrent_slots', 1) }} admitted slots, one prefetch{% if node.models.get('concurrency_calibration') %} · Calibrated {{ node.models.concurrency_calibration.serial_tps }} → {{ node.models.concurrency_calibration.parallel_tps }} tok/s{% endif %}
       </p>
       <div data-runtime-models class="mt-1 space-y-1 text-xs text-slate-600">
         {% for runtime in node.models.get('loaded_models', []) %}
@@ -665,7 +665,7 @@ async function refreshNodeStatuses(force = false) {
       if(loaded) loaded.textContent = "Ready: " + (residents.map(r=>r.model).join(", ") || "none") +
         " · Installed: " + (installed.join(", ") || "none");
       const residency=card.querySelector("[data-runtime-residency]");
-      if(residency) residency.textContent="Loaded: "+residents.length+"/"+(models.max_loaded_models||1)+" · Runtime cache hits: "+(models.runtime_counts?.hits||0)+" · Up to "+(models.concurrent_slots||1)+" admitted slots, one prefetch";
+      if(residency) residency.textContent="Loaded: "+residents.length+"/"+(models.max_loaded_models||1)+" · Runtime cache hits: "+(models.runtime_counts?.hits||0)+" · Up to "+(models.concurrent_slots||1)+" admitted slots, one prefetch"+(models.concurrency_calibration?" · Calibrated "+models.concurrency_calibration.serial_tps+" → "+models.concurrency_calibration.parallel_tps+" tok/s":"");
       const runtimeRows=card.querySelector("[data-runtime-models]");
       if(runtimeRows)runtimeRows.replaceChildren(...residents.map(r=>{
         const p=document.createElement("p");

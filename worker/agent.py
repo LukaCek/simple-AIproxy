@@ -24,7 +24,8 @@ from compute_worker_snapshot import (STATUS_FILE, write_snapshot, cgroup_cpu_usa
                                      active_slot_counter, token_rate)
 from compute_worker_storage import (disk_limit_bytes, used_bytes, install_model, remove_model, verify_model, target_path, prune_to_limit)
 from worker.runtime_manager import RuntimeManager, parse_limit
-from worker.inference_slots import Run, SlotManager, concurrency_limit
+from worker.inference_slots import Run, SlotManager
+from worker.concurrency_calibration import TOKENS, TTL, BUDGET, evaluate, measure
 
 DATA = Path(os.getenv("WORKER_DATA_DIR", "/data"))
 MODELS = Path(os.getenv("WORKER_MODEL_DIR", "/models"))
@@ -312,17 +313,16 @@ class Worker:
                          memory_available,cgroup_memory_used,memory_safety_margin)
                          if self.max_loaded_models > 1 else None)
         self._runtime_negotiated = False
-        # The default stays one. Explicit Auto is conservative until real
-        # hardware benchmarks are available. Each process gets a fixed share
-        # of the total CPU thread budget, including prompt/batch threads.
+        # Preserve full sequential thread budget. Concurrent processes share
+        # the existing hard Docker CPU quota; measured contention determines
+        # whether a second slot is useful. Never modify host resource limits.
         cpu = cpu_count()
-        requested = os.getenv("WORKER_MAX_CONCURRENT_INFERENCE","1")
-        desired = (min(4,max(1,cpu//2)) if requested == "auto"
-                   else concurrency_limit(requested,cpu,1))
-        configured = max(1,min(int(os.getenv("WORKER_THREADS","4")),cpu))
-        self._inference_threads = min(configured,max(1,cpu//desired)) if self._runtime is not None else configured
-        self._parallel_max = (concurrency_limit(desired,cpu,self._inference_threads)
-                              if self._runtime is not None else 1)
+        self._inference_threads = max(1,min(int(os.getenv("WORKER_THREADS","4")),cpu))
+        self._parallel_max = 2 if self._runtime is not None and cpu>=2 else 1
+        self._calibration = None
+        self._calibration_runtimes = ()
+        self._calibration_until = 0.0
+        self._auto_concurrency = False
         self._slots = None
         self._slot_lock = asyncio.Lock()
         self._parallel_session = None
@@ -733,11 +733,14 @@ class Worker:
         if self._slots is not None:
             headroom=self._parallel_headroom()
             status["concurrent_slots"]=(self._slots.maximum if headroom is not None
-                and headroom >= 2*self._parallel_extra_bytes() and not self._parallel_broken else 1)
+                and headroom >= 2*self._parallel_extra_bytes() and not self._parallel_broken
+                and (not self._auto_concurrency or self._calibrated_models()) else 1)
             status["concurrent_max"]=self._slots.maximum
             status["concurrent_active"]=len(self._slots.active)
             status["concurrent_ready_models"]=sorted(self._parallel_ready_models())
             status["concurrent_active_models"]=sorted(r.model for r in self._slots.active.values())
+            if self._auto_concurrency:
+                status["calibrated_models"]=sorted(self._calibrated_models())
         host_updater = read_host_updater_status()
         if host_updater is not None:
             status["host_updater"] = host_updater
@@ -1151,7 +1154,7 @@ class Worker:
                 "/usr/local/bin/llama-server","-m",str(path),"--alias",mid,
                 "--host","127.0.0.1","--port",str(port),
                 "-t",str(self._inference_threads),
-                *(["-tb",str(self._inference_threads)] if self._parallel_max>1 else []),
+                "-tb",str(self._inference_threads),
                 "-c",str(CATALOG[mid]["ctx"]),"-np","1","-ngl","0",
                 "--no-webui","--no-mmproj","--jinja","--reasoning",REASONING_MODE,
                 stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.PIPE)
@@ -1233,6 +1236,7 @@ class Worker:
 
     async def command(self, ws, msg):
         cid, mid, action = msg["id"], msg.get("model"), msg.get("action")
+        report=None
         try:
             if mid not in CATALOG:
                 raise ValueError("Unapproved model")
@@ -1256,6 +1260,8 @@ class Worker:
                                                 "Restore after test: " + str(exc))
                     if result["status"] != "supported":
                         raise RuntimeError(result.get("reason") or "Model failed CPU self-test")
+                elif action == "calibrate_concurrency":
+                    report=await self._calibrate_concurrency(msg)
                 elif action == "smart_preload":
                     if (not self._runtime_negotiated or self._runtime is None
                             or self.policy is None or mid not in self.policy
@@ -1302,7 +1308,8 @@ class Worker:
                 else:
                     raise ValueError("Invalid action")
             self._diag("operation", "operation_succeeded", model=mid)
-            await self.send(ws, {"type": "result", "id": cid, "ok": True})
+            await self.send(ws, {"type": "result", "id": cid, "ok": True,
+                                 **({"calibration":report} if report is not None else {})})
             await self.send(ws, {"type": "telemetry", "hardware": hardware(), "models": self.status()})
         except Exception as exc:
             self._diag("operation", error_code(exc)
@@ -1416,6 +1423,65 @@ class Worker:
                 and (self.policy is None or mid in self.policy)
                 and self._model_ready(mid)}
 
+    def _calibrated_models(self):
+        if (not self._auto_concurrency or self._calibration is None
+                or time.monotonic()>=self._calibration_until
+                or not self._calibration.get("approved")):
+            return set()
+        pair=self._calibration["models"]
+        if not set(pair).issubset(self._parallel_ready_models()):
+            return set()
+        if any(self._runtime.get(mid,self._runtime_fingerprint(mid)) is not runtime
+               for mid,runtime in zip(pair,self._calibration_runtimes)):
+            return set()
+        return set(pair)
+
+    async def _calibrate_concurrency(self,msg):
+        pair=msg.get("models")
+        if (not self._auto_concurrency or self._slots is None or self._parallel_busy()
+                or not isinstance(pair,list) or len(pair)!=2
+                or not all(isinstance(m,str) for m in pair) or pair!=sorted(set(pair))
+                or not set(pair).issubset(self._parallel_ready_models())
+                or self.policy is None or not set(pair).issubset(self.policy)
+                or self._parallel_broken):
+            raise RuntimeError("Calibration not eligible")
+        headroom=self._parallel_headroom()
+        if headroom is None or headroom<2*self._parallel_extra_bytes():
+            raise RuntimeError("Insufficient calibration RAM headroom")
+        self._calibration=None
+        self._calibration_until=0
+        self._calibration_runtimes=()
+        self._activity("benchmarking",pair[0],"concurrency calibration")
+        async with httpx.AsyncClient(timeout=BUDGET,trust_env=False) as client:
+            async def probe(mid):
+                started=time.monotonic()
+                response=await client.post(
+                    f"http://127.0.0.1:{self._backend_port(mid)}/completion",
+                    json={"prompt":"Continue this sequence: 1, 2, 3, 4, 5,",
+                          "n_predict":TOKENS,"temperature":0,"ignore_eos":True,
+                          "cache_prompt":False,"stream":False})
+                response.raise_for_status()
+                timings=response.json().get("timings",{})
+                return timings.get("predicted_n"),time.monotonic()-started
+            try:
+                report=await measure(tuple(pair),probe,cgroup_memory_used,memory_limit())
+            except BaseException:
+                # A cancelled HTTP request does not prove its generation stopped.
+                # Stop the two isolated backends before releasing maintenance.
+                try:
+                    for mid in pair:
+                        await self.unload(mid)
+                except BaseException:
+                    self._parallel_broken=True
+                    if self._parallel_session is not None:
+                        await self._parallel_session.close(code=1011)
+                    raise
+                raise
+        self._calibration=evaluate(report,tuple(pair),memory_limit())
+        self._calibration_runtimes=tuple(self._runtime.get(mid,self._runtime_fingerprint(mid)) for mid in pair)
+        self._calibration_until=time.monotonic()+TTL
+        return report
+
     async def _parallel_admit(self,ws,cmd):
         cid,mid=cmd.get("id"),cmd.get("model")
         payload=cmd.get("payload")
@@ -1434,6 +1500,9 @@ class Worker:
             if (not isinstance(mid,str) or mid not in CATALOG or not isinstance(payload,dict)
                     or len(json.dumps(payload))>256*1024):
                 await self.send(ws,{"type":"error","id":cid,"error":"Invalid inference"})
+                return
+            if self._auto_concurrency and mid not in self._calibrated_models():
+                await self.send(ws,{"type":"error","id":cid,"error":"Model pair has no valid concurrency calibration"})
                 return
             wait=cmd.get("queue_wait_ms")
             if wait is not None and (type(wait) is not int or not 1<=wait<=600000):
@@ -1547,6 +1616,10 @@ class Worker:
     async def _stop_parallel(self):
         slots=self._slots
         self._parallel_session=None
+        self._auto_concurrency=False
+        self._calibration=None
+        self._calibration_runtimes=()
+        self._calibration_until=0.0
         if slots is not None:
             slots.fence()
             # Include tasks already completing cleanup after a fence.
@@ -1748,7 +1821,7 @@ class Worker:
                                          "catalog_protocol": 1, "update_protocol": 1,
                                          "prefetch_protocol": 1,
                                          **({"runtime_protocol":1, "smart_preload_protocol":1} if self._runtime is not None else {}),
-                                         **({"concurrency_protocol":1} if self._parallel_max>1 and not self._parallel_broken else {}),
+                                         **({"concurrency_protocol":2} if self._parallel_max>1 and not self._parallel_broken else {}),
                                          "build_revision": os.getenv("WORKER_BUILD_REVISION", "")})
                     msg = json.loads(await asyncio.wait_for(ws.recv(), 20))
                     if msg.get("type") != "auth_ok":
@@ -1758,10 +1831,11 @@ class Worker:
                     self._runtime_negotiated = (self._runtime is not None and self._prefetch_enabled
                         and type(msg.get("runtime_protocol")) is int and msg["runtime_protocol"]==1)
                     if (self._runtime_negotiated and self._parallel_max>1 and not self._parallel_broken
-                            and type(msg.get("concurrency_protocol")) is int and msg["concurrency_protocol"]==1):
+                            and type(msg.get("concurrency_protocol")) is int and msg["concurrency_protocol"]==2):
                         self._slots=SlotManager(self._parallel_max,cpu_budget=cpu_count(),
-                                                threads_per_run=self._inference_threads)
+                                                threads_per_run=self._inference_threads,shared_cpu=True)
                         self._parallel_session=ws
+                        self._auto_concurrency=True
                     self.connected = True
                     self._wss = ws
                     self._connected_since = int(time.time())

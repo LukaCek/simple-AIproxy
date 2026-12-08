@@ -34,6 +34,7 @@ from compute_worker_diagnostics import describe as describe_worker_diagnostic, v
 from compute_placement import models_for_node
 from compute_scheduler import auto_candidates as select_auto_candidates
 from compute_setup import compose_text, env_text, validate_setup
+from worker.concurrency_calibration import evaluate as evaluate_concurrency, TTL as CALIBRATION_TTL, BUDGET as CALIBRATION_BUDGET, TOKENS as CALIBRATION_TOKENS, ROUNDS as CALIBRATION_ROUNDS
 
 router = APIRouter()
 
@@ -68,11 +69,26 @@ def _node_reserved(node):
             or bool(_parallel_reservations.get(node)) or node in _parallel_pending)
 
 
+def _calibrated_models(conn, now):
+    if (getattr(conn,"auto_concurrency",False) and conn.calibration
+            and conn.calibration.get("approved") and now<conn.calibration_until):
+        return set(conn.calibration["models"]) & conn.worker_calibrated_models
+    return set()
+
+
+def _effective_parallel_slots(conn, now):
+    if not getattr(conn,"concurrency_capable",False):
+        return 1
+    if getattr(conn,"auto_concurrency",False) and len(_calibrated_models(conn,now))!=2:
+        return 1
+    return conn.parallel_slots
+
+
 def _parallel_ready(conn, model, now):
-    return (getattr(conn, "concurrency_capable", False)
-            and conn.parallel_slots > 1
+    return (_effective_parallel_slots(conn,now)>1
             and now - conn.last_telemetry_at <= 30
-            and model in conn.parallel_ready_models)
+            and model in conn.parallel_ready_models
+            and (not getattr(conn,"auto_concurrency",False) or model in _calibrated_models(conn,now)))
 
 _started_reservations: dict[str, tuple[Any, str]] = {}
 _queue_waiters: OrderedDict[str, tuple[frozenset[str], float, float]] = OrderedDict()
@@ -83,6 +99,8 @@ _release_watch_task: asyncio.Task | None = None
 _smart_preload_task: asyncio.Task | None = None
 _smart_preload_demand: dict[str, float] = {}
 _smart_preload_attempts: dict[str, float] = {}
+_calibration_attempts: dict[str, float] = {}
+_calibration_task: asyncio.Task | None = None
 _latest_worker_release = ""
 _release_last_checked = 0
 
@@ -352,7 +370,7 @@ def queue_status():
                 "nodes":[{"node_id":node,"reserved":int(node in _reservations)+len(_parallel_reservations.get(node,{})),
                           "prefetch_reserved":int(node in _prefetch_reservations or node in _parallel_pending),
                           "prefetch_capable":conn.prefetch_capable,
-                          "concurrent_slots":getattr(conn,"parallel_slots",1) if getattr(conn,"concurrency_capable",False) else 1}
+                          "concurrent_slots":_effective_parallel_slots(conn,time.monotonic())}
                          for node,conn in list(_connections.items())[:250] if not conn.closed]}
 
 
@@ -767,7 +785,8 @@ def _public_node(row: dict[str, Any]) -> dict[str, Any]:
     concurrent=bool(conn and getattr(conn,"concurrency_capable",False))
     max_slots=min(maximum,max(1,_nonnegative_int(models.get("concurrent_max")))) if concurrent else 1
     models["concurrent_max"]=max_slots
-    models["concurrent_slots"]=min(max_slots,max(1,_nonnegative_int(models.get("concurrent_slots")))) if concurrent else 1
+    models["concurrent_slots"]=min(max_slots,_effective_parallel_slots(conn,time.monotonic())) if concurrent else 1
+    models["concurrency_calibration"]=conn.calibration if concurrent and getattr(conn,"auto_concurrency",False) else None
     models["concurrent_active"]=min(max_slots,_nonnegative_int(models.get("concurrent_active"))) if concurrent else 0
     active_models=models.get("concurrent_active_models")
     models["concurrent_active_models"]=list(dict.fromkeys(
@@ -836,6 +855,10 @@ class NodeConnection:
     runtime_capable: bool = False
     smart_preload_capable: bool = False
     concurrency_capable: bool = False
+    auto_concurrency: bool = False
+    calibration: dict | None = None
+    calibration_until: float = 0.0
+    worker_calibrated_models: set[str] = field(default_factory=set)
     parallel_slots: int = 1
     parallel_ready_models: frozenset[str] = field(default_factory=frozenset)
     resident_models: frozenset[str] = field(default_factory=frozenset)
@@ -1733,15 +1756,18 @@ async def compute_ws(ws: WebSocket):
         conn.runtime_capable=conn.runtime_capable and conn.prefetch_capable
         conn.smart_preload_capable=(conn.runtime_capable and
             type(data.get("smart_preload_protocol")) is int and data["smart_preload_protocol"] == 1)
-        conn.concurrency_capable=(conn.runtime_capable
+        protocol=data.get("concurrency_protocol")
+        conn.auto_concurrency=conn.runtime_capable and type(protocol) is int and protocol==2
+        # Compatibility for old explicitly opted-in v1 workers only. V2 needs
+        # no environment settings and starts uncalibrated (one active slot).
+        conn.concurrency_capable=conn.auto_concurrency or (conn.runtime_capable
             and os.getenv("AIPROXY_COMPUTE_CONCURRENT_ENABLED","0")=="1"
-            and type(data.get("concurrency_protocol")) is int
-            and data["concurrency_protocol"]==1)
+            and type(protocol) is int and protocol==1)
         await _activate_connection(conn)
         await conn.send({"type":"auth_ok","protocol":1,
                          **({"prefetch_protocol":1} if conn.prefetch_capable else {}),
                          **({"runtime_protocol":1} if conn.runtime_capable else {}),
-                         **({"concurrency_protocol":1} if conn.concurrency_capable else {})})
+                         **({"concurrency_protocol":2 if conn.auto_concurrency else 1} if conn.concurrency_capable else {})})
         # A node's policy may differ from the globally approved model list.
         await _send_node_policy(conn)
         await _send_release_notice(conn)
@@ -1789,6 +1815,10 @@ async def compute_ws(ws: WebSocket):
                         if isinstance(mid,str) and mid in conn.resident_models
                         and mid in CATALOG and CATALOG[mid]["ctx"]<=4096
                     ) if isinstance(eligible,list) else frozenset()
+                    if conn.auto_concurrency:
+                        calibrated=models.get("calibrated_models")
+                        conn.worker_calibrated_models={m for m in calibrated[:2]
+                            if isinstance(m,str) and m in conn.parallel_ready_models} if isinstance(calibrated,list) else set()
                 try:
                     previous = json.loads(old["models_json"]) if old else {}
                 except (TypeError, ValueError):
@@ -2339,6 +2369,89 @@ async def _smart_preload_loop():
             logging.getLogger(__name__).exception("Compute smart preload check failed")
 
 
+async def _auto_calibrate_once():
+    """One bounded calibration on an idle trusted worker; never cold-load."""
+    now=time.monotonic()
+    with _reservation_lock:
+        if _queue_waiters:
+            return
+    for node in list(_calibration_attempts):
+        if now-_calibration_attempts[node]>=CALIBRATION_TTL:
+            _calibration_attempts.pop(node,None)
+    for node_id,conn in list(_connections.items()):
+        if (not getattr(conn,"auto_concurrency",False) or conn.closed
+                or now-conn.last_telemetry_at>30 or node_id in _calibration_attempts
+                or len(conn.parallel_ready_models)<2 or now-conn.connected_at<60):
+            continue
+        row=_record(node_id)
+        if not row or row["revoked"] or not row["allow_private"]:
+            continue
+        state=_public_node(row)
+        models=state["models"]
+        if models.get("busy") or models.get("running_tasks"):
+            continue
+        # Favor cheap, already validated warm models; preserve recent user
+        # demand. Bound calibration to ~20 seconds, avoid slow model pairs.
+        rates={}
+        for mid in conn.parallel_ready_models:
+            bench=models.get("capabilities",{}).get(mid,{})
+            rate=bench.get("benchmark",{}).get("generation_tps")
+            if (bench.get("status")=="supported" and type(rate) in (int,float)
+                    and math.isfinite(rate) and rate>0
+                    and now-_smart_preload_demand.get(mid,-1e10)>120):
+                rates[mid]=rate
+        if len(rates)<2:
+            continue
+        pair=tuple(sorted(sorted(rates,key=lambda m:(-rates[m],m))[:2]))
+        expected=2*CALIBRATION_ROUNDS*CALIBRATION_TOKENS*sum(1/rates[m] for m in pair)
+        if expected>CALIBRATION_BUDGET*.65:
+            continue
+        with _reservation_lock:
+            if _queue_waiters:
+                return
+            if _node_reserved(node_id):
+                continue
+        _calibration_attempts[node_id]=now
+        try:
+            reply=await _dispatch(node_id,{"type":"command","action":"calibrate_concurrency",
+                                           "model":pair[0],"models":list(pair)},
+                                  timeout=CALIBRATION_BUDGET+40,idle_only=True)
+            result=evaluate_concurrency(reply.get("calibration"),pair,state["hardware"]["memory_limit_bytes"])
+            if _connections.get(node_id) is conn:
+                conn.calibration=result
+                conn.calibration_until=time.monotonic()+CALIBRATION_TTL
+                _event(node_id,"concurrency_calibration",status="approved" if result and result["approved"] else "sequential",
+                       detail="bounded pair throughput calibration")
+        except Exception:
+            if _connections.get(node_id) is conn:
+                conn.calibration=None
+            logging.getLogger(__name__).debug("Compute concurrency calibration skipped or failed")
+        return
+
+
+async def _auto_calibrate_loop():
+    while True:
+        await asyncio.sleep(30)
+        try:
+            await _auto_calibrate_once()
+        except Exception:
+            logging.getLogger(__name__).exception("Compute concurrency calibration check failed")
+
+
+async def _start_auto_calibration():
+    global _calibration_task
+    if _calibration_task is None or _calibration_task.done():
+        _calibration_task=asyncio.create_task(_auto_calibrate_loop())
+
+
+async def _stop_auto_calibration():
+    global _calibration_task
+    if _calibration_task is not None:
+        _calibration_task.cancel()
+        await asyncio.gather(_calibration_task,return_exceptions=True)
+        _calibration_task=None
+
+
 async def _start_smart_preload():
     global _smart_preload_task
     if os.getenv("AIPROXY_COMPUTE_SMART_PRELOAD", "1") != "1":
@@ -2364,4 +2477,6 @@ def install(app):
         app.router.on_shutdown.append(_stop_worker_release_watch)
         app.router.on_startup.append(_start_smart_preload)
         app.router.on_shutdown.append(_stop_smart_preload)
+        app.router.on_startup.append(_start_auto_calibration)
+        app.router.on_shutdown.append(_stop_auto_calibration)
         _installed = True

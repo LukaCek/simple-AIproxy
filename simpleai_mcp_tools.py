@@ -230,6 +230,7 @@ def _public_worker(node: dict) -> dict:
                    "concurrent_slots": models.get("concurrent_slots",1),
                    "concurrent_active": models.get("concurrent_active",0),
                    "concurrent_active_models": models.get("concurrent_active_models",[]),
+                   "concurrency_calibration": models.get("concurrency_calibration"),
                    "prefetch_pending": models.get("prefetch_pending",0),
                    "busy": bool(models.get("busy")), "disk_limit_bytes": models.get("disk_limit_bytes"),
                    "disk_used_bytes": models.get("disk_used_bytes"),

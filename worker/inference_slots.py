@@ -1,7 +1,7 @@
 """Session-local admission primitives for concurrent compute inference.
 
 No I/O or awaits here: callers must serialize decisions and make terminal
-release conditional on backend cleanup. Not wired to the live WSS protocol.
+release conditional on backend cleanup. The caller owns protocol admission.
 A resident model can own only one active run; the single waiting envelope
 is shared by the entire worker. Memory charges are *incremental* above
 the existing runtime residency ledger, not the model file size again.
@@ -52,8 +52,11 @@ class SlotManager:
     stopped. A fenced ledger rejects new work and promotion; the caller
     still owns cleanup of every returned active run. No automatic replay.
     """
-    def __init__(self, setting="1", *, cpu_budget=1, threads_per_run=1):
-        self.maximum = concurrency_limit(setting, cpu_budget, threads_per_run)
+    def __init__(self, setting="1", *, cpu_budget=1, threads_per_run=1, shared_cpu=False):
+        self.maximum = concurrency_limit(setting, cpu_budget, 1 if shared_cpu else threads_per_run)
+        if not 1 <= threads_per_run <= cpu_budget:
+            raise ValueError("invalid per-run thread budget")
+        self.shared_cpu = shared_cpu
         self.threads_per_run = threads_per_run
         self.active = {}
         self.pending = None
@@ -136,6 +139,6 @@ class SlotManager:
     def snapshot(self):
         return {"maximum": self.maximum, "active": len(self.active),
                 "prefetch": int(self.pending is not None),
-                "threads_reserved": len(self.active) * self.threads_per_run,
+                "threads_reserved": None if self.shared_cpu else len(self.active) * self.threads_per_run,
                 "incremental_ram_reserved": self.reserved_bytes,
                 "fenced": self.closed}

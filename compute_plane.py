@@ -352,7 +352,7 @@ def queue_status():
                 "nodes":[{"node_id":node,"reserved":int(node in _reservations)+len(_parallel_reservations.get(node,{})),
                           "prefetch_reserved":int(node in _prefetch_reservations or node in _parallel_pending),
                           "prefetch_capable":conn.prefetch_capable,
-                          "concurrent_slots":conn.parallel_slots if conn.concurrency_capable else 1}
+                          "concurrent_slots":getattr(conn,"parallel_slots",1) if getattr(conn,"concurrency_capable",False) else 1}
                          for node,conn in list(_connections.items())[:250] if not conn.closed]}
 
 

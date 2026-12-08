@@ -1,6 +1,6 @@
 # Compute and routing development roadmap
 
-Last verified: 2026-12-06. Baseline: main commit `8654019` (PR #79).
+Last verified: 2026-12-08. Production baseline: main commit `d8f1943` (PR #81); development PR #82 is not a production release.
 
 ## Design constraints
 
@@ -18,13 +18,13 @@ Last verified: 2026-12-06. Baseline: main commit `8654019` (PR #79).
 | 1 | Global request queue | Merged (#77) |
 | 2 | Negotiated one-item worker prefetch | Merged (#77) |
 | 3 | Opt-in routing preferences and queue budgets | Merged (#78); legacy default retained |
-| 4 | Multi-model runtime manager | Merged (#79); proxy deploy and worker CI successful; real multi-residency canary pending |
-| 5 | Concurrent inference | Planned; design and validation gated on step 4 |
+| 4 | Multi-model runtime manager + Smart Preload | Merged (#79, #81); Auto and multi-residency verified on real workers; automatic preload still needs a qualifying production test |
+| 5 | Concurrent inference | Development PR #82; opt-in implementation and tests, exact-head CI and hardware acceptance pending |
 | 6 | Capability benchmarking | Planned |
 | 7 | Adaptive routing / smart model selection | Shadow foundation merged (#76); enforcement and integration pending |
 | 8 | Production stabilization and staged activation | Planned |
 
-Four of eight roadmap steps are implemented, not four fully accepted production releases. Step 4 is awaiting hardware acceptance.
+Four of eight roadmap steps are merged. Step 5 is in development; neither a successful simulated test nor a merge with concurrency disabled is proof of real parallel inference.
 
 Earlier foundations: Inference Reliability (#71), Provider Health Score (#72, observe-only), Circuit Breaker (#74, shadow), Quota Management (#75, observe-only), and Adaptive Routing v1 (#76, shadow). Do not treat shadow decisions as enforced routing.
 
@@ -32,18 +32,18 @@ Earlier foundations: Inference Reliability (#71), Provider Health Score (#72, ob
 
 PR #79 introduced opt-in multi-model residency, conservative memory admission, LRU eviction, model-specific readiness/telemetry, cross-model warm prefetch, and per-runtime failure isolation. Proxy deployment and worker workflow for revision `8654019` both completed successfully. Production diagnostics on 2026-12-06 showed two connected workers on that revision; both were still configured for one resident model. This verifies rollout of the code, not actual multi-model residency.
 
-Follow [multi-model-runtime.md](multi-model-runtime.md) for the current configuration, compatibility, memory limits, and rollback. `WORKER_MAX_LOADED_MODELS=1` is the default; setting it to 2 is a separate operator opt-in.
+PR #81 changed the residency default to Auto, capped at four with RAM admission, and introduced idle-only Smart Preload. On 2026-12-07 both VOBLAK and luka-PC reported two ready resident models and runtime reuse. Follow [multi-model-runtime.md](multi-model-runtime.md) for the current configuration and rollback. Explicit one-model pin requires `WORKER_MAX_LOADED_MODELS=1` and `WORKER_MAX_LOADED_MODELS_PINNED=true`.
 
-## Next gate: finish step 4
+## Next gates: finish step 5.0 and validate step 5
 
-- [x] Merge implementation and regression coverage.
-- [x] Verify proxy deployment and AMD64/ARM64 worker build workflow.
-- [x] Verify at least one production worker has adopted the new revision.
-- [ ] Select one trusted canary with sufficient RAM; record baseline revision, memory limits and model load times.
-- [ ] Set `WORKER_MAX_LOADED_MODELS=2` on that worker only, preserve existing container resource limits and volumes, and recreate it during an idle maintenance window.
-- [ ] Run a bounded 9B → 0.8B → 9B test if both models fit and their contexts permit shared residency; otherwise select two eligible smaller models. Confirm both models remain ready, the second 9B request reuses the process, and no second simultaneous inference is dispatched.
-- [ ] Verify runtime telemetry, RAM admission/rejection, LRU behavior and cross-model warm prefetch. Exercise cancellation, failure isolation and reconnect in staging before any disruptive production test.
-- [ ] Check request outcomes and memory pressure; revert to one resident model if acceptance fails. Record measurements and outcome before advancing.
+- [x] Merge Auto residency and verify both proxy and native worker CI.
+- [x] Verify two real workers running the new revision and multiple ready models.
+- [x] Review Smart Preload's existing regression coverage.
+- [ ] Observe a genuine automatic preload with all eligibility conditions satisfied. On 2026-12-08 no safe spare warm replica was observed. Do not force eviction or bypass safeguards.
+- [ ] Complete exact-head CI for concurrent inference (PR #82), including native AMD64/ARM64 builds.
+- [ ] Deploy with concurrency disabled and verify existing inference compatibility.
+- [ ] Opt in one trusted worker; compare matched sequential vs parallel requests with actual overlapping runs, peak RAM, CPU, throughput and latency.
+- [ ] Enable Auto concurrency only after practical acceptance.
 
 Known operational issues to investigate separately: repeated model startup crashes on a low-memory worker, historical unstable/offline connections, and interrupted requests around a proxy restart. The exact startup-crash cause is not established. Do not mask these issues by enabling parallel inference.
 

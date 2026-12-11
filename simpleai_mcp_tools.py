@@ -97,6 +97,8 @@ TOOLS = [
     spec("set_model_policy", "Enable chosen model IDs globally; triggers worker policy sync and tests.",
          {"models":{"type":"array","items":string("Approved model ID",maxlen=80),"maxItems":80},
           **CONFIRM},("models","confirm"),write=True),
+    spec("set_admission_mode","Choose off, shadow (default), or measured early rejection for compute queue admission.",
+         {"mode":{"type":"string","enum":["off","shadow","enforce"]},**CONFIRM},("mode","confirm"),write=True),
     spec("set_concurrency_mode","Enable measured automatic worker concurrency or stop admitting additional parallel runs; existing leases drain.",
          {"mode":{"type":"string","enum":["auto","off"]},**CONFIRM},("mode","confirm"),write=True),
     spec("set_placement", "Choose automatic or manual worker placement.", 
@@ -605,6 +607,9 @@ async def execute(name: str, args: dict, app) -> dict:
     if name == "set_model_policy":
         _confirm(args)
         return {"policy":await compute.change_model_policy(_Body({"models":args["models"]}))}
+    if name == "set_admission_mode":
+        _confirm(args)
+        return await compute.update_admission(_Body({"mode":args["mode"]}))
     if name == "set_concurrency_mode":
         _confirm(args)
         return await compute.update_concurrency(_Body({"mode":args["mode"]}))

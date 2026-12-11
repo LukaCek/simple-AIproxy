@@ -32,7 +32,7 @@ from compute_catalog import (CATALOG, BUILTIN_CATALOG, MAX_CATALOG_MODELS,
 from compute_hf_catalog import lookup_gguf_models
 from compute_worker_diagnostics import describe as describe_worker_diagnostic, validate as validate_worker_diagnostic
 from compute_placement import models_for_node
-from compute_scheduler import auto_candidates as select_auto_candidates, service_estimate, workload_key, observed_remaining
+from compute_scheduler import auto_candidates as select_auto_candidates, service_estimate, workload_key, observed_remaining, estimate_tokens
 from compute_setup import compose_text, env_text, validate_setup
 from worker.concurrency_calibration import evaluate as evaluate_concurrency, TTL as CALIBRATION_TTL, BUDGET as CALIBRATION_BUDGET, TOKENS as CALIBRATION_TOKENS, ROUNDS as CALIBRATION_ROUNDS
 
@@ -239,23 +239,19 @@ def _warm_now(conn, endpoint, now):
     model=endpoint.get("model")
     if conn.runtime_capable:
         return model in conn.resident_models
-    return model==getattr(conn,"legacy_ready_model",None)
-
-
-def _cost(endpoint,conn,payload,now):
-    warm=_warm_now(conn,endpoint,now)
-    return service_estimate(endpoint,payload,warm=warm)
+    return isinstance(model,str) and model==getattr(conn,"legacy_ready_model",None)
 
 
 def _lease_remaining(node,conn,now,*,observed=False):
     """Estimate only a known active sequential lease, never maintenance or
     stale sessions. Parallel/pending/unknown work is deliberately uncertain."""
-    if _parallel_reservations.get(node) or node in _parallel_pending:
+    if (_parallel_reservations.get(node) or node in _parallel_pending
+            or now-conn.last_telemetry_at>30):
         return None
     token=_reservations.get(node)
     item=_lease_predictions.get(token)
     if (item is None or item["conn"] is not conn or item["started"] is None
-            or node in _prefetch_reservations):
+            or (not observed and node in _prefetch_reservations)):
         return None
     age=max(0,now-item["started"])
     if observed:
@@ -266,18 +262,16 @@ def _lease_remaining(node,conn,now,*,observed=False):
     return seconds-age
 
 
-def _note_lease(node,token,conn,endpoint,payload,prefetched,now):
-    warm=_warm_now(conn,endpoint,now)
+def _note_lease(node,token,conn,key,estimate,prefetched):
     _lease_predictions[token]={"node":node,"conn":conn,
-        "key":workload_key(endpoint.get("model"),payload,warm),
-        "estimate":_cost(endpoint,conn,payload,now),
-        "started":None,"prefetched":prefetched}
+        "key":key,"estimate":estimate,"started":None,
+        "prefetched":prefetched,"parallel":False}
 
 
 def _observe_lease_completion(token,now):
     with _reservation_lock:
         item=_lease_predictions.get(token)
-        if item is None or item["started"] is None:
+        if item is None or item["started"] is None or item["parallel"]:
             return
         conn=item["conn"]
         if conn.closed or _connections.get(item["node"]) is not conn:
@@ -307,6 +301,18 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_pr
     enqueued_at = time.monotonic()
     deadline = enqueued_at + max(0, timeout)
     ids = frozenset(e["node_id"] for e in candidates)
+    # Serialize the request size once outside the scheduler lock. Only bounded
+    # numeric estimates are consulted by the polling loop.
+    profiles={}
+    if inference and payload is not None:
+        tokens=estimate_tokens(payload)
+        for e in candidates:
+            profiles[e["node_id"]]={warm:(
+                workload_key(e.get("model"),payload,warm,tokens=tokens),
+                service_estimate(e,payload,warm=warm,tokens=tokens))
+                for warm in (False,True)}
+    def cost(e,c,now):
+        return profiles[e["node_id"]][_warm_now(c,e,now)][1]
     with _reservation_lock:
         if len(_queue_waiters) >= _MAX_QUEUE:
             _queue_counts["full"] += 1
@@ -324,6 +330,8 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_pr
                 # Earlier requests only contend for workers they can use.
                 if now>=deadline and (not first_pass or timeout>0):
                     _queue_counts["timed_out"]+=1
+                    if admission_observed:
+                        _queue_counts["admission_shadow_timed_out"]+=1
                     raise ComputeQueueError("wait_timeout")
                 first_pass = False
                 earlier = set()
@@ -340,38 +348,37 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_pr
                 if inference and payload is not None:
                     def rank(entry):
                         e,c=entry
-                        cost=_cost(e,c,payload,now)
-                        return (not _warm_now(c,e,now),cost if cost is not None else float("inf"))
+                        seconds=cost(e,c,now)
+                        return (not _warm_now(c,e,now),seconds if seconds is not None else float("inf"))
                     online.sort(key=rank)
                 phases=("idle","parallel","prefetch") if allow_prefetch else ("idle","parallel")
+                preferred_prefetch=None
                 # A warm prefetch may beat a cold idle worker by a wide margin.
                 # Only reorder this request's choices (never bypass FIFO).
                 if inference and payload is not None and allow_prefetch and now-enqueued_at<5:
                     idle=[(e,c) for e,c in online if e["node_id"] not in earlier
                           and not _node_reserved(e["node_id"])]
                     if idle and all(not _warm_now(c,e,now) for e,c in idle):
-                        costs=[_cost(e,c,payload,now) for e,c in idle]
+                        costs=[cost(e,c,now) for e,c in idle]
                         if all(v is not None for v in costs):
                             for e,c in online:
                                 node=e["node_id"]
                                 rem=_lease_remaining(node,c,now)
-                                cost=_cost(e,c,payload,now)
+                                seconds=cost(e,c,now)
                                 started=_started_reservations.get(_reservations.get(node))
                                 if (node not in earlier and c.prefetch_capable and _warm_now(c,e,now)
-                                        and rem is not None and cost is not None and started
+                                        and rem is not None and seconds is not None and started
                                         and started[0] is c
                                         and (started[1]==e["model"] or c.runtime_capable)
-                                        and rem+2<deadline-now and rem+cost+5<min(costs)*.8):
-                                    phases=("prefetch","idle","parallel")
-                                    # Ensure the measured eligible choice is tried first.
-                                    online.remove((e,c))
-                                    online.insert(0,(e,c))
+                                        and rem+2<deadline-now and rem+seconds+5<min(costs)*.8):
+                                    preferred_prefetch=node
+                                    phases=("preferred_prefetch","idle","parallel","prefetch")
                                     break
                 for phase in phases:
-                    prefetch = phase == "prefetch"
+                    prefetch = phase in ("prefetch","preferred_prefetch")
                     for e,conn in online:
                         node=e["node_id"]
-                        if node in earlier:
+                        if node in earlier or (phase=="preferred_prefetch" and node!=preferred_prefetch):
                             continue
                         current=_reservations.get(node)
                         active=_parallel_reservations.get(node, {})
@@ -415,15 +422,19 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_pr
                         if prefetch:
                             _queue_counts["prefetched"]+=1
                         if inference and payload is not None:
-                            _note_lease(node,token,conn,e,payload,prefetch,now)
-                            _queue_counts["warm_assigned" if _warm_now(conn,e,now) else "cold_assigned"]+=1
+                            resident=_warm_now(conn,e,now)
+                            key,seconds=profiles[node][resident]
+                            _note_lease(node,token,conn,key,seconds,prefetch)
+                            _queue_counts["warm_assigned" if resident else "cold_assigned"]+=1
+                        if admission_observed:
+                            _queue_counts["admission_shadow_admitted"]+=1
                         return e,token,conn,prefetch,deadline
                 if not online:
                     _queue_counts["offline"]+=1
                     raise ComputeQueueError("no_online_worker")
                 # Shadow by default: remaining service time is statistical,
                 # not a promise. Only explicit enforce mode may reject.
-                if inference and payload is not None and not admission_observed and timeout>=5 and admission_mode()!="off":
+                if inference and payload is not None and not admission_observed and timeout>=5 and deadline-now>=2 and admission_mode()!="off":
                     residuals=[_lease_remaining(e["node_id"],c,now,observed=True)
                                for e,c in online]
                     if (residuals and all(v is not None for v in residuals)
@@ -435,6 +446,8 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_pr
                             raise ComputeQueueError("predicted_wait_exceeded")
                 if now>=deadline:
                     _queue_counts["timed_out"]+=1
+                    if admission_observed:
+                        _queue_counts["admission_shadow_timed_out"]+=1
                     raise ComputeQueueError("wait_timeout")
             await asyncio.sleep(min(.05,max(0,deadline-time.monotonic())))
     except asyncio.CancelledError:
@@ -1250,6 +1263,9 @@ async def _stream(node_id: str, model: str, payload: dict[str, Any], *,
                 if (token in _parallel_reservations.get(node_id,{})
                         or (pending is not None and pending[0]==token)):
                     message["concurrent_run"]=True
+                    lease=_lease_predictions.get(token)
+                    if lease is not None:
+                        lease["parallel"]=True
             if prefetched:
                 message["queue_wait_ms"]=max(1,int((deadline-time.monotonic())*1000))
             await conn.send(message)
@@ -1781,13 +1797,21 @@ async def forward(endpoint: dict[str, Any], payload: dict[str, Any], *,
                               "type":"compute_error","code":reason}}
             yield b"data: "+json.dumps(payload,separators=(",",":")).encode()+b"\n\n"
         finally:
-            await stream.aclose()
-            await cleanup(outcome,reason)
+            with CancelScope(shield=True):
+                try:
+                    await stream.aclose()
+                finally:
+                    await cleanup(outcome,reason)
 
     response=_ComputeStreamingResponse(reserved_stream(),node_id,token)
     # ASGI can fail before the prepared iterator is started. In that case
     # closing an unstarted generator does not execute its finally block.
-    response._prepared_cleanup=lambda: cleanup("cancelled","client_cancelled")
+    async def close_prepared():
+        try:
+            await stream.aclose()
+        finally:
+            await cleanup("cancelled","client_cancelled")
+    response._prepared_cleanup=close_prepared
     return response
 
 

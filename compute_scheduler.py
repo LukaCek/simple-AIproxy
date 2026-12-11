@@ -105,7 +105,7 @@ def auto_candidates(endpoints: list[dict[str, Any]], payload: dict[str, Any],
     return order_candidates([e for e in endpoints if e["model"] == chosen], payload)
 
 
-def service_estimate(endpoint, payload, *, warm):
+def service_estimate(endpoint, payload, *, warm, tokens=None):
     """Measured service estimate (seconds); no optimistic invented rates."""
     metrics=endpoint.get("compute_metrics",{})
     bench=metrics.get("benchmark",{}) if isinstance(metrics,dict) else {}
@@ -120,12 +120,12 @@ def service_estimate(endpoint, payload, *, warm):
         load=_safe(bench.get("load_seconds"),-1.,0.,3600.)
         if load<0:
             return None
-    inp,out=estimate_tokens(payload)
+    inp,out=tokens if tokens is not None else estimate_tokens(payload)
     return min(3600.,load+inp/prompt+out/generation)
 
 
-def workload_key(model,payload,warm):
-    inp,out=estimate_tokens(payload)
+def workload_key(model,payload,warm,*,tokens=None):
+    inp,out=tokens if tokens is not None else estimate_tokens(payload)
     def bucket(value,edges):
         return sum(value>edge for edge in edges)
     return (model,bucket(inp,(256,1024,4096)),bucket(out,(32,128,512)),bool(warm))

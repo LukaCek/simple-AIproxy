@@ -1,81 +1,65 @@
 {% extends "layout.html" %}
 {% block content %}
-<section class="overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm">
-  <div class="flex flex-col gap-3 border-b border-slate-200 px-6 py-5 md:flex-row md:items-center md:justify-between">
+{% import "_log_cells.html" as lc %}
+<section class="overflow-hidden rounded-3xl border border-slate-200 bg-white">
+  <div class="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 px-4 py-4 sm:px-5">
     <div>
       <h2 class="text-xl font-semibold text-slate-950">Request Logs</h2>
-      <p class="mt-1 text-sm text-slate-500">Click a row to inspect the exact prompt, output, error and request metadata.</p>
+      <p class="mt-1 text-sm text-slate-500">Open a request for its full ID, timing and payload.</p>
     </div>
-    <div class="rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-500">
-      {{ logs|length }} recent calls
-    </div>
+    <div id="recentLogCount" class="rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-500">{{ logs|length }} recent calls</div>
   </div>
 
   <div class="overflow-x-auto">
-    <table class="min-w-full border-separate border-spacing-0 text-left text-xs text-slate-600">
-      <thead class="sticky top-0 z-10 bg-white text-[11px] uppercase tracking-wide text-slate-500 shadow-[inset_0_-1px_0_#e2e8f0]">
-        <tr>
-          <th class="whitespace-nowrap px-4 py-3 font-semibold">Time</th>
-          <th class="whitespace-nowrap px-4 py-3 font-semibold">Type</th>
-          <th class="whitespace-nowrap px-4 py-3 font-semibold">Status</th>
-          <th class="whitespace-nowrap px-4 py-3 font-semibold">Request ID</th>
-          <th class="whitespace-nowrap px-4 py-3 font-semibold">Provider</th>
-          <th class="whitespace-nowrap px-4 py-3 font-semibold">Model</th>
-          <th class="whitespace-nowrap px-4 py-3 text-right font-semibold">Duration</th>
-          <th class="whitespace-nowrap px-4 py-3 text-right font-semibold">TTFT</th>
-          <th class="whitespace-nowrap px-4 py-3 font-semibold">Key Hash</th>
-          <th class="whitespace-nowrap px-4 py-3 font-semibold">Key Name</th>
-          <th class="whitespace-nowrap px-4 py-3 font-semibold">Prompt</th>
-        </tr>
+    <table class="request-log-table w-full table-fixed border-separate border-spacing-0 text-left text-sm">
+      <colgroup><col class="log-when"><col class="log-status"><col class="log-key"><col class="log-route"><col class="log-timing"><col class="log-preview"></colgroup>
+      <thead class="bg-slate-50 text-xs font-medium text-slate-500">
+        <tr><th scope="col">Time <span class="font-normal">UTC</span></th><th scope="col">Status</th><th scope="col">Key name</th><th scope="col">Model / provider</th><th scope="col">Total / TTFT</th><th scope="col">Prompt</th></tr>
       </thead>
       <tbody class="divide-y divide-slate-100 bg-white">
         {% for log in logs %}
-        <tr
-          class="group cursor-pointer transition hover:bg-sky-50/70 focus-within:bg-sky-50"
-          role="button"
-          tabindex="0"
-          data-log-id="{{ log.id }}"
-          onclick="openLogModal('{{ log.id }}')"
-          onkeydown="if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openLogModal('{{ log.id }}'); }"
-        >
-          <td class="whitespace-nowrap px-4 py-3 font-medium text-slate-700">{{ (log.created_at or log.started_at or '-')|replace('T', ' ') }}</td>
-          <td class="whitespace-nowrap px-4 py-3">
-            <span class="inline-flex items-center gap-1 rounded-full border border-sky-200 bg-sky-50 px-2 py-1 text-[11px] font-semibold text-sky-700">
-              ✦ {{ log.type }}
-            </span>
-          </td>
-          <td class="whitespace-nowrap px-4 py-3">
-            {% if log.status_code and log.status_code >= 200 and log.status_code < 300 %}
-            <span class="inline-flex rounded-full bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 ring-1 ring-emerald-200">Success</span>
-            {% else %}
-            <span class="inline-flex rounded-full bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-700 ring-1 ring-rose-200">Failure</span>
-            {% endif %}
-          </td>
-          <td class="whitespace-nowrap px-4 py-3 font-mono text-[11px] text-sky-700">{{ log.request_id }}</td>
-          <td class="whitespace-nowrap px-4 py-3 text-slate-700">{{ log.provider_name or '-' }}</td>
-          <td class="whitespace-nowrap px-4 py-3">
-            <span class="inline-flex max-w-48 items-center gap-1 truncate rounded-full bg-slate-100 px-2 py-1 font-medium text-slate-700" title="{{ log.provider_model or log.requested_model or '-' }}">
-              ⚙ {{ log.provider_model or log.requested_model or '-' }}
-            </span>
-          </td>
-          <td class="whitespace-nowrap px-4 py-3 text-right tabular-nums text-slate-700">{{ log.duration }}</td>
-          <td class="whitespace-nowrap px-4 py-3 text-right tabular-nums text-slate-700">{{ log.first_response }}</td>
-          <td class="whitespace-nowrap px-4 py-3 font-mono text-[11px] text-slate-500">{{ log.api_key_hash }}</td>
-          <td class="whitespace-nowrap px-4 py-3 text-slate-600">{{ log.api_key_name or '-' }}</td>
-          <td class="max-w-sm truncate px-4 py-3 text-slate-500" title="{{ log.prompt or '' }}">{{ log.prompt or '-' }}</td>
+        <tr class="cursor-pointer transition hover:bg-sky-50/70 focus-within:bg-sky-50"
+            role="button" tabindex="0" data-log-id="{{ log.id }}"
+            onclick="openLogModal('{{ log.id }}')"
+            onkeydown="if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openLogModal('{{ log.id }}'); }">
+          {{ lc.cells(log) }}
         </tr>
         <script type="application/json" id="log-json-{{ log.id }}">{{ log.modal_payload|tojson }}</script>
         {% else %}
-        <tr>
-          <td colspan="11" class="px-4 py-10 text-center text-slate-500">No logs yet.</td>
-        </tr>
+        <tr><td colspan="6" class="py-10 text-center text-slate-500">No logs yet.</td></tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
 </section>
+<style>
+.request-log-table :is(th,td) { padding: .5rem .75rem; vertical-align: middle; }
+.request-log-table .log-when { width: 5.25rem; }
+.request-log-table .log-status { width: 7rem; }
+.request-log-table .log-key { width: 21%; }
+.request-log-table .log-route { width: 26%; }
+.request-log-table .log-timing { width: 7rem; }
+.request-log-table .log-primary, .request-log-table .log-secondary { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.request-log-table .log-secondary { font-size:.72rem; color:#aaa; margin-top:.125rem; }
+#logModal .log-state, .request-log-table .log-state { padding:.16rem .45rem; border-radius:.4rem; display:inline-block; font-size:.72rem; font-weight:600; }
+#logModal .log-state-ok, .request-log-table .log-state-ok { background:#142a21; color:#80dfac; }
+#logModal .log-state-error, .request-log-table .log-state-error { background:#351d23; color:#ff9aab; }
+#logModal .log-state-wait, .request-log-table .log-state-wait { background:#302619; color:#ffd18b; }
+@media (max-width: 1030px) {
+  .request-log-table .log-preview, .request-log-table :is(th,td):nth-child(6) { display:none; }
+  .request-log-table .log-route { width:auto; }
+}
+@media (max-width: 640px) {
+  .request-log-table :is(th,td) { padding:.48rem .35rem; }
+  .request-log-table .log-when { width:3.85rem; }
+  .request-log-table .log-status { width:4.55rem; }
+  .request-log-table .log-key { width:27%; }
+  .request-log-table .log-timing, .request-log-table :is(th,td):nth-child(5) { display:none; }
+  #logModal .log-state, .request-log-table .log-state { font-size:.65rem; padding:.14rem .26rem; }
+}
+</style>
 
-<div id="logModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm" onclick="if (event.target === this) closeLogModal()">
+<div id="logModal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm" onclick="if (event.target === this) closeLogModal()">
   <div class="flex max-h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-3xl bg-white shadow-2xl ring-1 ring-slate-200">
     <div class="flex items-start justify-between gap-4 border-b border-slate-200 px-6 py-4">
       <div>
@@ -85,7 +69,7 @@
         </div>
         <p id="modalSubtitle" class="mt-1 text-sm text-slate-500"></p>
       </div>
-      <button type="button" class="rounded-full border border-slate-200 bg-white px-3 py-1.5 text-sm font-medium text-slate-600 hover:bg-slate-50" onclick="closeLogModal()">Close ✕</button>
+      <button type="button" class="rounded-full border border-slate-200 bg-white px-3 py-1.5 text-sm font-medium text-slate-600 hover:bg-slate-50" id="closeLogDetails" onclick="closeLogModal()">Close ✕</button>
     </div>
 
     <div class="overflow-y-auto p-6">
@@ -140,19 +124,23 @@
     return String(value).replace(/[&<>'"]/g, (char) => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[char]));
   }
 
+  let previousLogFocus = null;
   function openLogModal(id) {
     const log = readLogPayload(id);
     if (!log) return;
     const ok = Number(log.status_code) >= 200 && Number(log.status_code) < 300;
-    document.getElementById('modalTitle').textContent = `${log.type || 'LLM'} · ${log.request_id || ('log-' + id)}`;
+    document.getElementById('modalTitle').textContent = `${log.type || 'LLM'} request`;
+    previousLogFocus = document.activeElement;
     document.getElementById('modalSubtitle').textContent = `${shortTime(log.created_at || log.started_at)} · ${log.provider_name || '-'} → ${log.provider_model || log.requested_model || '-'}`;
     const status = document.getElementById('modalStatus');
-    status.textContent = ok ? `Success ${log.status_code || ''}` : `Failure ${log.status_code || ''}`;
-    status.className = ok
-      ? 'rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-200'
-      : 'rounded-full bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 ring-1 ring-rose-200';
+    const pending = Boolean(log.running);
+    const streamIssue = ['interrupted', 'cancelled'].includes(log.stream_outcome);
+    status.textContent = pending ? 'Running' : streamIssue
+      ? 'Stream ' + log.stream_outcome : `${ok ? 'Success' : 'Failed'} ${log.status_code || ''}`.trim();
+    status.className = 'log-state ' + (pending || streamIssue ? 'log-state-wait' : ok ? 'log-state-ok' : 'log-state-error');
 
     const fields = [
+      ['Request ID', log.request_id || ('log-' + id)],
       ['Created', shortTime(log.created_at)],
       ['Started', shortTime(log.started_at)],
       ['First response', shortTime(log.first_response_at)],
@@ -173,11 +161,14 @@
     document.getElementById('modalRaw').textContent = JSON.stringify(log, null, 2);
     document.getElementById('logModal').classList.remove('hidden');
     document.getElementById('logModal').classList.add('flex');
+    document.getElementById('closeLogDetails').focus();
   }
 
   function closeLogModal() {
+    if (document.getElementById('logModal').classList.contains('hidden')) return;
     document.getElementById('logModal').classList.add('hidden');
     document.getElementById('logModal').classList.remove('flex');
+    previousLogFocus?.focus();
   }
 
   document.addEventListener('keydown', (event) => {

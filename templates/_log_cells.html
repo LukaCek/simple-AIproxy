@@ -1,0 +1,19 @@
+{% macro cells(log) -%}
+  {% set when = log.created_at or log.started_at or '' %}
+  {% set model = log.provider_model or log.requested_model or '—' %}
+  {% set provider = log.provider_name or '—' %}
+  {% set key_name = log.api_key_name or '—' %}
+  {% set outcome = log.stream_outcome or (log.modal_payload or {}).get('stream_outcome') %}
+  {% set ok = log.status_code and 200 <= log.status_code < 300 %}
+  <td class="tabular-nums"><time datetime="{{ when }}" title="{{ when }}"><span class="log-primary">{{ when[11:16] or '—' }}</span><span class="log-secondary">{{ when[8:10] ~ '.' ~ when[5:7] ~ '.' if when|length >= 10 else '' }}</span></time></td>
+  <td>
+    {% if outcome in ('cancelled', 'interrupted') %}<span class="log-state log-state-wait">{{ outcome|capitalize }}</span>
+    {% elif ok %}<span class="log-state log-state-ok">Success</span>
+    {% else %}<span class="log-state log-state-error">Failed</span>{% endif %}
+    <span class="log-secondary">{{ log.type or 'LLM' }}</span>
+  </td>
+  <td title="{{ key_name }}"><strong class="log-primary">{{ key_name }}</strong></td>
+  <td title="{{ model }} · {{ provider }}"><span class="log-primary">{{ model }}</span><span class="log-secondary">{{ provider }}</span></td>
+  <td class="tabular-nums"><span class="log-primary">{{ log.duration or '—' }}</span><span class="log-secondary">{{ log.first_response or '—' }}</span></td>
+  <td><span class="log-primary text-slate-500" title="{{ log.prompt or '' }}">{{ log.prompt or '—' }}</span></td>
+{%- endmacro %}

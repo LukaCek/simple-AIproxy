@@ -29,7 +29,11 @@
   const id=x=>document.getElementById(x);
   const el=(tag,cls,value)=>{const e=document.createElement(tag);e.className=cls;if(value!==undefined)e.textContent=String(value);return e;};
   const num=v=>Number.isFinite(v)?v.toLocaleString():"—";
-  const date=v=>Number.isFinite(v)?new Date(v*1000).toLocaleString():"Unknown";
+  const dateStyle=new Intl.DateTimeFormat(undefined,{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"});
+  const date=v=>{
+    const d=new Date(v*1000);
+    return Number.isFinite(v)&&Number.isFinite(d.getTime())?dateStyle.format(d):"Unknown";
+  };
   const stat=(label,value)=>{const e=el("div","rounded-lg bg-slate-50 p-2 min-w-0");e.append(el("p","text-xs text-slate-500",label),el("p","text-sm font-semibold tabular-nums break-words",value));return e;};
   function meter(value,max){
     const bar=el("div","h-2 bg-slate-100 rounded-full overflow-hidden mt-2");

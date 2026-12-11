@@ -1,120 +1,89 @@
 {% extends "layout.html" %}
 {% block content %}
-<section class="space-y-6">
-  <div class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div><h2 class="text-xl font-semibold">Worker dashboard <span class="text-sm font-normal text-slate-500">· Live</span></h2>
-      <p id="live-status" role="status" class="mt-1 text-xs text-slate-500">Waiting for telemetry…</p></div>
-      <div class="flex gap-2"><button id="live-toggle" type="button" class="rounded-lg border px-3 py-2 text-sm" aria-pressed="true">Pause live</button>
+<style>
+  #compute-page .compute-heading { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.75rem; }
+  #compute-page .compute-eyebrow { color:var(--muted); font-size:.65rem; letter-spacing:.13em; font-weight:700; margin-bottom:.35rem; }
+  #compute-page .compute-controls { display:flex; flex-wrap:wrap; gap:.45rem; }
+  #compute-page .compute-controls button:hover { background:var(--inset); }
+  #compute-page .compute-overview { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.75rem; }
+  #compute-page .compute-totals { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:.45rem; }
+  #compute-page .compute-totals > div { background:var(--surface); border:1px solid var(--line); display:flex; flex-direction:column; justify-content:center; min-width:0; }
+  #compute-page .compute-totals p { margin:0; }
+  #compute-page .compute-workers { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,23rem),1fr)); gap:.75rem; align-items:start; }
+  #compute-page .compute-empty { grid-column:1/-1; }
+  #compute-page .compute-card { min-width:0; overflow-wrap:anywhere; scroll-margin-top:5rem; }
+  #compute-page .compute-name { margin:0; padding:1rem 1rem 0; }
+  #compute-page .compute-card-live { padding:.35rem 1rem .9rem; }
+  #compute-page .compute-card-live > * + * { margin-top:.4rem; }
+  #compute-page summary { cursor:pointer; }
+  #compute-page :is(.compute-panel,.compute-node-tools,.compute-trends) > summary { padding:.7rem 1rem; }
+  #compute-page :is(.compute-node-tools,.compute-trends) { border-top:1px solid var(--line); font-size:.85rem; }
+  #compute-page details[open] > summary { color:var(--ink); }
+  #compute-page .compute-trends > div { padding:0 1rem .9rem; }
+  #compute-page .compute-details { padding:0 1rem 1rem; }
+  #compute-page .compute-mini { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.4rem; }
+  #compute-page[data-focus="true"] :is(.compute-node-tools,.compute-admin-action) { display:none; }
+  #compute-page [hidden] { display:none; }
+  @media(max-width:980px) {
+    #compute-page .compute-overview { grid-template-columns:minmax(0,1fr); }
+  }
+  @media(max-width:390px) {
+    #compute-page .compute-totals > div { padding:.5rem; }
+    #compute-page .compute-totals > div p:first-child { font-size:.67rem; }
+  }
+</style>
+<section id="compute-page" class="space-y-5">
+  <header class="compute-heading">
+    <div>
+      <p class="compute-eyebrow">WORKSPACE / COMPUTE</p>
+      <h2 class="text-2xl font-semibold">Workers</h2>
+      <p id="live-status" role="status" class="mt-1 text-xs text-slate-500">Waiting for telemetry…</p>
+    </div>
+    <div class="compute-controls">
+      <button id="live-toggle" type="button" class="rounded-lg border px-3 py-2 text-sm" aria-pressed="true">Pause live</button>
       <button id="live-refresh" type="button" class="rounded-lg border px-3 py-2 text-sm">Refresh now</button>
-      <button id="live-focus" type="button" class="rounded-lg border px-3 py-2 text-sm" aria-pressed="false">Focus view</button></div>
+      <button id="live-focus" type="button" class="rounded-lg border px-3 py-2 text-sm" aria-pressed="false">Focus view</button>
+      <a href="/admin/compute-setup" class="compute-admin-action rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white">Add worker</a>
     </div>
-    <div id="live-totals" class="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4"></div>
-    <div id="live-workers" class="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3"></div>
-    <p id="live-runtime-status" role="status" class="mt-2 text-xs text-slate-500">Connecting to live telemetry…</p>
-    <div class="mt-4 border-t border-slate-200 pt-4">
+  </header>
+  <div id="notice" role="status" class="hidden rounded-lg border p-3 text-sm"></div>
+  <div class="compute-overview">
+    <div id="live-totals" class="compute-totals" aria-label="Worker totals"></div>
+    <div class="compute-queue rounded-xl border border-slate-200 bg-white p-3">
       <h3 class="font-semibold">Global compute queue</h3>
-      <p id="compute-queue-status" role="status" class="mt-2 text-sm text-slate-600">Loading queue…</p>
-      <div id="compute-queue-workers" class="mt-2 grid grid-cols-2 sm:grid-cols-4 gap-2"></div>
-      <p class="text-xs text-slate-500 mt-1">One active reservation and at most one prefetch per upgraded worker. Reservations are not proof of running inference. In-memory queue.</p>
+      <p id="compute-queue-status" role="status" class="mt-1 text-sm text-slate-600">Loading queue…</p>
+      <details class="mt-2 text-xs text-slate-500">
+        <summary>Queue counters</summary>
+        <div id="compute-queue-workers" class="mt-2 grid grid-cols-2 sm:grid-cols-4 gap-2"></div>
+        <p class="mt-1">One active reservation and at most one prefetch per upgraded worker. Reservations are not proof of running inference. In-memory queue.</p>
+      </details>
     </div>
-    <div class="mt-4 border-t border-slate-200 pt-4">
-      <div class="flex flex-wrap justify-between items-center gap-2">
-        <h3 class="font-semibold">Inference reliability</h3>
-        <label class="text-xs">Period <select id="reliability-hours" class="rounded-lg border p-2"><option value="24">Last 24h</option><option value="168">Last 7 days</option><option value="1">Last hour</option></select></label>
-      </div>
-      <div id="reliability-metrics" class="mt-2 grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-2"></div>
-      <p id="reliability-status" class="mt-2 text-xs text-slate-500">Loading inference audit…</p>
-      <p class="text-xs text-slate-500">Worker attempts, not delivery receipts. First output latency includes preparation and prompt processing; not an exact token clock. No historical backfill.</p>
-    </div>
-    <p class="mt-3 text-xs text-slate-500">Runtime updates about every second. Live TPS is measured from decoded tokens; benchmark speed is shown separately. Older workers show basic telemetry only.</p>
-    <a id="live-management-link" href="#worker-details" class="mt-3 inline-block text-sm underline">Worker settings and diagnostics</a>
   </div>
 
-  <div id="worker-management" class="space-y-6">
-  <div class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-    <h2 class="text-xl font-semibold">Compute nodes</h2>
-    <p class="mt-2 text-sm text-slate-600">Outbound-only CPU workers. Unknown or friend's computers are untrusted by default. Each machine must enroll with a one-time token.</p>
-    <div class="mt-4 flex flex-wrap gap-3">
-      <a href="/admin/compute-setup" class="rounded-xl bg-slate-900 px-4 py-2 text-sm font-medium text-white">Add worker (setup wizard)</a>
-      <button id="enroll" class="rounded-xl border px-4 py-2 text-sm font-medium">Generate enrollment token manually</button>
-      <button onclick="location.reload()" class="rounded-xl border px-4 py-2 text-sm">Refresh nodes</button>
-    </div>
-    <div id="token-panel" class="mt-4 hidden rounded-xl border border-amber-200 bg-amber-50 p-4">
-      <p class="font-medium">Token (shown once)</p>
-      <code id="token" class="mt-2 block break-all text-sm"></code>
-      <p class="mt-2 text-sm">Use it in WORKER_ENROLLMENT_TOKEN inside worker/.env on the remote Docker host. Once enrolled, the worker stores its own identity.</p>
+  <div class="compute-heading">
+    <div>
+      <h3 class="font-semibold">Live workers</h3>
+      <p id="live-runtime-status" role="status" class="mt-1 text-xs text-slate-500">Connecting to live telemetry…</p>
     </div>
   </div>
-  <details class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-    <summary class="cursor-pointer text-lg font-semibold">Models managed by SimpleAI Proxy</summary>
-    <div class="mt-3 flex flex-wrap items-center gap-3 rounded-lg bg-slate-50 p-3 text-sm">
-      <label for="placement">Model placement</label>
-      <select id="placement" class="rounded-lg border p-2">
-        <option value="manual" {{ 'selected' if placement_mode == 'manual' else '' }}>Manual (existing behavior)</option>
-        <option value="auto" {{ 'selected' if placement_mode == 'auto' else '' }}>Automatic per worker (RAM and disk limits)</option>
-      </select>
-      <button type="button" id="save-placement" class="rounded-lg border px-3 py-2">Save placement mode</button>
-    </div>
-    <div class="mt-3 flex flex-wrap items-center gap-3 rounded-lg bg-slate-50 p-3 text-sm">
-      <label for="concurrency-mode">Concurrent inference</label>
-      <select id="concurrency-mode" class="rounded-lg border p-2">
-        <option value="auto" {{ 'selected' if concurrency_mode == 'auto' else '' }}>Automatic (measured benefit only)</option>
-        <option value="off" {{ 'selected' if concurrency_mode == 'off' else '' }}>Off (drain active requests)</option>
-      </select>
-      <button type="button" id="save-concurrency-mode" class="rounded-lg border px-3 py-2">Save concurrency mode</button>
-    </div>
-    <p class="mt-2 text-sm text-slate-600">Approve GGUF models here; selected models are automatically delivered to connected workers over WSS and CPU-tested (when assigned). Auto placement considers each worker's RAM/disk limits. Models are checksum pinned, so changing the repository does not silently change deployed weights. A worker stays sequential until the proxy validates a useful warm-model pair.</p>
-    <div class="mt-4 rounded-xl border border-slate-200 p-4 space-y-3">
-      <h3 class="text-sm font-semibold">Add GGUF model from Hugging Face</h3>
-      <p class="text-xs text-slate-600">Paste a Hugging Face repository containing actual .gguf files (often ending in -GGUF), not the original model's weights. Open the model's Quantized tab on Hugging Face to find a converted repository. SimpleAI discovers files, pins the commit and SHA-256, and never runs repository scripts. Newly added models are assigned and tested automatically when enabled; results depend on each worker's RAM, disk, and llama.cpp compatibility.</p>
-      <div class="flex flex-wrap gap-2">
-        <input id="hf-source" type="text" autocomplete="off" placeholder="https://huggingface.co/owner/repository" class="min-w-0 flex-1 rounded-lg border p-2 text-sm">
-        <button type="button" id="inspect-hf" class="rounded-lg border px-3 py-2 text-sm">Find GGUF files</button>
+  <div id="live-workers" class="compute-workers">
+    {% for node in nodes %}
+    <article id="worker-{{ node.id }}" data-node-id="{{ node.id }}" class="compute-card rounded-2xl border border-slate-200 bg-white">
+      <h3 class="compute-name text-lg font-semibold">{{ node.name }}</h3>
+      <div data-live-body class="compute-card-live">
+        <p class="text-sm text-slate-600" data-worker-state>{{ 'Online' if node.online else 'Offline' }} · waiting for latest telemetry</p>
       </div>
-      <div id="hf-options" class="hidden space-y-2">
-        <label class="block text-sm">Available GGUF variants
-          <select id="hf-file" class="mt-1 w-full rounded-lg border p-2 text-sm"></select>
-        </label>
-        <div class="flex flex-wrap gap-3 items-end">
-          <label class="text-sm">Display name (optional)
-            <input id="hf-name" type="text" maxlength="96" class="mt-1 block rounded-lg border p-2" placeholder="Use filename">
-          </label>
-          <label class="text-sm">Context tokens
-            <input id="hf-ctx" type="number" min="256" max="262144" step="1" value="4096" class="mt-1 block w-28 rounded-lg border p-2">
-          </label>
-        </div>
-        <label class="flex items-center gap-2 text-sm">
-          <input id="hf-enable" type="checkbox" checked>
-          Add to active policy and automatically self-test on eligible workers
-        </label>
-        <button type="button" id="add-hf" class="rounded-lg bg-slate-900 px-3 py-2 text-sm text-white">Add model</button>
-      </div>
-    </div>
-    <form id="model-policy" class="mt-4 space-y-3">
-      {% for mid, info in catalog.items() %}
-      <label class="flex items-center gap-3 text-sm">
-        <input type="checkbox" name="models" value="{{ mid }}" {{ 'checked' if mid in policy.models else '' }} class="h-4 w-4">
-        <span class="flex-1">{{ info.name }} <span class="text-xs text-slate-500">({{ (info.size / 1073741824) | round(2) }} GiB · {{ info.repo }})</span></span>
-        {% if mid not in built_in_models %}
-        <button type="button" onclick="removeCustomModel('{{ mid }}')" class="rounded-lg border border-red-300 px-2 py-1 text-xs text-red-700">Remove from catalog</button>
-        {% endif %}
-      </label>
-      {% endfor %}
-      <div class="flex flex-wrap gap-3 items-center">
-        <button type="submit" class="rounded-xl bg-slate-900 px-4 py-2 text-sm font-medium text-white">Save &amp; send to workers</button>
-        <span class="text-xs text-slate-500">Policy version {{ policy.revision }} · Save again to re-test the selected models</span>
-      </div>
-    </form>
-  </details>
-  <div id="notice" role="status" class="hidden rounded-lg border p-3 text-sm"></div>
-  <div id="worker-details" class="grid grid-cols-1 gap-4 lg:grid-cols-2">
-  {% for node in nodes %}
-    <article id="worker-{{ node.id }}" data-node-id="{{ node.id }}" class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-      <div class="flex items-center justify-between gap-2">
-        <h3 class="text-lg font-semibold">{{ node.name }}</h3>
-        <span data-node-online class="rounded-full px-3 py-1 text-xs {{ 'bg-green-100 text-green-800' if node.online else 'bg-slate-100 text-slate-700' }}">{{ 'Online' if node.online else 'Offline' }}</span>
-      </div>
+      <details class="compute-trends" hidden>
+        <summary>Resource meters &amp; graphs</summary>
+        <div data-live-trends class="space-y-2"></div>
+      </details>
+      <details class="compute-node-tools">
+        <summary>Settings &amp; diagnostics</summary>
+        <div class="compute-details">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="text-xs text-slate-500">Registration status</span>
+            <span data-node-online class="rounded-full px-3 py-1 text-xs {{ 'bg-green-100 text-green-800' if node.online else 'bg-slate-100 text-slate-700' }}">{{ 'Online' if node.online else 'Offline' }}</span>
+          </div>
       <p class="mt-1 break-all font-mono text-xs text-slate-400">{{ node.id }}</p>
       <p class="mt-3 text-sm text-slate-700">
         {{ node.hardware.get('arch', 'Unknown CPU') }} ·
@@ -213,17 +182,108 @@
         <p class="mt-3 text-xs font-semibold text-red-600">Access revoked</p>
         <button onclick="removeNode('{{ node.id }}')" class="mt-2 rounded-lg border border-red-300 px-3 py-2 text-xs text-red-700">Remove worker permanently</button>
       {% endif %}
+        </div>
+      </details>
     </article>
-  {% else %}
-    <div class="rounded-2xl bg-white p-6 text-slate-600">No compute nodes registered yet.</div>
-  {% endfor %}
+    {% endfor %}
+    <p id="compute-empty" class="compute-empty rounded-xl bg-white p-6 text-slate-600" {{ 'hidden' if nodes else '' }}>No compute nodes registered yet.</p>
   </div>
-  <div class="mt-6 rounded-2xl border border-slate-200 bg-white p-6">
-    <div class="flex items-center justify-between gap-3">
-      <h2 class="text-lg font-semibold">Compute worker events</h2>
-      <button type="button" onclick="refreshComputeEvents()"
-        class="rounded-lg border px-3 py-2 text-xs">Refresh events</button>
+
+  <details class="compute-panel rounded-2xl border border-slate-200 bg-white">
+    <summary class="font-semibold">Inference reliability</summary>
+    <div class="compute-details">
+      <div class="flex flex-wrap justify-between items-center gap-2">
+        <p id="reliability-status" class="text-xs text-slate-500">Loading inference audit…</p>
+        <label class="text-xs">Period <select id="reliability-hours" class="rounded-lg border p-2"><option value="24">Last 24h</option><option value="168">Last 7 days</option><option value="1">Last hour</option></select></label>
+      </div>
+      <div id="reliability-metrics" class="mt-2 grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-2"></div>
+      <p class="mt-2 text-xs text-slate-500">Worker attempts, not delivery receipts. First output latency includes preparation and prompt processing; not an exact token clock. No historical backfill.</p>
     </div>
+  </details>
+
+  <div id="worker-management" class="space-y-3">
+    <details class="compute-panel rounded-2xl border border-slate-200 bg-white">
+      <summary class="font-semibold">Worker enrollment</summary>
+      <div class="compute-details">
+        <p class="text-sm text-slate-600">Outbound-only CPU workers. Unknown or friend's computers are untrusted by default. Each machine must enroll with a one-time token.</p>
+        <div class="mt-3 flex flex-wrap gap-2">
+          <button type="button" id="enroll" class="rounded-xl border px-4 py-2 text-sm font-medium">Generate enrollment token manually</button>
+          <button type="button" onclick="location.reload()" class="rounded-xl border px-4 py-2 text-sm">Reload registrations</button>
+        </div>
+        <div id="token-panel" class="mt-4 hidden rounded-xl border border-amber-200 bg-amber-50 p-4">
+          <p class="font-medium">Token (shown once)</p>
+          <code id="token" class="mt-2 block break-all text-sm"></code>
+          <p class="mt-2 text-sm">Use it in WORKER_ENROLLMENT_TOKEN inside worker/.env on the remote Docker host. Once enrolled, the worker stores its own identity.</p>
+        </div>
+      </div>
+    </details>
+  <details class="compute-panel rounded-2xl border border-slate-200 bg-white">
+    <summary class="font-semibold">Models &amp; placement</summary>
+    <div class="compute-details">
+    <div class="mt-3 flex flex-wrap items-center gap-3 rounded-lg bg-slate-50 p-3 text-sm">
+      <label for="placement">Model placement</label>
+      <select id="placement" class="rounded-lg border p-2">
+        <option value="manual" {{ 'selected' if placement_mode == 'manual' else '' }}>Manual (existing behavior)</option>
+        <option value="auto" {{ 'selected' if placement_mode == 'auto' else '' }}>Automatic per worker (RAM and disk limits)</option>
+      </select>
+      <button type="button" id="save-placement" class="rounded-lg border px-3 py-2">Save placement mode</button>
+    </div>
+    <div class="mt-3 flex flex-wrap items-center gap-3 rounded-lg bg-slate-50 p-3 text-sm">
+      <label for="concurrency-mode">Concurrent inference</label>
+      <select id="concurrency-mode" class="rounded-lg border p-2">
+        <option value="auto" {{ 'selected' if concurrency_mode == 'auto' else '' }}>Automatic (measured benefit only)</option>
+        <option value="off" {{ 'selected' if concurrency_mode == 'off' else '' }}>Off (drain active requests)</option>
+      </select>
+      <button type="button" id="save-concurrency-mode" class="rounded-lg border px-3 py-2">Save concurrency mode</button>
+    </div>
+    <p class="mt-2 text-sm text-slate-600">Approve GGUF models here; selected models are automatically delivered to connected workers over WSS and CPU-tested (when assigned). Auto placement considers each worker's RAM/disk limits. Models are checksum pinned, so changing the repository does not silently change deployed weights. A worker stays sequential until the proxy validates a useful warm-model pair.</p>
+    <div class="mt-4 rounded-xl border border-slate-200 p-4 space-y-3">
+      <h3 class="text-sm font-semibold">Add GGUF model from Hugging Face</h3>
+      <p class="text-xs text-slate-600">Paste a Hugging Face repository containing actual .gguf files (often ending in -GGUF), not the original model's weights. Open the model's Quantized tab on Hugging Face to find a converted repository. SimpleAI discovers files, pins the commit and SHA-256, and never runs repository scripts. Newly added models are assigned and tested automatically when enabled; results depend on each worker's RAM, disk, and llama.cpp compatibility.</p>
+      <div class="flex flex-wrap gap-2">
+        <input id="hf-source" type="text" autocomplete="off" placeholder="https://huggingface.co/owner/repository" class="min-w-0 flex-1 rounded-lg border p-2 text-sm">
+        <button type="button" id="inspect-hf" class="rounded-lg border px-3 py-2 text-sm">Find GGUF files</button>
+      </div>
+      <div id="hf-options" class="hidden space-y-2">
+        <label class="block text-sm">Available GGUF variants
+          <select id="hf-file" class="mt-1 w-full rounded-lg border p-2 text-sm"></select>
+        </label>
+        <div class="flex flex-wrap gap-3 items-end">
+          <label class="text-sm">Display name (optional)
+            <input id="hf-name" type="text" maxlength="96" class="mt-1 block rounded-lg border p-2" placeholder="Use filename">
+          </label>
+          <label class="text-sm">Context tokens
+            <input id="hf-ctx" type="number" min="256" max="262144" step="1" value="4096" class="mt-1 block w-28 rounded-lg border p-2">
+          </label>
+        </div>
+        <label class="flex items-center gap-2 text-sm">
+          <input id="hf-enable" type="checkbox" checked>
+          Add to active policy and automatically self-test on eligible workers
+        </label>
+        <button type="button" id="add-hf" class="rounded-lg bg-slate-900 px-3 py-2 text-sm text-white">Add model</button>
+      </div>
+    </div>
+    <form id="model-policy" class="mt-4 space-y-3">
+      {% for mid, info in catalog.items() %}
+      <label class="flex items-center gap-3 text-sm">
+        <input type="checkbox" name="models" value="{{ mid }}" {{ 'checked' if mid in policy.models else '' }} class="h-4 w-4">
+        <span class="flex-1">{{ info.name }} <span class="text-xs text-slate-500">({{ (info.size / 1073741824) | round(2) }} GiB · {{ info.repo }})</span></span>
+        {% if mid not in built_in_models %}
+        <button type="button" onclick="removeCustomModel('{{ mid }}')" class="rounded-lg border border-red-300 px-2 py-1 text-xs text-red-700">Remove from catalog</button>
+        {% endif %}
+      </label>
+      {% endfor %}
+      <div class="flex flex-wrap gap-3 items-center">
+        <button type="submit" class="rounded-xl bg-slate-900 px-4 py-2 text-sm font-medium text-white">Save &amp; send to workers</button>
+        <span class="text-xs text-slate-500">Policy version {{ policy.revision }} · Save again to re-test the selected models</span>
+      </div>
+    </form>
+  </div>
+  </details>
+    <details class="compute-panel rounded-2xl border border-slate-200 bg-white">
+      <summary class="font-semibold">Worker events</summary>
+      <div class="compute-details">
+        <button type="button" onclick="refreshComputeEvents()" class="rounded-lg border px-3 py-2 text-xs">Refresh events</button>
     <p class="mt-2 text-xs text-slate-600">
       Live worker diagnostics: model download and self-test, RAM/disk limits,
       inference failures, network disconnects, admin operations and trust decisions.
@@ -249,7 +309,8 @@
     </div>
     <div id="compute-events" class="mt-4 space-y-2 text-xs text-slate-700"
       aria-live="polite">Loading worker events…</div>
-  </div>
+      </div>
+    </details>
   </div>
 </section>
 <script>
@@ -388,7 +449,7 @@ async function manage(id, action) {
 // workers do not report status; show unknown rather than assuming success.
 function displayUpdateTime(value) {
   return Number.isInteger(value) && value > 0 ?
-    new Date(value * 1000).toLocaleString() : "not recorded";
+    new Date(value * 1000).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}) : "not recorded";
 }
 function refreshHostUpdater(node, card) {
   const summary = card.querySelector("[data-host-updater-summary]");
@@ -443,7 +504,7 @@ function refreshConnectionHealth(node, card) {
 }
 // Refresh only the live parts of node cards; never reset the admin form.
 let liveEnabled = true;
-let baseNodes = [], runtimeNodes = null, runtimeFetchedAt = 0, runtimeRefreshing = false;
+let baseNodes = null, runtimeNodes = null, runtimeFetchedAt = 0, runtimeRefreshing = false;
 const histories = new Map();
 function liveElement(tag, cls, value) {
   const el = document.createElement(tag);
@@ -455,8 +516,15 @@ function renderLiveWorkers(nodes) {
   const now = Date.now()/1000;
   const totals = document.getElementById("live-totals");
   const grid = document.getElementById("live-workers");
+  if(nodes === null) return;
   totals.replaceChildren();
-  grid.replaceChildren();
+  document.getElementById("compute-empty").hidden = nodes.length > 0;
+  const cards = new Map(Array.from(grid.children).filter(el=>el.dataset.nodeId).map(el=>[el.dataset.nodeId,el]));
+  const nodeIds = new Set(nodes.map(n=>n.id));
+  for(const [id,card] of cards) {
+    if(!nodeIds.has(id) && card.hasAttribute("data-live-only")) card.remove();
+    else card.hidden = !nodeIds.has(id);
+  }
   const runtimeFresh = runtimeNodes !== null && Date.now()-runtimeFetchedAt <= 4000;
   const online = n => runtimeFresh ? Object.hasOwn(runtimeNodes,n.id) : n.online;
   const entry = n => runtimeFresh && online(n) ? runtimeNodes[n.id] : null;
@@ -464,7 +532,6 @@ function renderLiveWorkers(nodes) {
   const fresh = n => online(n) && n.last_seen > 0 && now-n.last_seen <= 45;
   const busy = n => sample(n) ? !["idle","starting","connecting","disconnected"].includes(sample(n).phase) :
     fresh(n) && (n.models?.busy || n.models?.running_tasks > 0);
-  nodes = [...nodes].sort((a,b)=>Number(busy(b))-Number(busy(a)));
   for(const id of histories.keys()) if(!nodes.some(n=>n.id===id)) histories.delete(id);
   for(const [label,value] of [["Registered",nodes.length],["Online",nodes.filter(online).length],
     ["Active",nodes.filter(busy).length],["Ready",nodes.filter(n=>sample(n)?sample(n).phase==="idle"&&sample(n).loaded_model:fresh(n)&&n.models?.ready&&!busy(n)).length]]) {
@@ -485,25 +552,47 @@ function renderLiveWorkers(nodes) {
     const state=n.revoked?"Revoked":!online(n)?"Offline":live ?
       (live.phase==="idle" ? (warmModel?"Ready / idle":errors?"Model errors":"Idle / not ready") : phases[live.phase]||"Active")
       :!fresh(n)?"Stale telemetry":testing.length?"Testing models":busy(n)?"Busy (basic telemetry)":m.ready?"Ready / idle":errors?"Model errors":"Not ready";
-    const card=liveElement("article","rounded-xl border border-slate-200 p-4 space-y-2");
-    card.append(liveElement("h3","font-semibold break-words",n.name),
-      liveElement("p","text-sm font-medium "+(busy(n)?"text-blue-700":fresh(n)&&m.ready?"text-green-700":"text-amber-700"),state),
+    let shell=cards.get(n.id);
+    if(!shell) {
+      // A worker enrolled after the server-rendered page loaded can report live
+      // telemetry; reload to load its original, authenticated admin controls.
+      shell=liveElement("article","compute-card rounded-2xl border border-slate-200 bg-white");
+      shell.id="worker-"+n.id;
+      shell.dataset.nodeId=n.id;
+      shell.dataset.liveOnly="";
+      const body=liveElement("div","compute-card-live");
+      body.dataset.liveBody="";
+      const graphs=liveElement("details","compute-trends");
+      graphs.hidden=true;
+      const trends=liveElement("div","space-y-2");
+      trends.dataset.liveTrends="";
+      graphs.append(liveElement("summary","","Resource meters & graphs"),trends);
+      const reload=liveElement("button","compute-node-tools w-full px-4 py-3 text-left","Reload to manage worker");
+      reload.type="button";reload.onclick=()=>location.reload();
+      shell.append(liveElement("h3","compute-name text-lg font-semibold",n.name),body,graphs,reload);
+      grid.append(shell);
+    }
+    const card=shell.querySelector("[data-live-body]");
+    const graphs=shell.querySelector(".compute-trends");
+    const trend=shell.querySelector("[data-live-trends]");
+    const overview=document.createDocumentFragment(), series=document.createDocumentFragment();
+    overview.append(liveElement("p","text-sm font-semibold "+(!online(n)||n.revoked?"text-slate-500":busy(n)?"text-blue-700":fresh(n)&&m.ready?"text-green-700":"text-amber-700"),state),
       liveElement("p","text-sm break-words text-slate-800","Model: "+(live?.model||warmModel||"none")),
       liveElement("p","text-xs text-slate-600",(live?"Task: "+(live.kind||"none"):"Active slots: "+(fresh(n)?String(m.running_tasks??0):"unknown"))+" · Model errors: "+errors));
-    if(testing.length && fresh(n)) card.append(liveElement("p","text-xs break-words","Testing: "+testing.join(", ")));
+    if(testing.length && fresh(n)) overview.append(liveElement("p","text-xs break-words","Testing: "+testing.join(", ")));
     function meter(label,used,limit,unit="GiB") {
       if(!Number.isFinite(used)||!Number.isFinite(limit)||limit<=0||used<0) {
-        card.append(liveElement("p","text-xs text-slate-500",label+": unavailable"));return;
+        series.append(liveElement("p","text-xs text-slate-500",label+": unavailable"));return;
       }
       const percent=Math.max(0,Math.min(100,used/limit*100));
       const value = unit==="%" ? used.toFixed(0)+"%" : (used/1073741824).toFixed(2)+" / "+(limit/1073741824).toFixed(2)+" GiB";
-      card.append(liveElement("p","text-xs text-slate-700 font-medium",label+": "+value));
+      series.append(liveElement("p","text-xs text-slate-700 font-medium",label+": "+value));
       const bar=liveElement("div","h-2 rounded-full bg-slate-100 overflow-hidden");
       const fill=liveElement("div","h-full bg-slate-500 rounded-full");
-      fill.style.width=percent+"%"; if(percent>=90) fill.classList.add("bg-amber-500"); bar.append(fill);card.append(bar);
+      fill.style.width=percent+"%"; if(percent>=90) fill.classList.add("bg-amber-500"); bar.append(fill);series.append(bar);
     }
     if(live) {
-      const metrics=liveElement("div","grid grid-cols-2 gap-2 rounded-lg bg-slate-50 p-3");
+      const metrics=liveElement("div","compute-mini rounded-lg bg-slate-50 p-3");
       for(const [label,value] of [
         ["Live generation",Number.isFinite(live.generation_tps)?live.generation_tps.toFixed(1)+" tok/s":"—"],
         ["Decoded tokens",Number.isFinite(live.decoded_tokens)?String(live.decoded_tokens):"—"],
@@ -513,7 +602,7 @@ function renderLiveWorkers(nodes) {
         tile.append(liveElement("p","text-xs text-slate-500",label),liveElement("p","text-base font-semibold tabular-nums break-words",value));
         metrics.append(tile);
       }
-      card.append(metrics);
+      overview.append(metrics);
       meter("Inference CPU",live.cpu,100,"%");
       meter("Container CPU",live.container_cpu,100,"%");
       meter("Container RAM (incl. cache)",live.ram_used,live.ram_limit);
@@ -525,9 +614,10 @@ function renderLiveWorkers(nodes) {
       }
       hist.points=hist.points.filter(p=>Date.now()-p.at<=60000).slice(-60);
       for(const [label,key,color] of [["CPU history · 60s","cpu","bg-blue-500"],["RAM history · 60s","ram","bg-violet-500"]]) {
-        card.append(liveElement("p","text-xs text-slate-500",label));
+        series.append(liveElement("p","text-xs text-slate-500",label));
         const chart=liveElement("div","flex items-end gap-px h-8 bg-slate-50 rounded overflow-hidden");
-        chart.setAttribute("aria-label",label+" (percent)");
+        chart.setAttribute("role","img");
+        chart.setAttribute("aria-label",label+" (percent; newest samples on the right)");
         for(const point of hist.points) {
           const val=point[key];
           const bar=liveElement("span","flex-1 "+(Number.isFinite(val)?color:"bg-slate-200"));
@@ -535,32 +625,32 @@ function renderLiveWorkers(nodes) {
           bar.title=Number.isFinite(val)?val.toFixed(1)+"%":"No sample";
           chart.append(bar);
         }
-        card.append(chart);
+        series.append(chart);
       }
     } else {
       histories.delete(n.id);
-      card.append(liveElement("p","text-xs text-amber-700",online(n)?"Live runtime unavailable · basic telemetry only":"Offline · last known basic telemetry"));
+      overview.append(liveElement("p","text-xs text-amber-700",online(n)?"Live runtime unavailable · basic telemetry only":"Offline · last known basic telemetry"));
       if(fresh(n)) meter("RAM estimate",h.memory_limit_bytes-h.memory_available_bytes,h.memory_limit_bytes);
     }
     if(fresh(n)) meter("Model storage",m.disk_used_bytes,m.disk_limit_bytes);
     const speed=caps[m.active]?.benchmark?.generation_tps;
-    card.append(liveElement("p","text-xs text-slate-600","Benchmark: "+(Number.isFinite(speed)?speed+" tok/s":"unavailable")),
+    series.append(liveElement("p","text-xs text-slate-600","Benchmark: "+(Number.isFinite(speed)?speed+" tok/s":"unavailable")),
       liveElement("p","text-xs text-slate-600","WSS RTT: "+(fresh(n)&&Number.isFinite(m.network?.ping_rtt_ms)?m.network.ping_rtt_ms+" ms":"unknown")),
       liveElement("p","text-xs text-slate-500","Last telemetry: "+(n.last_seen?displayUpdateTime(n.last_seen):"never")));
-    const details=liveElement("a","text-xs underline text-slate-600","Worker details");
-    details.href="#worker-"+encodeURIComponent(n.id);details.onclick=()=>setFocus(false);card.append(details);
-    grid.append(card);
+    card.replaceChildren(overview);
+    trend.replaceChildren(series);
+    graphs.hidden=false;
   }
-  if(!nodes.length) grid.append(liveElement("p","text-sm text-slate-500","No workers registered."));
 }
 function setFocus(enabled) {
   const button=document.getElementById("live-focus");
+  document.getElementById("compute-page").dataset.focus=String(enabled);
   document.getElementById("worker-management").classList.toggle("hidden",enabled);
   button.setAttribute("aria-pressed",String(enabled));
   button.textContent=enabled?"Exit focus":"Focus view";
 }
 document.getElementById("live-focus").onclick=()=>setFocus(document.getElementById("live-focus").getAttribute("aria-pressed")!=="true");
-document.getElementById("live-management-link").onclick=()=>setFocus(false);
+
 document.getElementById("live-toggle").onclick = () => {
   liveEnabled=!liveEnabled;
   const button=document.getElementById("live-toggle");
@@ -580,7 +670,7 @@ async function refreshRuntime(force=false) {
     const body=await response.json();
     runtimeNodes=body.nodes||{};runtimeFetchedAt=Date.now();
     const count=Object.values(runtimeNodes).filter(Boolean).length;
-    status.textContent=(liveEnabled?"Live runtime: ":"Paused · last refresh: ")+count+" worker(s) reporting · "+new Date().toLocaleTimeString();
+    status.textContent=(liveEnabled?"Live runtime: ":"Paused · last refresh: ")+count+" worker(s) reporting · "+new Date().toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"});
   } catch(err) {
     runtimeNodes=null;status.textContent="Live runtime unavailable · basic telemetry only";
   } finally {
@@ -619,8 +709,28 @@ async function refreshReliability() {
       tile.append(liveElement("p","text-xs text-slate-500",label),liveElement("p","text-lg font-semibold tabular-nums "+style,String(value)));
       metrics.append(tile);
     }
+    const outcomeBuckets=[
+      ["Succeeded",c.succeeded,"bg-emerald-500"],
+      ["Failed",c.failed,"bg-rose-500"],
+      ["Uncertain",c.uncertain,"bg-amber-500"],
+      ["Cancelled",c.cancelled,"bg-slate-500"],
+      ["Running",c.running,"bg-blue-500"]
+    ].filter(([,count])=>Number.isFinite(count)&&count>0);
+    const totalOutcomes=outcomeBuckets.reduce((total,[,count])=>total+count,0);
+    if(totalOutcomes>0) {
+      const distribution=liveElement("div","col-span-full flex h-2 overflow-hidden rounded-full bg-slate-50");
+      distribution.setAttribute("role","img");
+      distribution.setAttribute("aria-label","Inference attempts by outcome: "+outcomeBuckets.map(([label,count])=>label+" "+count).join(", "));
+      for(const [label,count,color] of outcomeBuckets) {
+        const part=liveElement("span","h-full "+color);
+        part.style.width=(100*count/totalOutcomes)+"%";
+        part.title=label+": "+count;
+        distribution.append(part);
+      }
+      metrics.prepend(distribution);
+    }
     status.textContent=(data.total?"First output samples: "+(m.first_output_samples||0)+" · ":"No attempts in this period · ")+
-      "Success rate excludes running, includes cancelled and uncertain · "+(data.audit_write_failures_since_start?"Warning: audit write failures since proxy start: "+data.audit_write_failures_since_start:"Audit updated "+new Date().toLocaleTimeString());
+      "Success rate excludes running, includes cancelled and uncertain · "+(data.audit_write_failures_since_start?"Warning: audit write failures since proxy start: "+data.audit_write_failures_since_start:"Audit updated "+new Date().toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}));
   } catch(err) {metrics.replaceChildren();status.textContent="Inference audit unavailable";}
   finally {reliabilityRefreshing=false;}
 }
@@ -657,7 +767,7 @@ async function refreshNodeStatuses(force = false) {
     const body = await response.json();
     baseNodes=body.nodes||[];
     renderLiveWorkers(baseNodes);
-    document.getElementById("live-status").textContent=(liveEnabled?"Live · ":"Paused · ")+"Last refreshed "+new Date().toLocaleTimeString();
+    document.getElementById("live-status").textContent=(liveEnabled?"Live · ":"Paused · ")+"Last refreshed "+new Date().toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"});
     for(const node of body.nodes || []) {
       const card = Array.from(document.querySelectorAll("[data-node-id]"))
         .find(el => el.dataset.nodeId === node.id);
@@ -731,7 +841,7 @@ async function refreshComputeEvents() {
       return;
     }
     for(const event of entries) {
-      const card = document.querySelector('[data-node-id="' + event.node_id + '"]');
+      const card = document.getElementById("worker-"+event.node_id);
       const name = card?.querySelector("h3")?.textContent || "Worker";
       const row = document.createElement("div");
       row.className = "flex flex-wrap gap-x-3 gap-y-1 border-b border-slate-100 py-1 " +
@@ -744,7 +854,7 @@ async function refreshComputeEvents() {
         event.delivery_delay_seconds != null && event.delivery_delay_seconds >= 5 ?
         "Replay delay " + event.delivery_delay_seconds + "s" : "";
       const parts = [
-        Number.isFinite(date.getTime()) ? date.toLocaleString() : "Unknown time",
+        Number.isFinite(date.getTime()) ? date.toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}) : "Unknown time",
         delayed,
         name,
         String(event.event || "").replaceAll("_", " "),

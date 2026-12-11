@@ -24,10 +24,18 @@
   const el=(tag,cls,value)=>{const e=document.createElement(tag);e.className=cls;if(value!==undefined)e.textContent=String(value);return e;};
   const num=v=>Number.isFinite(v)?v.toLocaleString():"—";
   const stat=(label,value)=>{const b=el("div","rounded-lg bg-slate-50 p-2");b.append(el("p","text-xs text-slate-500",label),el("p","font-semibold tabular-nums",num(value)));return b;};
+  const dateStyle = new Intl.DateTimeFormat(undefined,{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"});
   const endpoint=r=>r?r.provider+" / "+r.model:"—";
   function decision(d){
     const box=el("article","rounded-xl border p-3 min-w-0");
-    box.append(el("h2","font-semibold break-words",d.group+" · "+d.profile),el("p","text-xs text-slate-500",new Date(d.at*1000).toLocaleString()));
+    const at = new Date(d.at * 1000);
+    const stamp = el("time","text-xs text-slate-500", "—");
+    if (Number.isFinite(d.at) && Number.isFinite(at.getTime())) {
+      stamp.textContent = dateStyle.format(at);
+      stamp.dateTime = at.toISOString();
+      stamp.title = at.toLocaleString();
+    }
+    box.append(el("h2","font-semibold break-words",d.group+" · "+d.profile),stamp);
     const a=d.analysis||{};
     box.append(el("p","mt-2 text-sm","Complexity: "+a.tier+" · "+a.confidence+" · "+a.reason),
       el("p","text-xs text-slate-500","Tools: "+Boolean(a.tools)+" · Vision: "+Boolean(a.vision)+" · Structured: "+Boolean(a.structured)+" · Context characters: "+num(a.context_chars)),

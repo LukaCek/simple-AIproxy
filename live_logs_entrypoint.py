@@ -255,8 +255,6 @@ _LIVE_LOGS_SCRIPT = r"""
   const escapeHtml = (value) => String(value ?? '').replace(/[&<>'"]/g, (char) => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;'
   })[char]);
-  const valueOrDash = (value) => value === null || value === undefined || value === '' ? '-' : String(value);
-  const shortTime = (value) => valueOrDash(value).replace('T', ' ');
 
   function setStatus(kind, text) {
     const styles = {
@@ -270,17 +268,11 @@ _LIVE_LOGS_SCRIPT = r"""
   }
 
   function statusMarkup(log) {
-    if (log.running) {
-      return '<span class="inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-2.5 py-1 text-[11px] font-semibold text-amber-700 ring-1 ring-amber-200"><span class="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-500"></span>Running</span>';
-    }
-    if (log.stream_outcome === 'cancelled' || log.stream_outcome === 'interrupted') {
-      const label = log.stream_outcome === 'cancelled' ? 'Stream cancelled' : 'Stream interrupted';
-      return '<span class="inline-flex rounded-full bg-amber-50 px-2.5 py-1 text-[11px] font-semibold text-amber-800 ring-1 ring-amber-200">' + label + '</span>';
-    }
     const ok = Number(log.status_code) >= 200 && Number(log.status_code) < 300;
-    return ok
-      ? '<span class="inline-flex rounded-full bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 ring-1 ring-emerald-200">Success</span>'
-      : '<span class="inline-flex rounded-full bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-700 ring-1 ring-rose-200">Failure</span>';
+    if (log.running) return ['Running', 'wait'];
+    if (log.stream_outcome === 'cancelled') return ['Cancelled', 'wait'];
+    if (log.stream_outcome === 'interrupted') return ['Interrupted', 'wait'];
+    return ok ? ['Success', 'ok'] : ['Failed', 'error'];
   }
 
   function payloadId(log) {
@@ -307,19 +299,18 @@ _LIVE_LOGS_SCRIPT = r"""
       }
     });
 
-    const model = log.provider_model || log.requested_model || '-';
+    const date = String(log.created_at || log.started_at || '');
+    const model = log.provider_model || log.requested_model || '—';
+    const provider = log.provider_name || '—';
+    const keyName = log.api_key_name || '—';
+    const [label, tone] = statusMarkup(log);
     row.innerHTML = `
-      <td class="whitespace-nowrap px-4 py-3 font-medium text-slate-700">${escapeHtml(shortTime(log.created_at || log.started_at))}</td>
-      <td class="whitespace-nowrap px-4 py-3"><span class="inline-flex items-center gap-1 rounded-full border border-sky-200 bg-sky-50 px-2 py-1 text-[11px] font-semibold text-sky-700">✦ ${escapeHtml(log.type || 'LLM')}</span></td>
-      <td class="whitespace-nowrap px-4 py-3">${statusMarkup(log)}</td>
-      <td class="whitespace-nowrap px-4 py-3 font-mono text-[11px] text-sky-700">${escapeHtml(log.request_id || `log-${log.id}`)}</td>
-      <td class="whitespace-nowrap px-4 py-3 text-slate-700">${escapeHtml(log.provider_name || '-')}</td>
-      <td class="whitespace-nowrap px-4 py-3"><span class="inline-flex max-w-48 items-center gap-1 truncate rounded-full bg-slate-100 px-2 py-1 font-medium text-slate-700" title="${escapeHtml(model)}">⚙ ${escapeHtml(model)}</span></td>
-      <td class="whitespace-nowrap px-4 py-3 text-right tabular-nums text-slate-700">${escapeHtml(log.duration || '-')}</td>
-      <td class="whitespace-nowrap px-4 py-3 text-right tabular-nums text-slate-700">${escapeHtml(log.first_response || '-')}</td>
-      <td class="whitespace-nowrap px-4 py-3 font-mono text-[11px] text-slate-500">${escapeHtml(log.api_key_hash || '-')}</td>
-      <td class="whitespace-nowrap px-4 py-3 text-slate-600">${escapeHtml(log.api_key_name || '-')}</td>
-      <td class="max-w-sm truncate px-4 py-3 text-slate-500" title="${escapeHtml(log.prompt || '')}">${escapeHtml(log.prompt || '-')}</td>`;
+      <td class="tabular-nums"><time datetime="${escapeHtml(date)}" title="${escapeHtml(date)}"><span class="log-primary">${escapeHtml(date.slice(11, 16) || '—')}</span><span class="log-secondary">${escapeHtml(date.length >= 10 ? date.slice(8, 10) + '.' + date.slice(5, 7) + '.' : '')}</span></time></td>
+      <td><span class="log-state log-state-${tone}">${label}</span><span class="log-secondary">${escapeHtml(log.type || 'LLM')}</span></td>
+      <td title="${escapeHtml(keyName)}"><strong class="log-primary">${escapeHtml(keyName)}</strong></td>
+      <td title="${escapeHtml(model + ' · ' + provider)}"><span class="log-primary">${escapeHtml(model)}</span><span class="log-secondary">${escapeHtml(provider)}</span></td>
+      <td class="tabular-nums"><span class="log-primary">${escapeHtml(log.duration || '—')}</span><span class="log-secondary">${escapeHtml(log.first_response || '—')}</span></td>
+      <td><span class="log-primary text-slate-500" title="${escapeHtml(log.prompt || '')}">${escapeHtml(log.prompt || '—')}</span></td>`;
     return row;
   }
 
@@ -338,8 +329,7 @@ _LIVE_LOGS_SCRIPT = r"""
   function updateCount() {
     const completed = tableBody.querySelectorAll('tr[data-log-id]').length;
     const running = tableBody.querySelectorAll('tr[data-running-id]').length;
-    const badges = Array.from(document.querySelectorAll('section > div:first-child div'));
-    const badge = badges.find((node) => /recent calls/.test(node.textContent || ''));
+    const badge = document.getElementById('recentLogCount');
     if (badge) {
       badge.textContent = running
         ? `${completed} recent calls · ${running} running`
@@ -375,8 +365,11 @@ _LIVE_LOGS_SCRIPT = r"""
       const key = payloadId(log);
       const current = Array.from(tableBody.querySelectorAll('tr[data-running-id]'))
         .find((row) => row.dataset.runningId === key);
+      const wasFocused = current === document.activeElement;
       current?.remove();
-      tableBody.prepend(createRow(log));
+      const row = createRow(log);
+      tableBody.prepend(row);
+      if (wasFocused) row.focus({preventScroll: true});
       storePayload(log);
     }
     updateCount();

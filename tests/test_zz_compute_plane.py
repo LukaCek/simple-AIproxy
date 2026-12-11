@@ -1492,3 +1492,65 @@ def test_concurrency_mode_is_persisted_admin_only(tmp_path,monkeypatch):
         assert core.load_config()["compute_concurrency_mode"]=="off"
         assert plane.concurrency_mode()=="off"
         assert client.post(path,auth=ADMIN,headers=headers,json={"mode":"auto"}).json()=={"mode":"auto"}
+
+
+def test_worker_release_uses_both_verified_registry_platforms():
+    import asyncio
+    import hashlib
+    import httpx
+    import compute_worker_release as rel
+    def encoded(obj):
+        body=json.dumps(obj).encode()
+        return "sha256:"+hashlib.sha256(body).hexdigest(),body
+    async def run(mixed=False,broken=False):
+        blobs={}
+        entries=[]
+        for arch in ("amd64","arm64"):
+            revision="b"*40 if mixed and arch=="arm64" else "a"*40
+            cd,cb=encoded({"architecture":arch,"os":"linux","config":{"Env":["WORKER_BUILD_REVISION="+revision]}})
+            blobs["/blobs/"+cd]=b"{}" if broken and arch=="arm64" else cb
+            md,mb=encoded({"config":{"digest":cd}})
+            blobs["/manifests/"+md]=mb
+            entries.append({"platform":{"os":"linux","architecture":arch},"digest":md})
+        def handle(req):
+            if req.url.path=="/token":
+                return httpx.Response(200,json={"token":"registry-token"})
+            assert req.headers["authorization"]=="Bearer registry-token"
+            assert req.headers["cache-control"]=="no-cache"
+            if req.url.path.endswith("/manifests/latest"):
+                return httpx.Response(200,json={"manifests":entries})
+            path=req.url.path.split("/v2/"+rel.REPOSITORY,1)[1]
+            return httpx.Response(200,content=blobs[path])
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            return await rel.published_revision(client)
+    import pytest
+    assert asyncio.run(run())=="a"*40
+    with pytest.raises(rel.ReleaseMetadataError,match="revision_mismatch"):
+        asyncio.run(run(mixed=True))
+    with pytest.raises(rel.ReleaseMetadataError,match="digest_mismatch"):
+        asyncio.run(run(broken=True))
+
+def test_release_advisory_retries_failed_send_without_new_revision(monkeypatch):
+    import asyncio
+    import compute_plane as cp
+    from types import SimpleNamespace
+    sent=[]
+    async def send(message):
+        sent.append(message)
+        if len(sent)==1:
+            raise RuntimeError("temporary socket error")
+    conn=SimpleNamespace(node_id="worker",update_capable=True,last_update_notice="",send=send)
+    async def fetch():
+        return "a"*40
+    monkeypatch.setattr(cp,"_connections",{"worker":conn})
+    monkeypatch.setattr(cp,"_latest_worker_release","")
+    monkeypatch.setattr(cp,"_fetch_worker_release",fetch)
+    monkeypatch.setattr(cp,"_event",lambda *a,**k:None)
+    async def run():
+        await cp._check_worker_release_once()
+        assert conn.last_update_notice==""
+        await cp._check_worker_release_once()
+        assert conn.last_update_notice=="a"*40
+        await cp._check_worker_release_once()
+        assert len(sent)==2
+    asyncio.run(run())

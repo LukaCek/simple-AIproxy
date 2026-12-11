@@ -112,38 +112,26 @@ _calibration_task: asyncio.Task | None = None
 _latest_worker_release = ""
 _release_last_checked = 0
 
-# A main commit is not a valid release until the multi-architecture Docker
-# publish workflow finishes successfully.
-_WORKER_RELEASE_RUNS_URL = (
-    "https://api.github.com/repos/LukaCek/simple-AIproxy/"
-    "actions/workflows/compute-worker.yml/runs"
-)
+_release_last_success = 0
+_release_last_error = ""
+_release_source = "ghcr_multiarch"
 
 
 async def _fetch_worker_release() -> str | None:
-    """Get the latest successfully published main worker revision."""
+    """Verify both actual published architectures from the fixed GHCR channel."""
+    global _release_last_error
+    from compute_worker_release import fetch_revision, ReleaseMetadataError
     try:
-        async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
-            response = await client.get(
-                _WORKER_RELEASE_RUNS_URL,
-                params={"branch": "main", "event": "push", "status": "success",
-                        "per_page": 1},
-                headers={"Accept": "application/vnd.github+json",
-                         "User-Agent": "SimpleAIProxy-WorkerReleaseWatcher"},
-            )
-        response.raise_for_status()
-        runs = response.json().get("workflow_runs", [])
-        if not isinstance(runs, list) or not runs:
-            return None
-        run = runs[0]
-        if not isinstance(run, dict) or run.get("head_branch") != "main":
-            return None
-        if run.get("event") != "push" or run.get("conclusion") != "success":
-            return None
-        sha = run.get("head_sha")
-        return sha if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) else None
-    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
-        return None
+        revision=await fetch_revision()
+        _release_last_error=""
+        return revision
+    except ReleaseMetadataError as exc:
+        _release_last_error=str(exc)
+    except httpx.HTTPStatusError as exc:
+        _release_last_error="registry_http_"+str(exc.response.status_code)
+    except (httpx.HTTPError, asyncio.TimeoutError, ValueError, TypeError):
+        _release_last_error="registry_unavailable"
+    return None
 
 
 async def _send_release_notice(conn: "NodeConnection") -> None:
@@ -164,24 +152,24 @@ async def _send_release_notice(conn: "NodeConnection") -> None:
 
 async def _check_worker_release_once() -> str | None:
     """Broadcast newly published versions, with reconnect replay."""
-    global _latest_worker_release, _release_last_checked
+    global _latest_worker_release, _release_last_checked, _release_last_success
     release = await _fetch_worker_release()
     _release_last_checked = int(time.time())
     if not release:
         return None
-    changed = release != _latest_worker_release
     _latest_worker_release = release
-    if changed:
-        for conn in list(_connections.values()):
-            try:
-                await _send_release_notice(conn)
-            except Exception:
-                pass  # Reconnect causes the pending notice to be re-sent.
+    _release_last_success = _release_last_checked
+    # Retry a failed advisory on every successful poll, even if unchanged.
+    for conn in list(_connections.values()):
+        try:
+            await _send_release_notice(conn)
+        except Exception:
+            pass
     return release
 
 
 async def _release_watch_loop() -> None:
-    """Server polls GitHub publish metadata; host timers remain the fallback."""
+    """Poll actual GHCR metadata; host timers remain the fallback."""
     try:
         await asyncio.sleep(30)
         while True:
@@ -191,7 +179,7 @@ async def _release_watch_loop() -> None:
                 # An unexpected metadata/DB error must never stop the watcher
                 # permanently or interfere with live inference.
                 pass
-            await asyncio.sleep(300)
+            await asyncio.sleep(120 if _release_last_error else 300)
     except asyncio.CancelledError:
         raise
 

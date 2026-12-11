@@ -568,7 +568,10 @@ async def execute(name: str, args: dict, app) -> dict:
                                  "model_policy":policy,"placement_mode":compute._placement_mode(),
                                  "catalog_size":len(compute.CATALOG),
                                  "worker_release":{"revision":compute._latest_worker_release or None,
-                                                   "last_checked_at":compute._release_last_checked}},
+                                                   "last_checked_at":compute._release_last_checked,
+                                                   "last_success_at":compute._release_last_success,
+                                                   "source":compute._release_source,
+                                                   "error":compute._release_last_error or None}},
                 "consistency_warnings":warnings,
                 "limitation":"Server-side UI data consistency, not browser pixels or client-side JS"}
     if name == "get_operation":

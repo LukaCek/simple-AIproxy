@@ -274,17 +274,17 @@ def test_streaming_consent_is_rechecked_at_first_byte(tmp_path, monkeypatch):
                             compute_plane.NodeConnection(ws=None, node_id=node))
 
         async def exercise():
-            prepared = await compute_plane.forward(candidate, {
-                "stream": True, "messages": [{"role": "user", "content": "secret"}]
-            })
-            denied = client.post(
-                f"/admin/api/compute/nodes/{node}/trust", auth=ADMIN,
-                headers={"X-SimpleAI-Admin-Action": "1"},
-                json={"allow_private": False},
-            )
-            assert denied.status_code == 200
+            def revoke_after_reservation(_):
+                denied = client.post(
+                    f"/admin/api/compute/nodes/{node}/trust", auth=ADMIN,
+                    headers={"X-SimpleAI-Admin-Action": "1"},
+                    json={"allow_private": False},
+                )
+                assert denied.status_code == 200
             try:
-                await anext(prepared.body_iterator)
+                await compute_plane.forward(candidate, {
+                    "stream": True, "messages": [{"role": "user", "content": "secret"}]
+                },on_selected=revoke_after_reservation)
             except HTTPException as exc:
                 assert exc.status_code == 403 and "not trusted" in exc.detail
             else:
@@ -984,19 +984,16 @@ def test_inference_audit_outcomes_cleanup_and_stream_latency(tmp_path, monkeypat
             response = await prepare()
             assert b"[DONE]" in b"".join([x async for x in response.body_iterator])
             sock.mode = "worker_error"
-            response = await prepare()
             with pytest.raises(plane.ComputeInferenceError, match="worker error"):
-                await anext(response.body_iterator)
+                await prepare()
             sock.mode = "missing_done"
-            response = await prepare()
             with pytest.raises(plane.ComputeInferenceError, match="missing stream done"):
-                await anext(response.body_iterator)
+                await prepare()
             sock.mode = "invalid_response"
             with pytest.raises(plane.ComputeInferenceError, match="invalid response"):
                 await prepare(False)
             sock.mode = "hang"
-            response = await prepare()
-            task = asyncio.create_task(anext(response.body_iterator))
+            task = asyncio.create_task(prepare())
             for _ in range(100):
                 if conn.pending:
                     break
@@ -1007,9 +1004,8 @@ def test_inference_audit_outcomes_cleanup_and_stream_latency(tmp_path, monkeypat
                 async with asyncio.timeout(2):
                     await task
             monkeypatch.setattr(plane,"_INFERENCE_TIMEOUT",.01)
-            response = await prepare()
             with pytest.raises(plane.ComputeInferenceError, match="timeout"):
-                await anext(response.body_iterator)
+                await prepare()
             assert not conn.pending and node not in plane._reservations
         asyncio.run(run())
         stats = client.get("/admin/api/compute/inference-stats", auth=ADMIN).json()
@@ -1554,3 +1550,40 @@ def test_release_advisory_retries_failed_send_without_new_revision(monkeypatch):
         await cp._check_worker_release_once()
         assert len(sent)==2
     asyncio.run(run())
+
+
+def test_streaming_pre_header_error_and_post_header_sse_error(tmp_path,monkeypatch):
+    import time
+    import compute_plane as cp
+    with fixture_client(tmp_path,monkeypatch) as client:
+        identity=enroll_node(client)
+        body={"model":"local/qwen35-0.8b-q4","stream":True,"aiproxy_visibility":"public",
+              "messages":[{"role":"user","content":"test"}]}
+        headers={"Authorization":"Bearer local-test-key"}
+        with client.websocket_connect("/compute/ws") as ws:
+            ws.send_json({"type":"auth","protocol":1,**identity})
+            assert ws.receive_json()["type"]=="auth_ok"
+            ws.send_json({"type":"telemetry","hardware":{},
+                          "models":{"active":"qwen35-0.8b-q4","ready":True}})
+            for _ in range(100):
+                if cp.endpoints(body["model"]):
+                    break
+                time.sleep(.02)
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                first=executor.submit(client.post,"/v1/chat/completions",json=body,headers=headers)
+                run=ws.receive_json()
+                ws.send_json({"type":"error","id":run["id"],"error":"PRIVATE_RAW_ERROR"})
+                result=first.result(timeout=10)
+                assert result.status_code==502
+                assert "PRIVATE_RAW_ERROR" not in result.text
+                second=executor.submit(client.post,"/v1/chat/completions",json=body,headers=headers)
+                run=ws.receive_json()
+                partial=b'data: {"choices":[{"delta":{"content":"partial"}}]}\\n\\n'
+                for chunk in (partial[:9],partial[9:],b'data: [DONE]\\n\\n'):
+                    ws.send_json({"type":"chunk","id":run["id"],"body":base64.b64encode(chunk).decode()})
+                ws.send_json({"type":"error","id":run["id"],"error":"PRIVATE_RAW_ERROR"})
+                result=second.result(timeout=10)
+                assert result.status_code==200 and "partial" in result.text
+                assert '"code":"worker_error"' in result.text
+                assert "[DONE]" not in result.text and "PRIVATE_RAW_ERROR" not in result.text
+            assert not cp._node_reserved(identity["node_id"])

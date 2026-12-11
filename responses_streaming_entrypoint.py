@@ -541,8 +541,12 @@ async def chat_completions(
                                 if isinstance(part, bytes) and len(text_capture) < 65536:
                                     text_capture.extend(part[:65536 - len(text_capture)])
                                 yield part
-                            completed = True
-                            stream_outcome = "completed"
+                            if getattr(compute_response,"compute_stream_error",None):
+                                stream_outcome="interrupted"
+                                stream_error="Compute stream interrupted"
+                            else:
+                                completed = True
+                                stream_outcome = "completed"
                         except asyncio.CancelledError:
                             stream_error = "Compute stream cancelled"
                             raise

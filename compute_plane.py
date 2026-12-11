@@ -1416,6 +1416,7 @@ class _ComputeStreamingResponse(StreamingResponse):
         self._worker_iterator = iterator
         self._worker_node = node_id
         self._worker_token = token
+        self.compute_stream_error = None
         super().__init__(iterator, media_type="text/event-stream")
 
     async def __call__(self, scope, receive, send):
@@ -1432,6 +1433,9 @@ class _ComputeStreamingResponse(StreamingResponse):
                     try:
                         await self._worker_iterator.aclose()
                     finally:
+                        prepared=getattr(self,"_prepared_cleanup",None)
+                        if prepared is not None:
+                            await prepared()
                         _release(self._worker_node, self._worker_token)
 
 
@@ -1483,7 +1487,12 @@ async def forward(endpoint: dict[str, Any], payload: dict[str, Any], *,
         _release(node_id,token)
         raise
 
+    cleaned=False
     async def cleanup(outcome, reason):
+        nonlocal cleaned
+        if cleaned:
+            return
+        cleaned=True
         with CancelScope(shield=True):
             try:
                 await source.aclose()
@@ -1547,24 +1556,110 @@ async def forward(endpoint: dict[str, Any], payload: dict[str, Any], *,
                 if watcher is not None:
                     await asyncio.gather(watcher,return_exceptions=True)
 
+    # Consume complete SSE frames, never expose a partial event or [DONE]
+    # before the worker confirms its terminal state. Bound one pending frame.
+    async def frames():
+        buffer=bytearray()
+        done=None
+        async for chunk in source:
+            buffer.extend(chunk)
+            while True:
+                boundary=re.search(br"\\r?\\n\\r?\\n",buffer)
+                if boundary is None:
+                    if len(buffer)>256*1024:
+                        raise ComputeInferenceError("failed","oversized_sse_frame")
+                    break
+                if boundary.end()>256*1024:
+                    raise ComputeInferenceError("failed","oversized_sse_frame")
+                frame=bytes(buffer[:boundary.end()])
+                del buffer[:boundary.end()]
+                lines=[line[5:].lstrip() for line in frame.splitlines() if line.startswith(b"data:")]
+                if not lines:
+                    continue  # Ignore transport comments, not a valid response.
+                data=b"\\n".join(lines).strip()
+                if done is not None:
+                    raise ComputeInferenceError("failed","data_after_stream_done")
+                if data==b"[DONE]":
+                    done=frame
+                    continue
+                try:
+                    value=json.loads(data)
+                except (ValueError,TypeError) as exc:
+                    raise ComputeInferenceError("failed","invalid_sse_frame") from exc
+                if (not isinstance(value,dict) or value.get("error")
+                        or not isinstance(value.get("choices"),list)):
+                    raise ComputeInferenceError("failed","worker_stream_error")
+                yield frame
+        if buffer.strip() or done is None or not attempt.saw_done:
+            raise ComputeInferenceError("failed","missing_stream_done")
+        if attempt.first_output_ms is None:
+            raise ComputeInferenceError("failed","empty_stream")
+        yield done
+
+    stream=frames()
+    # Reserve/dispatch and read the first valid event before HTTP headers.
+    # A queue-start failure must remain a genuine HTTP error. No replay
+    # after attempted dispatch, including cancellation while waiting.
+    watcher=None
+    if disconnected is not None:
+        parent=asyncio.current_task()
+        async def watch_stream_disconnect():
+            while True:
+                try:
+                    if await disconnected():
+                        parent.cancel()
+                        return
+                except Exception:
+                    return
+                await asyncio.sleep(.2)
+        watcher=asyncio.create_task(watch_stream_disconnect())
+    try:
+        first=await anext(stream)
+    except asyncio.CancelledError:
+        await cleanup("cancelled","client_cancelled")
+        raise
+    except ComputeInferenceError as exc:
+        await cleanup(exc.outcome,exc.reason)
+        raise
+    except HTTPException:
+        await cleanup("failed","pre_dispatch_rejected")
+        raise
+    except BaseException as exc:
+        await cleanup("uncertain","unexpected_error")
+        if isinstance(exc,Exception) and not isinstance(exc,ComputeInferenceError):
+            raise ComputeInferenceError("uncertain","unexpected_error") from exc
+        raise
+    finally:
+        if watcher is not None:
+            watcher.cancel()
+            await asyncio.gather(watcher,return_exceptions=True)
+
     async def reserved_stream():
-        outcome, reason = "uncertain", "unexpected_error"
+        outcome, reason = "cancelled", "client_cancelled"
         try:
-            async for chunk in source:
-                yield chunk
-            if not attempt.saw_done:
-                raise ComputeInferenceError("failed", "missing_stream_done")
+            yield first
+            async for frame in stream:
+                yield frame
             outcome, reason = "succeeded", "completed"
         except (asyncio.CancelledError, GeneratorExit):
-            outcome, reason = "cancelled", "client_cancelled"
             raise
-        except ComputeInferenceError as exc:
-            outcome, reason = exc.outcome, exc.reason
-            raise
+        except Exception as exc:
+            outcome,reason=(exc.outcome,exc.reason) if isinstance(exc,ComputeInferenceError) else ("uncertain","unexpected_error")
+            response.compute_stream_error=reason
+            # Headers are already committed. Emit a bounded sanitized OpenAI
+            # error event instead of an empty successful EOF or fake [DONE].
+            payload={"error":{"message":"Compute inference "+reason.replace("_"," "),
+                              "type":"compute_error","code":reason}}
+            yield b"data: "+json.dumps(payload,separators=(",",":")).encode()+b"\\n\\n"
         finally:
-            await cleanup(outcome, reason)
+            await stream.aclose()
+            await cleanup(outcome,reason)
 
-    return _ComputeStreamingResponse(reserved_stream(), node_id, token)
+    response=_ComputeStreamingResponse(reserved_stream(),node_id,token)
+    # ASGI can fail before the prepared iterator is started. In that case
+    # closing an unstarted generator does not execute its finally block.
+    response._prepared_cleanup=lambda: cleanup("cancelled","client_cancelled")
+    return response
 
 
 @router.get("/admin/compute-setup", response_class=HTMLResponse, dependencies=[Depends(core.verify_admin)])
@@ -1900,7 +1995,10 @@ async def worker_release_status() -> dict[str, Any]:
     """Published-release metadata only; no worker secrets or raw payloads."""
     return {"revision": _latest_worker_release or None,
             "last_checked_at": _release_last_checked,
-            "poll_seconds": 300,
+            "last_success_at": _release_last_success,
+            "source": _release_source,
+            "error": _release_last_error or None,
+            "poll_seconds": 120 if _release_last_error else 300,
             "mechanism": "WSS notice + host listener; systemd timer fallback"}
 
 

@@ -274,17 +274,17 @@ def test_streaming_consent_is_rechecked_at_first_byte(tmp_path, monkeypatch):
                             compute_plane.NodeConnection(ws=None, node_id=node))
 
         async def exercise():
-            prepared = await compute_plane.forward(candidate, {
-                "stream": True, "messages": [{"role": "user", "content": "secret"}]
-            })
-            denied = client.post(
-                f"/admin/api/compute/nodes/{node}/trust", auth=ADMIN,
-                headers={"X-SimpleAI-Admin-Action": "1"},
-                json={"allow_private": False},
-            )
-            assert denied.status_code == 200
+            def revoke_after_reservation(_):
+                denied = client.post(
+                    f"/admin/api/compute/nodes/{node}/trust", auth=ADMIN,
+                    headers={"X-SimpleAI-Admin-Action": "1"},
+                    json={"allow_private": False},
+                )
+                assert denied.status_code == 200
             try:
-                await anext(prepared.body_iterator)
+                await compute_plane.forward(candidate, {
+                    "stream": True, "messages": [{"role": "user", "content": "secret"}]
+                },on_selected=revoke_after_reservation)
             except HTTPException as exc:
                 assert exc.status_code == 403 and "not trusted" in exc.detail
             else:
@@ -984,19 +984,16 @@ def test_inference_audit_outcomes_cleanup_and_stream_latency(tmp_path, monkeypat
             response = await prepare()
             assert b"[DONE]" in b"".join([x async for x in response.body_iterator])
             sock.mode = "worker_error"
-            response = await prepare()
             with pytest.raises(plane.ComputeInferenceError, match="worker error"):
-                await anext(response.body_iterator)
+                await prepare()
             sock.mode = "missing_done"
-            response = await prepare()
             with pytest.raises(plane.ComputeInferenceError, match="missing stream done"):
-                await anext(response.body_iterator)
+                await prepare()
             sock.mode = "invalid_response"
             with pytest.raises(plane.ComputeInferenceError, match="invalid response"):
                 await prepare(False)
             sock.mode = "hang"
-            response = await prepare()
-            task = asyncio.create_task(anext(response.body_iterator))
+            task = asyncio.create_task(prepare())
             for _ in range(100):
                 if conn.pending:
                     break
@@ -1007,9 +1004,8 @@ def test_inference_audit_outcomes_cleanup_and_stream_latency(tmp_path, monkeypat
                 async with asyncio.timeout(2):
                     await task
             monkeypatch.setattr(plane,"_INFERENCE_TIMEOUT",.01)
-            response = await prepare()
             with pytest.raises(plane.ComputeInferenceError, match="timeout"):
-                await anext(response.body_iterator)
+                await prepare()
             assert not conn.pending and node not in plane._reservations
         asyncio.run(run())
         stats = client.get("/admin/api/compute/inference-stats", auth=ADMIN).json()
@@ -1492,3 +1488,233 @@ def test_concurrency_mode_is_persisted_admin_only(tmp_path,monkeypatch):
         assert core.load_config()["compute_concurrency_mode"]=="off"
         assert plane.concurrency_mode()=="off"
         assert client.post(path,auth=ADMIN,headers=headers,json={"mode":"auto"}).json()=={"mode":"auto"}
+
+
+def test_worker_release_uses_both_verified_registry_platforms():
+    import asyncio
+    import hashlib
+    import httpx
+    import compute_worker_release as rel
+    def encoded(obj):
+        body=json.dumps(obj).encode()
+        return "sha256:"+hashlib.sha256(body).hexdigest(),body
+    async def run(mixed=False,broken=False):
+        blobs={}
+        entries=[]
+        for arch in ("amd64","arm64"):
+            revision="b"*40 if mixed and arch=="arm64" else "a"*40
+            cd,cb=encoded({"architecture":arch,"os":"linux","config":{"Env":["WORKER_BUILD_REVISION="+revision]}})
+            blobs["/blobs/"+cd]=b"{}" if broken and arch=="arm64" else cb
+            md,mb=encoded({"config":{"digest":cd}})
+            blobs["/manifests/"+md]=mb
+            entries.append({"platform":{"os":"linux","architecture":arch},"digest":md})
+        def handle(req):
+            if req.url.path=="/token":
+                return httpx.Response(200,json={"token":"registry-token"})
+            assert req.headers["authorization"]=="Bearer registry-token"
+            assert req.headers["cache-control"]=="no-cache"
+            if req.url.path.endswith("/manifests/latest"):
+                return httpx.Response(200,json={"manifests":entries})
+            path=req.url.path.split("/v2/"+rel.REPOSITORY,1)[1]
+            return httpx.Response(200,content=blobs[path])
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            return await rel.published_revision(client)
+    import pytest
+    assert asyncio.run(run())=="a"*40
+    with pytest.raises(rel.ReleaseMetadataError,match="revision_mismatch"):
+        asyncio.run(run(mixed=True))
+    with pytest.raises(rel.ReleaseMetadataError,match="digest_mismatch"):
+        asyncio.run(run(broken=True))
+
+def test_release_advisory_retries_failed_send_without_new_revision(monkeypatch):
+    import asyncio
+    import compute_plane as cp
+    from types import SimpleNamespace
+    sent=[]
+    async def send(message):
+        sent.append(message)
+        if len(sent)==1:
+            raise RuntimeError("temporary socket error")
+    conn=SimpleNamespace(node_id="worker",update_capable=True,last_update_notice="",send=send)
+    async def fetch():
+        return "a"*40
+    monkeypatch.setattr(cp,"_connections",{"worker":conn})
+    monkeypatch.setattr(cp,"_latest_worker_release","")
+    monkeypatch.setattr(cp,"_fetch_worker_release",fetch)
+    monkeypatch.setattr(cp,"_event",lambda *a,**k:None)
+    async def run():
+        await cp._check_worker_release_once()
+        assert conn.last_update_notice==""
+        await cp._check_worker_release_once()
+        assert conn.last_update_notice=="a"*40
+        await cp._check_worker_release_once()
+        assert len(sent)==2
+    asyncio.run(run())
+
+
+def test_streaming_pre_header_error_and_post_header_sse_error(tmp_path,monkeypatch):
+    import time
+    import compute_plane as cp
+    with fixture_client(tmp_path,monkeypatch) as client:
+        identity=enroll_node(client)
+        body={"model":"local/qwen35-0.8b-q4","stream":True,"aiproxy_visibility":"public",
+              "messages":[{"role":"user","content":"test"}]}
+        headers={"Authorization":"Bearer local-test-key"}
+        with client.websocket_connect("/compute/ws") as ws:
+            ws.send_json({"type":"auth","protocol":1,**identity})
+            assert ws.receive_json()["type"]=="auth_ok"
+            ws.send_json({"type":"telemetry","hardware":{},
+                          "models":{"active":"qwen35-0.8b-q4","ready":True}})
+            for _ in range(100):
+                if cp.endpoints(body["model"]):
+                    break
+                time.sleep(.02)
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                first=executor.submit(client.post,"/v1/chat/completions",json=body,headers=headers)
+                run=ws.receive_json()
+                ws.send_json({"type":"error","id":run["id"],"error":"PRIVATE_RAW_ERROR"})
+                result=first.result(timeout=10)
+                assert result.status_code==502
+                assert "PRIVATE_RAW_ERROR" not in result.text
+                second=executor.submit(client.post,"/v1/chat/completions",json=body,headers=headers)
+                run=ws.receive_json()
+                partial=b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+                for chunk in (partial[:9],partial[9:],b'data: [DONE]\n\n'):
+                    ws.send_json({"type":"chunk","id":run["id"],"body":base64.b64encode(chunk).decode()})
+                ws.send_json({"type":"error","id":run["id"],"error":"PRIVATE_RAW_ERROR"})
+                result=second.result(timeout=10)
+                assert result.status_code==200 and "partial" in result.text
+                assert '"code":"worker_error"' in result.text
+                assert "[DONE]" not in result.text and "PRIVATE_RAW_ERROR" not in result.text
+            assert not cp._node_reserved(identity["node_id"])
+
+
+def test_live_warm_replica_beats_cold_idle_replica(monkeypatch):
+    import asyncio
+    import compute_plane as cp
+    for name in ("_reservations","_prefetch_reservations","_parallel_reservations","_parallel_pending",
+                 "_queue_waiters","_started_reservations","_lease_predictions"):
+        monkeypatch.setattr(cp,name,{})
+    a=cp.NodeConnection(ws=None,node_id="a",runtime_capable=True)
+    b=cp.NodeConnection(ws=None,node_id="b",runtime_capable=True,resident_models=frozenset({"m"}))
+    monkeypatch.setattr(cp,"_connections",{"a":a,"b":b})
+    async def run():
+        e,t,*_=await cp._reserve_pool([{"node_id":"a","model":"m"},{"node_id":"b","model":"m"}],
+                                      timeout=1,inference=True,payload={"max_tokens":20})
+        assert e["node_id"]=="b"
+        cp._release("b",t)
+        assert not cp._lease_predictions
+        b.last_telemetry_at-=31
+        e,t,*_=await cp._reserve_pool([{"node_id":"a","model":"m"},{"node_id":"b","model":"m"}],
+                                      timeout=1,inference=True,payload={"max_tokens":20})
+        assert e["node_id"]=="a"
+        cp._release("a",t)
+    asyncio.run(run())
+
+def test_admission_shadow_and_enforce_never_require_new_env(monkeypatch):
+    import asyncio
+    import time
+    import pytest
+    import compute_plane as cp
+    from collections import Counter
+    config={"compute_admission_mode":"enforce"}
+    monkeypatch.setattr(cp.core,"config_data",config)
+    for name in ("_reservations","_prefetch_reservations","_parallel_reservations","_parallel_pending",
+                 "_queue_waiters","_started_reservations","_lease_predictions"):
+        monkeypatch.setattr(cp,name,{})
+    monkeypatch.setattr(cp,"_queue_counts",Counter())
+    conn=cp.NodeConnection(ws=None,node_id="a")
+    monkeypatch.setattr(cp,"_connections",{"a":conn})
+    pool=[{"node_id":"a","model":"m"}]
+    async def run():
+        _,t,*_=await cp._reserve_pool(pool,timeout=5,inference=True,payload={"max_tokens":400})
+        now=time.monotonic()
+        item=cp._lease_predictions[t]
+        item["started"]=now
+        conn.service_history[item["key"]]=[(now,100.)]*8
+        with pytest.raises(cp.ComputeQueueError,match="predicted wait exceeded"):
+            await cp._reserve_pool(pool,timeout=5,inference=True,payload={"max_tokens":20})
+        assert cp._queue_counts["admission_rejected"]==1
+        config["compute_admission_mode"]="shadow"
+        queued=asyncio.create_task(cp._reserve_pool(pool,timeout=5,inference=True,payload={"max_tokens":20}))
+        await asyncio.sleep(.02)
+        assert not queued.done() and cp._queue_counts["admission_would_reject"]==2
+        cp._release("a",t)
+        _,next_t,*_=await asyncio.wait_for(queued,1)
+        cp._release("a",next_t)
+        assert not cp._queue_waiters and not cp._lease_predictions
+    asyncio.run(run())
+
+
+def test_prefetch_deadline_returns_http_error_without_replaying_or_cancelling_active(tmp_path,monkeypatch):
+    import time
+    import compute_plane as cp
+    monkeypatch.setenv("AIPROXY_COMPUTE_QUEUE_WAIT_SECONDS","1")
+    mid="qwen35-0.8b-q4"
+    body={"model":"local/"+mid,"stream":True,"aiproxy_visibility":"public",
+          "messages":[{"role":"user","content":"test"}]}
+    headers={"Authorization":"Bearer local-test-key"}
+    with fixture_client(tmp_path,monkeypatch) as client:
+        identity=enroll_node(client)
+        with client.websocket_connect("/compute/ws") as ws:
+            ws.send_json({"type":"auth","protocol":1,"prefetch_protocol":1,**identity})
+            assert ws.receive_json()["prefetch_protocol"]==1
+            ws.send_json({"type":"telemetry","hardware":{},
+                          "models":{"active":mid,"ready":True}})
+            for _ in range(100):
+                if cp.endpoints(body["model"]):
+                    break
+                time.sleep(.02)
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                first=executor.submit(client.post,"/v1/chat/completions",json=body,headers=headers)
+                a=ws.receive_json()
+                ws.send_json({"type":"accepted","id":a["id"]})
+                ws.send_json({"type":"started","id":a["id"]})
+                frame=b'data: {"choices":[{"delta":{"content":"first"}}]}\n\n'
+                ws.send_json({"type":"chunk","id":a["id"],"body":base64.b64encode(frame).decode()})
+                second=executor.submit(client.post,"/v1/chat/completions",json=body,headers=headers)
+                b=ws.receive_json()
+                assert b["queue_wait_ms"]>0
+                ws.send_json({"type":"accepted","id":b["id"]})
+                cancel=ws.receive_json()
+                assert cancel=={"type":"cancel","id":b["id"]}
+                ws.send_json({"type":"cancelled","id":b["id"]})
+                failed=second.result(timeout=5)
+                assert failed.status_code==504 and "queue start timeout" in failed.text
+                assert not first.done()
+                ws.send_json({"type":"chunk","id":a["id"],"body":base64.b64encode(b"data: [DONE]\n\n").decode()})
+                ws.send_json({"type":"end","id":a["id"],"status":200})
+                assert first.result(timeout=5).content==frame+b"data: [DONE]\n\n"
+            assert not cp._node_reserved(identity["node_id"])
+            assert not cp._lease_predictions
+
+def test_measured_warm_prefetch_beats_expensive_cold_load_without_extra_pending(monkeypatch):
+    import asyncio
+    import time
+    import compute_plane as cp
+    for name in ("_reservations","_prefetch_reservations","_parallel_reservations","_parallel_pending",
+                 "_queue_waiters","_started_reservations","_lease_predictions"):
+        monkeypatch.setattr(cp,name,{})
+    a=cp.NodeConnection(ws=None,node_id="a",runtime_capable=True,prefetch_capable=True,
+                        resident_models=frozenset({"m"}))
+    b=cp.NodeConnection(ws=None,node_id="b",runtime_capable=True)
+    monkeypatch.setattr(cp,"_connections",{"a":a,"b":b})
+    e=lambda n,load: {"node_id":n,"model":"m","compute_metrics":{"benchmark":{
+                          "prompt_tps":50,"generation_tps":20,"load_seconds":load}}}
+    async def run():
+        payload={"max_tokens":20}
+        _,token,*_=await cp._reserve_pool([e("a",0)],timeout=30,inference=True,payload=payload)
+        cp._started_reservations[token]=(a,"m")
+        cp._lease_predictions[token]["started"]=time.monotonic()
+        cp._lease_predictions[token]["estimate"]=2.
+        chosen,pending,_,prefetch,_=await cp._reserve_pool([e("b",60),e("a",0)],
+                                  timeout=30,inference=True,payload=payload)
+        assert chosen["node_id"]=="a" and prefetch
+        chosen,other,_,prefetch,_=await cp._reserve_pool([e("b",60),e("a",0)],
+                                  timeout=30,inference=True,payload=payload)
+        assert chosen["node_id"]=="b" and not prefetch
+        cp._release("a",pending)
+        cp._release("a",token)
+        cp._release("b",other)
+        assert not cp._lease_predictions
+    asyncio.run(run())

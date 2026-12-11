@@ -2934,7 +2934,11 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                                 if part and first_at is None:
                                     first_at = datetime.utcnow().isoformat()
                                 yield part
-                            stream_outcome = "completed"
+                            if getattr(output,"compute_stream_error",None):
+                                stream_outcome="interrupted"
+                                error="Compute stream interrupted"
+                            else:
+                                stream_outcome = "completed"
                         except Exception:
                             stream_outcome = "interrupted"
                             error = "Compute stream interrupted"

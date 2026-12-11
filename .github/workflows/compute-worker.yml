@@ -18,10 +18,11 @@ on:
       - "main_impl.py"
       - "compute_worker_storage.py"
       - "compute_plane.py"
+      - "compute_worker_release.py"
+      - "compute_scheduler.py"
       - "routing_preferences.py"
       - "tests/test_routing_preferences.py"
       - "responses_streaming_entrypoint.py"
-      - "compute_scheduler.py"
       - "compute_placement.py"
       - "compute_setup.py"
       - "templates/compute_setup.html"
@@ -54,6 +55,8 @@ on:
       - "compute_worker_diagnostics.py"
       - "compute_worker_storage.py"
       - "compute_plane.py"
+      - "compute_worker_release.py"
+      - "compute_scheduler.py"
       - "routing_preferences.py"
       - "tests/test_routing_preferences.py"
       - "tests/test_compute_dynamic_catalog.py"
@@ -85,7 +88,7 @@ jobs:
           python-version: "3.11"
       - name: Check Python syntax and test control plane
         run: |
-          python -m compileall -q compute_catalog.py compute_worker_diagnostics.py compute_hf_catalog.py compute_worker_storage.py compute_plane.py compute_scheduler.py compute_placement.py compute_setup.py compute_worker_snapshot.py worker/agent.py worker/tui.py compute_staging_smoke.py compute_staging_auto_smoke.py compute_staging_dynamic_smoke.py
+          python -m compileall -q compute_catalog.py compute_worker_diagnostics.py compute_hf_catalog.py compute_worker_storage.py compute_worker_release.py compute_plane.py compute_scheduler.py compute_placement.py compute_setup.py compute_worker_snapshot.py worker/agent.py worker/tui.py compute_staging_smoke.py compute_staging_auto_smoke.py compute_staging_dynamic_smoke.py
           bash -n worker/install.sh
           bash -n worker/auto-update.sh
           bash -n worker/enable-auto-updates.sh

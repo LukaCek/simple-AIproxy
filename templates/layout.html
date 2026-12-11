@@ -3,35 +3,81 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>AI Proxy Admin</title>
+    <meta name="theme-color" content="#0f0f0f" />
+    {% set current = request.url.path|trim('/') %}
+    {% set sections = [
+      ('Workspace', [('admin/logs', 'Logs', 'logs'), ('admin/playground', 'Playground', 'play'), ('admin/compute-nodes', 'Compute Nodes', 'nodes')]),
+      ('Routing', [('admin/providers', 'Providers', 'bolt'), ('admin/groups', 'Groups', 'groups'), ('admin/adaptive-routing', 'Adaptive Routing', 'branch')]),
+      ('Usage', [('admin/quotas', 'Quotas', 'meter'), ('admin/codex-usage', 'Codex Usage', 'bars')]),
+      ('Settings', [('admin/keys', 'API Keys', 'key'), ('admin/mcp', 'MCP', 'link'), ('admin/config', 'Config Editor', 'settings')])
+    ] %}
+    {% set page = namespace(title='Admin Console', active=current) %}
+    {% if current == 'admin/compute-setup' %}{% set page.active = 'admin/compute-nodes' %}{% endif %}
+    {% if current.startswith('admin/providers/') %}{% set page.active = 'admin/providers' %}{% endif %}
+    {% for group, links in sections %}
+      {% for path, label, icon in links %}
+        {% if path == page.active %}{% set page.title = label %}{% endif %}
+      {% endfor %}
+    {% endfor %}
+    {% if current == 'admin/compute-setup' %}{% set page.title = 'Worker setup' %}{% endif %}
+    {% if current.startswith('admin/providers/') %}{% set page.title = 'Codex sign-in' %}{% endif %}
+    <title>{{ page.title }} · SimpleAI Proxy</title>
     <script src="https://cdn.tailwindcss.com"></script>
+    <style>{% include "_admin_theme.css" %}</style>
   </head>
-  <body class="min-h-screen bg-slate-50 text-slate-900">
-    <div class="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
-      <header class="mb-8 rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
-        <div class="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
-          <div>
-            <p class="text-sm text-slate-500">LLM API Gateway / Proxy</p>
-            <h1 class="text-3xl font-semibold tracking-tight text-slate-900">Admin Console</h1>
+  <body class="proxy-console">
+    {% from "_admin_icons.html" import icon %}
+    <a class="proxy-skip" href="#proxy-content">Skip navigation</a>
+    <header class="proxy-topbar">
+      <button class="proxy-menu" type="button" aria-controls="proxy-navigation" aria-expanded="false" aria-label="Show navigation" hidden>{{ icon('menu') }}</button>
+      <a class="proxy-brand" href="/admin" aria-label="SimpleAI Proxy admin home">
+        <span class="proxy-mark">{{ icon('bolt') }}</span>
+        <span>SimpleAI <span class="proxy-brand-muted">Proxy</span></span>
+      </a>
+      <span class="proxy-header-tag">Admin console</span>
+    </header>
+    <div class="proxy-frame">
+      <aside class="proxy-sidebar" id="proxy-navigation">
+        <nav aria-label="Admin pages">
+          {% for group, links in sections %}
+          <div class="proxy-nav-group">
+            <p class="proxy-nav-label">{{ group }}</p>
+            {% for path, label, glyph in links %}
+              <a href="/{{ path }}" class="proxy-nav-link"{% if page.active == path %} aria-current="{{ 'page' if current == path else 'location' }}"{% endif %}>{{ icon(glyph) }}<span>{{ label }}</span></a>
+            {% endfor %}
           </div>
-          <nav class="flex flex-wrap gap-3 text-sm font-medium">
-            <a href="/admin/keys" class="rounded-full bg-slate-900 px-4 py-2 text-white hover:bg-slate-700">API Keys</a>
-            <a href="/admin/logs" class="rounded-full bg-slate-900 px-4 py-2 text-white hover:bg-slate-700">Logs</a>
-            <a href="/admin/mcp" class="rounded-full bg-slate-900 px-4 py-2 text-white hover:bg-slate-700">MCP</a>
-            <a href="/admin/compute-nodes" class="rounded-full bg-slate-900 px-4 py-2 text-white hover:bg-slate-700">Compute Nodes</a>
-            <a href="/admin/providers" class="rounded-full bg-slate-900 px-4 py-2 text-white hover:bg-slate-700">Providers</a>
-            <a href="/admin/adaptive-routing" class="rounded-full bg-slate-900 px-4 py-2 text-white hover:bg-slate-700">Adaptive Routing</a>
-            <a href="/admin/quotas" class="rounded-full bg-slate-900 px-4 py-2 text-white hover:bg-slate-700">Quotas</a>
-            <a href="/admin/codex-usage" class="rounded-full bg-slate-900 px-4 py-2 text-white hover:bg-slate-700">Codex Usage</a>
-            <a href="/admin/groups" class="rounded-full bg-slate-900 px-4 py-2 text-white hover:bg-slate-700">Groups</a>
-            <a href="/admin/playground" class="rounded-full bg-slate-900 px-4 py-2 text-white hover:bg-slate-700">Playground</a>
-            <a href="/admin/config" class="rounded-full bg-slate-900 px-4 py-2 text-white hover:bg-slate-700">Config Editor</a>
-          </nav>
-        </div>
-      </header>
-      <main>
+          {% endfor %}
+        </nav>
+      </aside>
+      <main class="proxy-main" id="proxy-content" tabindex="-1">
+        <div class="proxy-breadcrumb"><span>Console</span><span aria-hidden="true">/</span><span>{{ page.title }}</span></div>
         {% block content %}{% endblock %}
       </main>
     </div>
+    <script>
+      (() => {
+        const nav = document.getElementById('proxy-navigation');
+        const menu = document.querySelector('.proxy-menu');
+        const mobile = window.matchMedia('(max-width: 760px)');
+        const setOpen = (open) => {
+          nav.dataset.collapsed = String(!open);
+          menu.setAttribute('aria-expanded', String(open));
+          menu.setAttribute('aria-label', open ? 'Hide navigation' : 'Show navigation');
+        };
+        const sync = () => {
+          menu.hidden = !mobile.matches;
+          setOpen(!mobile.matches);
+        };
+        sync();
+        mobile.addEventListener('change', sync);
+        menu.addEventListener('click', () => setOpen(menu.getAttribute('aria-expanded') !== 'true'));
+        nav.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape' && mobile.matches) {
+            setOpen(false);
+            menu.focus();
+          }
+        });
+      })();
+    </script>
   </body>
 </html>

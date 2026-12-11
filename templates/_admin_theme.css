@@ -1,0 +1,104 @@
+/* Shared admin skin, kept separate from routes, forms, and live-update code. */
+.proxy-console {
+  --canvas: #0f0f0f;
+  --surface: #181818;
+  --inset: #202020;
+  --line: #333;
+  --line-strong: #555;
+  --ink: #f1f1f1;
+  --muted: #aaa;
+  --accent: #ff6268;
+  --action: #a92039;
+  margin: 0;
+  min-height: 100vh;
+  background: var(--canvas);
+  color: var(--ink);
+  color-scheme: dark;
+  font-family: Arial, Helvetica, sans-serif;
+}
+.proxy-console *, .proxy-console *::before, .proxy-console *::after { box-sizing: border-box; }
+.proxy-console :focus-visible { outline: 2px solid #80baff; outline-offset: 3px; }
+.proxy-skip { position: fixed; top: .5rem; left: .5rem; z-index: 90; transform: translateY(-160%); color: var(--canvas); background: var(--ink); padding: .65rem 1rem; border-radius: .5rem; }
+.proxy-skip:focus { transform: none; }
+.proxy-topbar { height: 64px; display: flex; align-items: center; gap: .75rem; padding: 0 clamp(12px, 2vw, 26px); position: sticky; top: 0; z-index: 30; border-bottom: 1px solid var(--line); background: var(--canvas); }
+.proxy-brand { display: flex; align-items: center; gap: 10px; text-decoration: none; font-size: 19px; font-weight: 750; letter-spacing: -.045em; white-space: nowrap; color: var(--ink); }
+.proxy-brand-muted { color: #c9c9c9; font-weight: 550; }
+.proxy-mark { display: grid; place-items: center; background: #e33149; color: #fff; width: 35px; height: 30px; border-radius: 9px; }
+.proxy-icon { width: 20px; height: 20px; flex: none; }
+.proxy-mark .proxy-icon { width: 17px; height: 17px; stroke-width: 2.2; }
+.proxy-header-tag { margin-left: auto; font-size: 12px; color: var(--muted); border: 1px solid var(--line); padding: 5px 10px; border-radius: 999px; white-space: nowrap; }
+.proxy-menu { width: 42px; height: 42px; flex: none; display: grid; place-items: center; border-radius: 50%; border: 0; color: var(--ink); background: transparent; cursor: pointer; }
+.proxy-menu[hidden] { display: none; }
+.proxy-menu:hover { background: var(--inset); }
+.proxy-frame { display: grid; grid-template-columns: 220px minmax(0, 1fr); align-items: start; }
+.proxy-sidebar { position: sticky; top: 64px; max-height: calc(100dvh - 64px); overflow: auto; padding: 12px; }
+.proxy-nav-group { padding: 9px 0; }
+.proxy-nav-group + .proxy-nav-group { border-top: 1px solid var(--line); }
+.proxy-nav-label { margin: 2px 12px 5px; font-size: 12px; font-weight: 600; color: var(--muted); }
+.proxy-nav-link { position: relative; display: flex; align-items: center; gap: 13px; padding: 7px 12px; min-height: 41px; border-radius: 9px; color: var(--ink); font-size: 14px; text-decoration: none; }
+.proxy-nav-link:hover { background: var(--inset); }
+.proxy-nav-link[aria-current] { background: #2a2a2a; font-weight: 700; }
+.proxy-nav-link[aria-current] .proxy-icon { color: var(--accent); }
+.proxy-main { min-width: 0; width: 100%; max-width: 1640px; margin-inline: auto; padding: 20px clamp(14px, 2.5vw, 40px) 48px; scroll-margin-top: 74px; }
+.proxy-breadcrumb { display: flex; gap: 8px; color: var(--muted); font-size: 13px; margin-bottom: 20px; }
+.proxy-breadcrumb span:last-child { color: var(--ink); }
+.proxy-main :is(section, article, div).rounded-3xl { border-radius: 14px; }
+.proxy-main :is(input:not([type=checkbox],[type=radio]), select, textarea) { color: var(--ink); background-color: var(--canvas); }
+.proxy-main :is(input, textarea)::placeholder { color: var(--muted); }
+.proxy-main input:is([type=checkbox],[type=radio]), .proxy-main progress { accent-color: var(--accent); }
+.proxy-main button:disabled { cursor: not-allowed; }
+.proxy-main input::file-selector-button { color: var(--ink); background: var(--inset); border: 1px solid var(--line-strong); border-radius: 8px; padding: .35rem .65rem; }
+.proxy-main :is(button, a).bg-slate-900 { background-color: var(--action); }
+.proxy-main :is(button, a).bg-slate-900:hover { background-color: #bf2944; }
+.proxy-main :is(h1,h2).text-xl { letter-spacing: -.025em; }
+.proxy-main .shadow-sm, .proxy-main .shadow-xl, .proxy-main .shadow-2xl { box-shadow: none; }
+.proxy-main .bg-white { background-color: var(--surface); }
+.proxy-main .bg-slate-50, .proxy-main .bg-slate-100 { background-color: var(--inset); }
+.proxy-main .bg-slate-200, .proxy-main .hover\:bg-slate-50:hover, .proxy-main .hover\:bg-slate-100:hover { background-color: #2c2c2c; }
+.proxy-main .bg-slate-900 { background-color: #242424; }
+.proxy-main .bg-slate-950 { background-color: #111; }
+.proxy-main .bg-white\/70 { background-color: rgb(24 24 24 / .9); }
+.proxy-main :is(.text-slate-700,.text-slate-800,.text-slate-900,.text-slate-950) { color: var(--ink); }
+.proxy-main :is(.text-slate-400,.text-slate-500,.text-slate-600) { color: var(--muted); }
+.proxy-main :is(.border-slate-100,.border-slate-200) { border-color: var(--line); }
+.proxy-main :is(.border-slate-300,.border-slate-400) { border-color: var(--line-strong); }
+.proxy-main :is(.divide-slate-100,.divide-slate-200) > :not([hidden]) ~ :not([hidden]) { border-color: var(--line); }
+.proxy-main .ring-slate-200 { --tw-ring-color: var(--line); }
+.proxy-main .hover\:text-slate-900:hover { color: #fff; }
+/* Keep health, warning and error labels distinct from the console accent. */
+.proxy-main :is(.bg-emerald-50,.bg-emerald-100,.bg-green-100) { background-color: #142a21; }
+.proxy-main :is(.text-emerald-700,.text-emerald-800,.text-emerald-900,.text-emerald-950,.text-green-700,.text-green-800) { color: #80dfac; }
+.proxy-main :is(.border-emerald-100,.border-emerald-200,.border-emerald-300,.border-emerald-400) { border-color: #376348; }
+.proxy-main .ring-emerald-200 { --tw-ring-color: #376348; }
+.proxy-main :is(.bg-amber-50,.bg-amber-100) { background-color: #302619; }
+.proxy-main :is(.text-amber-700,.text-amber-800,.text-amber-900,.text-amber-950) { color: #ffd18b; }
+.proxy-main :is(.border-amber-100,.border-amber-200,.border-amber-300) { border-color: #715530; }
+.proxy-main :is(.bg-rose-50,.bg-rose-100,.bg-rose-200) { background-color: #351d23; }
+.proxy-main :is(.text-rose-700,.text-rose-800,.text-rose-900,.text-red-600,.text-red-700) { color: #ff9aab; }
+.proxy-main :is(.border-rose-200,.border-red-300) { border-color: #7b3d4b; }
+.proxy-main .ring-rose-200 { --tw-ring-color: #7b3d4b; }
+.proxy-main :is(.bg-sky-50,.bg-sky-50\/70) { background-color: #172936; }
+.proxy-main :is(.text-sky-700,.text-sky-800,.text-sky-900,.text-sky-950,.text-blue-700,.text-indigo-700) { color: #9dcfff; }
+.proxy-main :is(.border-sky-100,.border-sky-200,.border-sky-400) { border-color: #3a617a; }
+.proxy-main .ring-sky-200 { --tw-ring-color: #3a617a; }
+@media (max-width: 760px) {
+  .proxy-frame { display: block; }
+  .proxy-sidebar { position: static; max-height: none; overflow: visible; border-bottom: 1px solid var(--line); }
+  .proxy-sidebar[data-collapsed="true"] { display: none; }
+  .proxy-sidebar nav { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 8px 12px; }
+  .proxy-nav-group + .proxy-nav-group { border-top: 0; }
+  .proxy-nav-link { min-height: 44px; }
+  .proxy-main { padding-top: 14px; }
+  .proxy-breadcrumb { margin-bottom: 13px; }
+  .proxy-main :is(section, article, div).rounded-3xl.p-6 { padding: 14px; }
+}
+@media (max-width: 360px) {
+  .proxy-header-tag { display: none; }
+}
+/* A narrow viewport still keeps complete values and scrollable data tables. */
+.proxy-main :is(section, article) { min-width: 0; }
+.proxy-main :is(p, dd, dt, code) { overflow-wrap: anywhere; }
+.proxy-main :is(input, select, textarea) { min-width: 0; max-width: 100%; }
+.proxy-main .hover\:bg-sky-50\/70:hover, .proxy-main .focus-within\:bg-sky-50:focus-within { background-color: #203443; }
+.proxy-main .hover\:bg-rose-50:hover, .proxy-main .hover\:bg-rose-200:hover { background-color: #492832; }
+.proxy-main :is(button,a).border:not(.border-sky-400,.border-emerald-400,.border-rose-200,.border-red-300) { border-color: var(--line-strong); }

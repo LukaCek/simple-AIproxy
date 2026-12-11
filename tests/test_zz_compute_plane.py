@@ -1578,8 +1578,8 @@ def test_streaming_pre_header_error_and_post_header_sse_error(tmp_path,monkeypat
                 assert "PRIVATE_RAW_ERROR" not in result.text
                 second=executor.submit(client.post,"/v1/chat/completions",json=body,headers=headers)
                 run=ws.receive_json()
-                partial=b'data: {"choices":[{"delta":{"content":"partial"}}]}\\n\\n'
-                for chunk in (partial[:9],partial[9:],b'data: [DONE]\\n\\n'):
+                partial=b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+                for chunk in (partial[:9],partial[9:],b'data: [DONE]\n\n'):
                     ws.send_json({"type":"chunk","id":run["id"],"body":base64.b64encode(chunk).decode()})
                 ws.send_json({"type":"error","id":run["id"],"error":"PRIVATE_RAW_ERROR"})
                 result=second.result(timeout=10)
@@ -1587,3 +1587,60 @@ def test_streaming_pre_header_error_and_post_header_sse_error(tmp_path,monkeypat
                 assert '"code":"worker_error"' in result.text
                 assert "[DONE]" not in result.text and "PRIVATE_RAW_ERROR" not in result.text
             assert not cp._node_reserved(identity["node_id"])
+
+
+def test_live_warm_replica_beats_cold_idle_replica(monkeypatch):
+    import asyncio
+    import compute_plane as cp
+    for name in ("_reservations","_prefetch_reservations","_parallel_reservations","_parallel_pending",
+                 "_queue_waiters","_started_reservations","_lease_predictions"):
+        monkeypatch.setattr(cp,name,{})
+    a=cp.NodeConnection(ws=None,node_id="a",runtime_capable=True)
+    b=cp.NodeConnection(ws=None,node_id="b",runtime_capable=True,resident_models=frozenset({"m"}))
+    monkeypatch.setattr(cp,"_connections",{"a":a,"b":b})
+    async def run():
+        e,t,*_=await cp._reserve_pool([{"node_id":"a","model":"m"},{"node_id":"b","model":"m"}],
+                                      timeout=1,inference=True,payload={"max_tokens":20})
+        assert e["node_id"]=="b"
+        cp._release("b",t)
+        assert not cp._lease_predictions
+        b.last_telemetry_at-=31
+        e,t,*_=await cp._reserve_pool([{"node_id":"a","model":"m"},{"node_id":"b","model":"m"}],
+                                      timeout=1,inference=True,payload={"max_tokens":20})
+        assert e["node_id"]=="a"
+        cp._release("a",t)
+    asyncio.run(run())
+
+def test_admission_shadow_and_enforce_never_require_new_env(monkeypatch):
+    import asyncio
+    import time
+    import pytest
+    import compute_plane as cp
+    from collections import Counter
+    config={"compute_admission_mode":"enforce"}
+    monkeypatch.setattr(cp.core,"config_data",config)
+    for name in ("_reservations","_prefetch_reservations","_parallel_reservations","_parallel_pending",
+                 "_queue_waiters","_started_reservations","_lease_predictions"):
+        monkeypatch.setattr(cp,name,{})
+    monkeypatch.setattr(cp,"_queue_counts",Counter())
+    conn=cp.NodeConnection(ws=None,node_id="a")
+    monkeypatch.setattr(cp,"_connections",{"a":conn})
+    pool=[{"node_id":"a","model":"m"}]
+    async def run():
+        _,t,*_=await cp._reserve_pool(pool,timeout=5,inference=True,payload={"max_tokens":400})
+        now=time.monotonic()
+        item=cp._lease_predictions[t]
+        item["started"]=now
+        conn.service_history[item["key"]]=[(now,100.)]*8
+        with pytest.raises(cp.ComputeQueueError,match="predicted wait exceeded"):
+            await cp._reserve_pool(pool,timeout=5,inference=True,payload={"max_tokens":20})
+        assert cp._queue_counts["admission_rejected"]==1
+        config["compute_admission_mode"]="shadow"
+        queued=asyncio.create_task(cp._reserve_pool(pool,timeout=5,inference=True,payload={"max_tokens":20}))
+        await asyncio.sleep(.02)
+        assert not queued.done() and cp._queue_counts["admission_would_reject"]==2
+        cp._release("a",t)
+        _,next_t,*_=await asyncio.wait_for(queued,1)
+        cp._release("a",next_t)
+        assert not cp._queue_waiters and not cp._lease_predictions
+    asyncio.run(run())

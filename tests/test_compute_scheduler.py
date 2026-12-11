@@ -81,3 +81,18 @@ def test_atomic_single_slot_reservation_and_release():
             compute_plane._connections.pop(node,None)
             compute_plane._reservations.pop(node,None)
     asyncio.run(run())
+
+
+def test_service_estimate_requires_real_benchmark_and_accounts_for_load():
+    from compute_scheduler import service_estimate
+    p={"messages":[{"role":"user","content":"hello"}],"max_tokens":20}
+    assert service_estimate({},p,warm=True) is None
+    e={"compute_metrics":{"benchmark":{"prompt_tps":10,"generation_tps":5,"load_seconds":30}}}
+    assert service_estimate(e,p,warm=False)==service_estimate(e,p,warm=True)+30
+
+def test_observed_remaining_requires_fresh_matching_evidence():
+    from compute_scheduler import observed_remaining
+    assert observed_remaining([(99,100)]*7,10,100) is None
+    assert observed_remaining([(99,100)]*8,10,100)==90
+    assert observed_remaining([(99,5)]*8,10,100) is None
+    assert observed_remaining([(99,100)]*8,10,3700) is None

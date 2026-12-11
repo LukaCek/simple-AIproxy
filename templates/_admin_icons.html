@@ -1,0 +1,17 @@
+{% macro icon(name) -%}
+<svg class="proxy-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+  {% if name == 'menu' %}<path d="M4 6h16M4 12h16M4 18h16"/>
+  {% elif name == 'logs' %}<rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 9h8m-8 6h6"/>
+  {% elif name == 'play' %}<rect x="3" y="4" width="18" height="16" rx="4"/><path d="m10 8 6 4-6 4z"/>
+  {% elif name == 'nodes' %}<rect x="4" y="4" width="16" height="7" rx="2"/><rect x="4" y="13" width="16" height="7" rx="2"/><path d="M8 7.5h.01M8 16.5h.01"/>
+  {% elif name == 'bolt' %}<path d="m13 2-9 12h7l-1 8 10-12h-7z"/>
+  {% elif name == 'groups' %}<rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/>
+  {% elif name == 'branch' %}<circle cx="6" cy="5" r="2"/><circle cx="18" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><path d="M6 7v10M18 7c0 6-12 2-12 8"/>
+  {% elif name == 'meter' %}<path d="M4 17a8 8 0 1 1 16 0M12 15l4-4M7 20h10"/><circle cx="12" cy="16" r="1"/>
+  {% elif name == 'bars' %}<path d="M4 20h16M7 16v-5m5 5V5m5 11V8"/>
+  {% elif name == 'key' %}<circle cx="8" cy="9" r="4"/><path d="m11 12 8 8m-3-3 3-3m-6 0 2-2"/>
+  {% elif name == 'link' %}<path d="M10 13.5a3 3 0 0 0 4 0l4-4a3 3 0 1 0-4-4L12 7m2 3.5a3 3 0 0 0-4 0l-4 4a3 3 0 1 0 4 4l2-2"/>
+  {% elif name == 'settings' %}<path d="M4 6h7m4 0h5M4 12h3m4 0h9M4 18h9m4 0h3"/><circle cx="13" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="15" cy="18" r="2"/>
+  {% endif %}
+</svg>
+{%- endmacro %}

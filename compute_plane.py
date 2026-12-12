@@ -247,6 +247,65 @@ def _warm_now(conn, endpoint, now):
     return isinstance(model,str) and model==getattr(conn,"legacy_ready_model",None)
 
 
+_RESOURCE_FAILURES=frozenset({"ram_available","ram_limit","backend_out_of_memory"})
+_WORKER_FAILURES=_RESOURCE_FAILURES|frozenset({"llama_crashed","llama_not_ready","backend_load_failed",
+    "backend_unsupported","backend_chat_template_error","llama_http_error","worker_busy",
+    "disk_limit","disk_full","checksum_mismatch","download_failed","timeout","unknown_error"})
+
+
+def _safe_ram_admission(raw):
+    result={}
+    if not isinstance(raw,dict):
+        return result
+    for mid in CATALOG:
+        row=raw.get(mid)
+        if not isinstance(row,dict) or row.get("state") not in ("warm","cold","evict","blocked"):
+            continue
+        evictions,cost,required=(row.get(k) for k in ("evictions","eviction_cost_ms","required_bytes"))
+        if (type(evictions) is int and 0<=evictions<=4 and type(cost) is int
+                and 0<=cost<=14_400_000 and type(required) is int and 0<required<=2**50):
+            result[mid]={"state":row["state"],"evictions":evictions,
+                         "eviction_cost_ms":cost,"required_bytes":required}
+    return result
+
+
+def _ram_plan(conn,model,now):
+    if conn.reliability_capable and now-conn.last_telemetry_at<=30:
+        return conn.ram_admission.get(model,{})
+    return {}
+
+
+def _worker_failure(conn,model,code,now):
+    # This is a health hint, never a proof that a dispatched request is safe
+    # to replay. It affects subsequent scheduling decisions only.
+    if conn.closed or _connections.get(conn.node_id) is not conn or model not in CATALOG:
+        return
+    old=conn.model_failures.get(model)
+    count=min(6,old[1]+1) if old and now-old[2]<300 else 1
+    base=5 if code in _RESOURCE_FAILURES else 2
+    delay=min(60 if code in _WORKER_FAILURES-{"unknown_error","worker_busy"} else 10,
+              base*2**(count-1))
+    conn.model_failures[model]=(now+delay,count,now,code)
+    if code in _RESOURCE_FAILURES:
+        # Stop cold-load storms across different models, but leave warm
+        # models on this worker eligible if their own cooldown has expired.
+        conn.ram_cooldown_until=max(conn.ram_cooldown_until,now+min(delay,15))
+
+
+def _worker_blocked(conn,endpoint,now):
+    model=endpoint.get("model")
+    failure=conn.model_failures.get(model)
+    if failure and now<failure[0]:
+        return "cooldown"
+    if _warm_now(conn,endpoint,now):
+        return None
+    if now<conn.ram_cooldown_until:
+        return "ram_cooldown"
+    if _ram_plan(conn,model,now).get("state")=="blocked":
+        return "ram_admission"
+    return None
+
+
 def _lease_remaining(node,conn,now,*,observed=False):
     """Estimate only a known active sequential lease, never maintenance or
     stale sessions. Parallel/pending/unknown work is deliberately uncertain."""
@@ -326,6 +385,8 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_pr
         _queue_counts["enqueued"] += 1
     first_pass = True
     admission_observed=False
+    ram_observed=False
+    cooldown_observed=False
     try:
         while True:
             if disconnected is not None and await disconnected():
@@ -354,7 +415,12 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_pr
                     def rank(entry):
                         e,c=entry
                         seconds=cost(e,c,now)
-                        return (not _warm_now(c,e,now),seconds if seconds is not None else float("inf"))
+                        plan=_ram_plan(c,e.get("model"),now)
+                        # Prefer an already resident model, then avoid
+                        # evictions if there is another compatible replica.
+                        return (not _warm_now(c,e,now),plan.get("evictions",0),
+                                (seconds+plan.get("eviction_cost_ms",0)/1000
+                                 if seconds is not None else float("inf")))
                     online.sort(key=rank)
                 phases=("idle","parallel","prefetch") if allow_prefetch else ("idle","parallel")
                 preferred_prefetch=None
@@ -384,6 +450,11 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_pr
                     for e,conn in online:
                         node=e["node_id"]
                         if node in earlier or (phase=="preferred_prefetch" and node!=preferred_prefetch):
+                            continue
+                        if inference and _worker_blocked(conn,e,now):
+                            continue
+                        if (inference and phase=="idle" and conn.maintenance_busy
+                                and now-conn.last_telemetry_at<=30):
                             continue
                         current=_reservations.get(node)
                         active=_parallel_reservations.get(node, {})
@@ -430,10 +501,19 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_pr
                             resident=_warm_now(conn,e,now)
                             key,seconds=profiles[node][resident]
                             _note_lease(node,token,conn,key,seconds,prefetch)
+                            _lease_predictions[token]["global_queue_ms"]=(now-enqueued_at)*1000
                             _queue_counts["warm_assigned" if resident else "cold_assigned"]+=1
                         if admission_observed:
                             _queue_counts["admission_shadow_admitted"]+=1
                         return e,token,conn,prefetch,deadline
+                if inference:
+                    blockers={_worker_blocked(c,e,now) for e,c in online}
+                    if "ram_admission" in blockers and not ram_observed:
+                        ram_observed=True
+                        _queue_counts["ram_admission_wait"]+=1
+                    if blockers.intersection({"cooldown","ram_cooldown"}) and not cooldown_observed:
+                        cooldown_observed=True
+                        _queue_counts["worker_cooldown_wait"]+=1
                 if not online:
                     _queue_counts["offline"]+=1
                     raise ComputeQueueError("no_online_worker")
@@ -592,6 +672,9 @@ def _setup() -> None:
             db.execute("ALTER TABLE ComputeEvents ADD COLUMN occurred_at INTEGER")
         if "diagnostic_seq" not in event_cols:
             db.execute("ALTER TABLE ComputeEvents ADD COLUMN diagnostic_seq INTEGER")
+        attempt_cols={row["name"] for row in db.execute("PRAGMA table_info(ComputeInferenceAttempts)")}
+        if "phases_json" not in attempt_cols:
+            db.execute("ALTER TABLE ComputeInferenceAttempts ADD COLUMN phases_json TEXT NOT NULL DEFAULT '{}'")
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_compute_diag_seq "
                    "ON ComputeEvents(node_id, diagnostic_seq) "
                    "WHERE diagnostic_seq IS NOT NULL")
@@ -914,6 +997,12 @@ def _public_node(row: dict[str, Any]) -> dict[str, Any]:
     models["runtime_counts"]=counts
     models["busy"] = bool(models.get("busy", False))
     conn=_connections.get(row["id"])
+    now=time.monotonic()
+    models["ram_admission"]=(conn.ram_admission if conn and conn.reliability_capable
+                             and now-conn.last_telemetry_at<=30 else {})
+    models["failure_cooldowns"]={mid:{"remaining_seconds":round(v[0]-now,2),"code":v[3],"failures":v[1]}
+                                 for mid,v in conn.model_failures.items() if v[0]>now} if conn else {}
+    models["ram_cooldown_seconds"]=round(max(0.,conn.ram_cooldown_until-now),2) if conn else 0.
     concurrent=bool(conn and getattr(conn,"concurrency_capable",False))
     max_slots=min(maximum,max(1,_nonnegative_int(models.get("concurrent_max")))) if concurrent else 1
     models["concurrent_max"]=max_slots
@@ -1000,6 +1089,11 @@ class NodeConnection:
     parallel_ready_models: frozenset[str] = field(default_factory=frozenset)
     resident_models: frozenset[str] = field(default_factory=frozenset)
     legacy_ready_model: str | None = None
+    reliability_capable: bool = False
+    ram_admission: dict = field(default_factory=dict)
+    maintenance_busy: bool = False
+    model_failures: dict = field(default_factory=dict)
+    ram_cooldown_until: float = 0.0
     service_history: OrderedDict = field(default_factory=OrderedDict)
     build_revision: str = ""
     last_update_notice: str = ""
@@ -1140,6 +1234,42 @@ def _write_inference_audit(sql: str, args: tuple, *, prune: bool = False) -> Non
         logging.getLogger(__name__).warning("Compute inference audit write failed")
 
 
+_WORKER_PHASES=frozenset({"storage_ms","load_ms","prepare_ms","backend_ms"})
+_PROXY_PHASES=frozenset({"global_queue_ms","accept_ms","worker_start_ms","prompt_ms","generation_ms",
+                         "prompt_tokens","completion_tokens"})|_WORKER_PHASES
+
+
+def _safe_phase_metrics(raw,*,worker=False):
+    if not isinstance(raw,dict):
+        return {}
+    allowed=_WORKER_PHASES if worker else _PROXY_PHASES
+    result={}
+    for key in allowed:
+        v=raw.get(key)
+        if key.endswith("_tokens"):
+            if type(v) is int and 0<=v<=10_000_000:
+                result[key]=v
+        elif type(v) in (int,float) and math.isfinite(v) and 0<=v<=86_400_000:
+            result[key]=round(v,3)
+    return result
+
+
+def _backend_phases(data):
+    if not isinstance(data,dict):
+        return {}
+    timings=data.get("timings")
+    usage=data.get("usage")
+    values={}
+    if isinstance(timings,dict):
+        values.update(prompt_ms=timings.get("prompt_ms"),generation_ms=timings.get("predicted_ms"),
+                      prompt_tokens=timings.get("prompt_n"),completion_tokens=timings.get("predicted_n"))
+    if isinstance(usage,dict):
+        for k in ("prompt_tokens","completion_tokens"):
+            if type(usage.get(k)) is int:
+                values[k]=usage[k]
+    return _safe_phase_metrics(values)
+
+
 class _InferenceAttempt:
     def __init__(self, node_id: str, model: str, request_id: str | None, streaming: bool):
         self.id = uuid.uuid4().hex
@@ -1154,6 +1284,7 @@ class _InferenceAttempt:
         self.sse_buffer = b""
         self.sse_skip_line = False
         self.saw_done = False
+        self.phases={}
 
     def begin(self):
         self.started = time.monotonic()
@@ -1224,9 +1355,9 @@ class _InferenceAttempt:
         self.sse_buffer = b""
         _write_inference_audit(
             "UPDATE ComputeInferenceAttempts SET finished_at=?,outcome=?,reason=?,"
-            "first_byte_ms=?,first_output_ms=?,elapsed_ms=? WHERE id=?",
+            "first_byte_ms=?,first_output_ms=?,elapsed_ms=?,phases_json=? WHERE id=?",
             (time.time(), outcome, reason, self.first_byte_ms,
-             self.first_output_ms, elapsed, self.id))
+             self.first_output_ms, elapsed,json.dumps(_safe_phase_metrics(self.phases)),self.id))
         self.started = None
 
 
@@ -1291,13 +1422,18 @@ async def _stream(node_id: str, model: str, payload: dict[str, Any], *,
             if item is _TRANSPORT_LOST:
                 raise ComputeInferenceError("uncertain", "transport_lost")
             kind=item.get("type")
+            if kind=="phase" and conn.reliability_capable:
+                attempt.phases.update(_safe_phase_metrics(item.get("metrics"),worker=True))
+                continue
             if kind=="accepted" and conn.prefetch_capable:
                 accepted=True
+                attempt.phases["accept_ms"]=(time.monotonic()-attempt.started)*1000
                 continue
             if kind=="started" and conn.prefetch_capable:
                 if not accepted or started:
                     raise ComputeInferenceError("uncertain","invalid_start_ack")
                 started=True
+                attempt.phases["worker_start_ms"]=(time.monotonic()-attempt.started)*1000
                 with _reservation_lock:
                     _started_reservations[token]=(conn,model)
                     lease=_lease_predictions.get(token)
@@ -1324,15 +1460,22 @@ async def _stream(node_id: str, model: str, payload: dict[str, Any], *,
                 if conn.prefetch_capable and not started:
                     raise ComputeInferenceError("failed","missing_start_ack")
                 if item.get("status") != 200:
+                    _worker_failure(conn,model,"unknown_error",time.monotonic())
                     raise ComputeInferenceError("failed", "worker_end_error")
+                conn.model_failures.pop(model,None)
                 return
             elif item.get("type") == "cancelled" and conn.prefetch_capable:
                 terminal=True
                 raise ComputeInferenceError("cancelled","worker_cancelled")
             elif item.get("type") == "error":
                 terminal = True
-                # Untrusted text cannot prove the worker rejected before execution.
-                raise ComputeInferenceError("failed", "worker_error")
+                # Untrusted text/code cannot prove that execution never happened.
+                code=item.get("code") if conn.reliability_capable else None
+                if not isinstance(code,str) or code not in _WORKER_FAILURES:
+                    code="unknown_error"
+                _worker_failure(conn,model,code,time.monotonic())
+                reason="worker_error" if code=="unknown_error" else "worker_"+code
+                raise ComputeInferenceError("failed",reason)
     except (asyncio.CancelledError, GeneratorExit, ComputeInferenceError):
         raise
     except Exception as exc:
@@ -1629,6 +1772,9 @@ async def forward(endpoint: dict[str, Any], payload: dict[str, Any], *,
             on_selected(endpoint)
         streaming = bool(payload.get("stream"))
         attempt = _InferenceAttempt(node_id, endpoint["model"], request_id, streaming)
+        prediction=_lease_predictions.get(token)
+        if prediction and "global_queue_ms" in prediction:
+            attempt.phases["global_queue_ms"]=prediction["global_queue_ms"]
         source = _stream(node_id, endpoint["model"], payload, visibility=visibility, attempt=attempt,
                          reservation=(token,conn,prefetched,deadline))
     except BaseException:
@@ -1681,6 +1827,7 @@ async def forward(endpoint: dict[str, Any], payload: dict[str, Any], *,
                 raise ComputeInferenceError("failed", "invalid_response") from exc
             if not isinstance(parsed, dict) or not isinstance(parsed.get("choices"), list):
                 raise ComputeInferenceError("failed", "invalid_response")
+            attempt.phases.update(_backend_phases(parsed))
             response = Response(content=json.dumps(parsed), media_type="application/json")
             outcome, reason = "succeeded", "completed"
             return response
@@ -1739,6 +1886,7 @@ async def forward(endpoint: dict[str, Any], payload: dict[str, Any], *,
                 if (not isinstance(value,dict) or value.get("error")
                         or not isinstance(value.get("choices"),list)):
                     raise ComputeInferenceError("failed","worker_stream_error")
+                attempt.phases.update(_backend_phases(value))
                 yield frame
         if buffer.strip() or done is None or not attempt.saw_done:
             raise ComputeInferenceError("failed","missing_stream_done")
@@ -2148,6 +2296,7 @@ async def compute_ws(ws: WebSocket):
                                                                data["build_revision"])
                                               else ""))
         conn.runtime_capable=conn.runtime_capable and conn.prefetch_capable
+        conn.reliability_capable=type(data.get("reliability_protocol")) is int and data["reliability_protocol"]==1
         conn.smart_preload_capable=(conn.runtime_capable and
             type(data.get("smart_preload_protocol")) is int and data["smart_preload_protocol"] == 1)
         protocol=data.get("concurrency_protocol")
@@ -2161,6 +2310,7 @@ async def compute_ws(ws: WebSocket):
         await conn.send({"type":"auth_ok","protocol":1,
                          **({"prefetch_protocol":1} if conn.prefetch_capable else {}),
                          **({"runtime_protocol":1} if conn.runtime_capable else {}),
+                         **({"reliability_protocol":1} if conn.reliability_capable else {}),
                          **({"concurrency_protocol":2 if conn.auto_concurrency else 1} if conn.concurrency_capable else {})})
         # A node's policy may differ from the globally approved model list.
         await _send_node_policy(conn)
@@ -2200,6 +2350,9 @@ async def compute_ws(ws: WebSocket):
                 active_model=models.get("active")
                 conn.legacy_ready_model=(active_model if isinstance(active_model,str) and active_model in CATALOG
                                          and models.get("ready") is True else None)
+                if conn.reliability_capable:
+                    conn.ram_admission=_safe_ram_admission(models.get("ram_admission"))
+                    conn.maintenance_busy=models.get("maintenance_busy") is True
                 if conn.runtime_capable:
                     maximum,residents,_=_safe_residency(models)
                     conn.resident_models=frozenset(r["model"] for r in residents)
@@ -2247,7 +2400,9 @@ async def compute_ws(ws: WebSocket):
                 # ACK only after committing to SQLite; the worker can replay
                 # pending events after an interrupted WSS connection.
                 await conn.send({"type": "diagnostic_ack", "seq": safe["seq"]})
-            elif kind in ("chunk","result","end","error","accepted","started","cancelled"):
+            elif kind in ("chunk","result","end","error","accepted","started","cancelled","phase"):
+                if kind=="phase" and not conn.reliability_capable:
+                    continue
                 if kind in ("accepted","started","cancelled") and not conn.prefetch_capable:
                     continue
                 pending = conn.pending.get(str(message.get("id") or ""))
@@ -2392,6 +2547,31 @@ async def inference_stats(node_id: str = "", hours: int = Query(24, ge=1, le=168
             "audit_write_failures_since_start": _audit_write_failures,
             "scope": "compute_attempts_started_in_window",
             "note": "Orphaned attempts are uncertain. First output is measured at proxy, not an exact token clock or client delivery receipt."}
+
+
+def recent_inference_attempts(request_id="",limit=100):
+    _setup()
+    with _db() as db:
+        rows=db.execute("SELECT id,request_id,node_id,model,started_at,finished_at,outcome,reason,"
+                        "first_byte_ms,first_output_ms,elapsed_ms,phases_json FROM ComputeInferenceAttempts "
+                        "WHERE (?='' OR request_id=?) ORDER BY started_at DESC LIMIT ?",
+                        (request_id,request_id,limit)).fetchall()
+    result=[]
+    for row in rows:
+        item=dict(row)
+        try:
+            item["phases"]=_safe_phase_metrics(json.loads(item.pop("phases_json")))
+        except (ValueError,TypeError):
+            item["phases"]={}
+        result.append(item)
+    return result
+
+
+@router.get("/admin/api/compute/inference-attempts",dependencies=[Depends(core.verify_admin)])
+async def inference_attempt_details(request_id: str="",limit: int=Query(100,ge=1,le=200)):
+    if request_id and not re.fullmatch(r"[a-f0-9]{32}",request_id):
+        raise HTTPException(400,"Invalid request ID")
+    return {"attempts":recent_inference_attempts(request_id,limit)}
 
 
 @router.get("/admin/api/compute/nodes/{node_id}/recommendations", dependencies=[Depends(core.verify_admin)])

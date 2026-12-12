@@ -313,6 +313,7 @@ class Worker:
                          memory_available,cgroup_memory_used,memory_safety_margin)
                          if self.max_loaded_models > 1 else None)
         self._runtime_negotiated = False
+        self._reliability_negotiated = False
         # Preserve full sequential thread budget. Concurrent processes share
         # the existing hard Docker CPU quota; measured contention determines
         # whether a second slot is useful. Never modify host resource limits.
@@ -714,6 +715,22 @@ class Worker:
                 "runtime_counts":{"loads":self._runtime.loads,"hits":self._runtime.hits,
                                   "evictions":self._runtime.evictions}}
 
+    def _ram_admission(self):
+        if self._runtime is None:
+            return {}
+        protected=set(self._slots.protected_models) if self._slots is not None else set()
+        for cmd in (self._prefetch_active,self._prefetch_next):
+            if cmd is not None:
+                protected.add(cmd["model"])
+        available,limit,used=memory_available(),memory_limit(),cgroup_memory_used()
+        return {mid:self._runtime.admission_plan(
+                    mid,self._runtime_fingerprint(mid),model_ram_requirement(model["size"]),
+                    model["ctx"]>4096,protected,available=available,limit=limit,used=used)
+                for mid,model in CATALOG.items()
+                if (self.policy is None or mid in self.policy)
+                and self.capabilities.get(mid,{}).get("status")=="supported"
+                and model_file(mid).exists()}
+
     def status(self):
         self._sync_runtime()
         ready = bool(self.active and self._model_ready(self.active))
@@ -730,6 +747,10 @@ class Worker:
                 "policy_revision": self.policy_revision,
                 **self._runtime_status(),
                 "network": self._network_status()}
+        if self._reliability_negotiated:
+            status["ram_admission"]=self._ram_admission()
+            status["maintenance_busy"]=bool(self.lock.locked() and not self.tasks
+                and self._prefetch_active is None and not self._parallel_busy())
         if self._slots is not None:
             headroom=self._parallel_headroom()
             status["concurrent_slots"]=(self._slots.maximum if headroom is not None
@@ -1320,8 +1341,13 @@ class Worker:
             self.tasks.pop(cid, None)
             self._activity("idle")
 
+    async def _report_phases(self,ws,cid,phases):
+        if self._reliability_negotiated:
+            await self.send(ws,{"type":"phase","id":cid,"metrics":phases})
+
     async def inference(self, ws, msg):
         cid, mid = msg["id"], msg.get("model")
+        phases={}
         try:
             if mid not in CATALOG:
                 raise RuntimeError("Model not approved")
@@ -1344,17 +1370,26 @@ class Worker:
                         raise RuntimeError("Prefetch deadline expired")
                     await self.send(ws, {"type":"started","id":cid})
                 self._activity("preparing inference", mid, "inference")
+                preparation=time.monotonic()
                 if not self._model_ready(mid):
                     if self.policy is not None and self.capabilities.get(mid, {}).get("status") != "supported":
                         raise RuntimeError("Model has not passed worker self-test")
                     if self._runtime is None:
                         await self.unload()
+                    t=time.monotonic()
                     await self.ensure_installed(mid)
+                    phases["storage_ms"]=(time.monotonic()-t)*1000
+                    t=time.monotonic()
                     await self.load(mid)
+                    phases["load_ms"]=(time.monotonic()-t)*1000
                     await self.telemetry(ws)
                 elif self._runtime is not None:
-                    # Reuse updates LRU and the compatibility active-model view.
+                    # Reuse updates recency and the compatibility active view.
                     await self.load(mid)
+                    phases["storage_ms"]=0.
+                    phases["load_ms"]=0.
+                phases["prepare_ms"]=(time.monotonic()-preparation)*1000
+                await self._report_phases(ws,cid,phases)
                 self.last_used[mid] = time.time()
                 self._save_state()
                 self._activity("generating", mid, "inference")
@@ -1369,10 +1404,13 @@ class Worker:
             raise
         except Exception as exc:
             self._diag("inference", "inference_failed", level="error", model=mid)
-            self._diag("inference", error_code(exc), level="error", model=mid)
+            code=error_code(exc)
+            self._diag("inference", code, level="error", model=mid)
             if self._prefetch_enabled:
                 self._prefetch_terminal=True
-            await self.send(ws, {"type": "error", "id": cid, "error": str(exc)[:400]})
+            await self._report_phases(ws,cid,phases)
+            await self.send(ws, {"type": "error", "id": cid, "error": str(exc)[:400],
+                                 **({"code":code} if self._reliability_negotiated else {})})
         finally:
             self.tasks.pop(cid, None)
             self._activity("idle")
@@ -1381,6 +1419,7 @@ class Worker:
             await self.telemetry(ws)
 
     async def _inference_stream(self, ws, cid, mid, payload, *, send_end=True):
+            backend_started=time.monotonic()
             async with httpx.AsyncClient(timeout=httpx.Timeout(3600, connect=10)) as client:
                 async with client.stream(
                     "POST", f"http://127.0.0.1:{self._backend_port(mid)}/v1/chat/completions", json=payload
@@ -1396,6 +1435,7 @@ class Worker:
                             piece = part[offset:offset + 32768]
                             await self.send(ws, {"type": "chunk", "id": cid,
                                                  "body": base64.b64encode(piece).decode()})
+            await self._report_phases(ws,cid,{"backend_ms":(time.monotonic()-backend_started)*1000})
             if send_end:
                 if self._prefetch_enabled:
                     self._prefetch_terminal=True
@@ -1566,7 +1606,8 @@ class Worker:
             terminal={"type":"cancelled","id":cid}
         except Exception as exc:
             self._diag("inference","inference_failed",level="error",model=mid)
-            terminal={"type":"error","id":cid,"error":str(exc)[:400]}
+            terminal={"type":"error","id":cid,"error":str(exc)[:400],
+                      **({"code":error_code(exc)} if self._reliability_negotiated else {})}
         self._parallel_finishing.add(cid)
         try:
             if started and terminal["type"]!="end":
@@ -1826,13 +1867,14 @@ class Worker:
                                    ping_interval=20, ping_timeout=90) as ws:
                     await self.send(ws, {"type": "auth", **identity, "protocol": 1,
                                          "catalog_protocol": 1, "update_protocol": 1,
-                                         "prefetch_protocol": 1,
+                                         "prefetch_protocol": 1,"reliability_protocol":1,
                                          **({"runtime_protocol":1, "smart_preload_protocol":1} if self._runtime is not None else {}),
                                          **({"concurrency_protocol":2} if self._parallel_max>1 and not self._parallel_broken else {}),
                                          "build_revision": os.getenv("WORKER_BUILD_REVISION", "")})
                     msg = json.loads(await asyncio.wait_for(ws.recv(), 20))
                     if msg.get("type") != "auth_ok":
                         raise RuntimeError("Authentication rejected")
+                    self._reliability_negotiated=type(msg.get("reliability_protocol")) is int and msg["reliability_protocol"]==1
                     self._prefetch_enabled = type(msg.get("prefetch_protocol")) is int and msg["prefetch_protocol"]==1
                     self._prefetch_session = ws if self._prefetch_enabled else None
                     self._runtime_negotiated = (self._runtime is not None and self._prefetch_enabled

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+import math
 import time
 
 MAX_RUNTIMES = 4
@@ -101,6 +102,63 @@ class RuntimeManager:
         ledger = self.memory_limit() - sum(r.reserved_bytes for r in entries)
         return required + self._margin() <= min(available, ledger)
 
+    @staticmethod
+    def _retention(runtime, now):
+        """Cost of evicting a live model, in relative units.
+
+        Recent repeated use and measured cold startup are valuable. Decay
+        old popularity so stale runtimes cannot monopolize memory forever.
+        Divide by reserved RAM to favor freeing expensive-to-keep models.
+        """
+        age=max(0.,now-runtime.last_used)
+        recent=math.exp(-min(age,3600.)/120.)
+        cost=max(1.,min(runtime.load_seconds,120.))
+        return (recent*(1+math.log1p(min(runtime.hits,1000)))*cost /
+                max(0.25,runtime.reserved_bytes/1024**3),runtime.last_used,runtime.model)
+
+    def admission_plan(self, mid, fingerprint, required, exclusive, protected=(),
+                       *, available=None, limit=None, used="sample"):
+        """Non-mutating advisory: can fit now, needs evictions, or blocked.
+
+        Post-eviction memory is an optimistic upper estimate, not guaranteed
+        reclaim. load() still checks actual available RAM and ledger after
+        every eviction and after startup. Never advertise a protected victim.
+        """
+        if self.get(mid,fingerprint) is not None:
+            return {"state":"warm","evictions":0,"eviction_cost_ms":0,"required_bytes":required}
+        limit=self.memory_limit() if limit is None else limit
+        available=self.memory_available() if available is None else available
+        used=self.memory_used() if used=="sample" else used
+        margin=max(self.safety_margin(),limit//10)
+        entries=[r for r in self.entries.values() if r.alive]
+        freed=0
+        victims=[]
+        now=time.monotonic()
+        def fits():
+            if (len(entries)>=self.maximum or (entries and exclusive)
+                    or any(r.exclusive for r in entries) or (entries and used is None)
+                    or any(r.model==mid for r in entries)):
+                return False
+            physical=min(limit,available+freed)-sum(r.file_bytes for r in entries)
+            ledger=limit-sum(r.reserved_bytes for r in entries)
+            return required+margin<=min(physical,ledger)
+        def result(state):
+            return {"state":state,"evictions":len(victims),
+                    "eviction_cost_ms":round(sum(min(3600.,max(0.,r.load_seconds)) for r in victims)*1000),
+                    "required_bytes":required}
+        if required+margin>limit:
+            return result("blocked")
+        while not fits():
+            candidates=[r for r in entries if r.model not in protected]
+            if not candidates:
+                return result("blocked")
+            # A stale fingerprint must be replaced, irrespective of popularity.
+            victim=min(candidates,key=lambda r:(r.model!=mid,self._retention(r,now)))
+            entries.remove(victim)
+            victims.append(victim)
+            freed+=victim.reserved_bytes
+        return result("evict" if victims else "cold")
+
     async def _stop(self, runtime):
         # Keep the entry/port reserved until the child has really stopped.
         runtime.ready = False
@@ -158,13 +216,17 @@ class RuntimeManager:
             if mid in protected:
                 raise RuntimeError("Runtime is reserved")
             await self.unload(mid)
-        # Compute a conservative lower-bound plan before eviction; if host
-        # pressure changes, recheck after each stop instead of oversubscribing.
+        # Do not destroy healthy residents if even optimistic reclamation
+        # cannot fit the target. Actual checks below remain authoritative.
+        plan=self.admission_plan(mid,fingerprint,required,exclusive,protected)
+        if plan["state"]=="blocked":
+            raise RuntimeError("Insufficient RAM for requested runtime")
+        # If host pressure changes, recheck after each stop, never oversubscribe.
         while not self._fits(required,exclusive):
             candidates=[r for r in self.entries.values() if r.model not in protected]
             if not candidates:
                 raise RuntimeError("Insufficient RAM for requested runtime")
-            victim=min(candidates,key=lambda r:r.last_used)
+            victim=min(candidates,key=lambda r:self._retention(r,time.monotonic()))
             await self.unload(victim.model)
             self.evictions+=1
         runtime=Runtime(mid,self._port(),fingerprint,file_bytes,required,exclusive=exclusive)

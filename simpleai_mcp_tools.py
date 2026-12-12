@@ -59,6 +59,8 @@ TOOLS = [
     spec("request_logs", "Inspect request log metadata, timing, models and provider routing without API keys, prompts, completions or raw exception messages.",
          {"model": string("Optional requested model filter",maxlen=128),
           "errors_only": {"type":"boolean"}, "before_id": bounded("Optional earlier log ID for pagination",top=2147483647), **LIMIT}),
+    spec("compute_inference_attempts","Read per-inference phase durations and actual backend token counts when reported; no prompts or outputs.",
+         {"request_id":string("Optional proxy request ID",maxlen=32),**LIMIT}),
     spec("provider_attempts", "Inspect provider/Codex routing attempts, retry actions, status and structured error categories; never credentials.",
          {"request_id": string("Optional request ID",maxlen=64),
           "provider": string("Optional provider name",maxlen=128), **LIMIT}),
@@ -232,6 +234,9 @@ def _public_worker(node: dict) -> dict:
                    "loaded_models": models.get("loaded_models", []),
                    "max_loaded_models": models.get("max_loaded_models",1),
                    "runtime_counts": models.get("runtime_counts",{}),
+                   "ram_admission": models.get("ram_admission",{}),
+                   "failure_cooldowns": models.get("failure_cooldowns",{}),
+                   "ram_cooldown_seconds": models.get("ram_cooldown_seconds",0),
                    "running_tasks": models.get("running_tasks",0),
                    "concurrent_max": models.get("concurrent_max",1),
                    "concurrent_slots": models.get("concurrent_slots",1),
@@ -513,6 +518,8 @@ async def execute(name: str, args: dict, app) -> dict:
     if name == "worker_events": return {"events":_events(core,args)}
     if name == "request_logs": return {"logs":_logs(core,args)}
     if name == "provider_attempts": return {"attempts":_attempts(core,args)}
+    if name == "compute_inference_attempts":
+        return {"attempts":compute.recent_inference_attempts(args.get("request_id",""),_limit(args))}
     if name == "compute_queue":
         return compute.queue_status()
     if name == "adaptive_routing":

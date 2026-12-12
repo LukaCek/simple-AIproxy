@@ -1788,3 +1788,61 @@ def test_heartbeat_does_not_cancel_next_frame_and_closes_on_disconnect(monkeypat
         assert closed==[True]
         assert res.read_task.done()
     asyncio.run(run())
+
+
+def test_ram_admission_and_failure_cooldown_route_other_replica(monkeypatch):
+    import asyncio
+    import time
+    import compute_plane as cp
+    for name in ("_reservations","_prefetch_reservations","_parallel_reservations","_parallel_pending",
+                 "_queue_waiters","_started_reservations","_lease_predictions"):
+        monkeypatch.setattr(cp,name,{})
+    m="qwen35-0.8b-q4"
+    a=cp.NodeConnection(ws=None,node_id="a",reliability_capable=True)
+    b=cp.NodeConnection(ws=None,node_id="b",reliability_capable=True)
+    monkeypatch.setattr(cp,"_connections",{"a":a,"b":b})
+    pool=[{"node_id":"a","model":m},{"node_id":"b","model":m}]
+    async def run():
+        a.ram_admission={m:{"state":"blocked"}}
+        chosen,t,*_=await cp._reserve_pool(pool,timeout=1,inference=True,payload={})
+        assert chosen["node_id"]=="b"
+        cp._release("b",t)
+        a.ram_admission={}
+        cp._worker_failure(a,m,"ram_available",time.monotonic())
+        assert a.model_failures[m][1]==1
+        cp._worker_failure(a,m,"ram_available",time.monotonic())
+        assert a.model_failures[m][1]==2
+        chosen,t,*_=await cp._reserve_pool(pool,timeout=1,inference=True,payload={})
+        assert chosen["node_id"]=="b"
+        cp._release("b",t)
+        a.model_failures.clear()
+        a.ram_cooldown_until=0.
+        a.ram_admission={m:{"state":"blocked"}}
+        a.last_telemetry_at-=31
+        chosen,t,*_=await cp._reserve_pool(pool,timeout=1,inference=True,payload={})
+        assert chosen["node_id"]=="a"
+        cp._release("a",t)
+    asyncio.run(run())
+
+
+def test_phase_metrics_are_bounded_and_do_not_accept_worker_queue_claims():
+    import compute_plane as cp
+    assert cp._safe_phase_metrics({"load_ms":23,"prepare_ms":float("inf"),"global_queue_ms":9,
+                                  "storage_ms":True,"prompt_tokens":2,"raw":"secret"},worker=True)=={"load_ms":23}
+    assert cp._backend_phases({"timings":{"prompt_ms":9,"predicted_ms":10,"predicted_n":3},
+                               "usage":{"prompt_tokens":4,"completion_tokens":2}})=={
+                                  "prompt_ms":9,"generation_ms":10,"prompt_tokens":4,"completion_tokens":2}
+
+
+def test_inference_phase_audit_persists_only_allowlisted_metrics(tmp_path,monkeypatch):
+    import compute_plane as cp
+    with fixture_client(tmp_path,monkeypatch) as client:
+        identity=enroll_node(client)
+        a=cp._InferenceAttempt(identity["node_id"],"qwen35-0.8b-q4","a"*32,True)
+        a.phases={"global_queue_ms":42,"load_ms":12,"private":"not stored"}
+        a.begin()
+        a.finish("succeeded","completed")
+        path="/admin/api/compute/inference-attempts?request_id="+"a"*32
+        assert client.get(path).status_code==401
+        result=client.get(path,auth=ADMIN).json()["attempts"]
+        assert len(result)==1 and result[0]["phases"]=={"global_queue_ms":42,"load_ms":12}

@@ -244,3 +244,26 @@ def test_exit_diagnostic_rejects_unbounded_or_private_fields():
                     {"stderr": "private"}, {"cgroup_oom_kill_delta": True}):
         with pytest.raises(ValueError):
             validate({**record(code="backend_process_exited"), "metrics": metrics})
+
+
+def test_full_exit_evidence_survives_authenticated_transport(tmp_path, monkeypatch):
+    with fixture_client(tmp_path, monkeypatch) as client:
+        identity = enroll_node(client)
+        metrics = {"ram_limit_mib": 1638, "ram_available_mib": 0,
+                   "disk_limit_mib": 102400, "disk_used_mib": 1729,
+                   "model_size_mib": 508, "ram_used_mib": 1638,
+                   "cgroup_peak_mib": 1638, "swap_used_mib": 256,
+                   "exit_signal": 9, "cgroup_oom_kill_delta": 1}
+        item = {**record(code="backend_cgroup_oom_kill_observed"), "metrics": metrics}
+        with client.websocket_connect("/compute/ws") as ws:
+            ws.send_json({"type": "auth", "protocol": 1, **identity})
+            assert ws.receive_json()["type"] == "auth_ok"
+            ws.send_json(item)
+            assert ws.receive_json() == {"type": "diagnostic_ack", "seq": 1}
+        events = client.get("/admin/api/compute/events", auth=ADMIN,
+                            params={"node_id": identity["node_id"]}).json()["events"]
+        detail = next(e["detail"] for e in events if e["event"] == "worker_diagnostic")
+        assert detail == describe(validate(item))
+        assert len(detail) > 120
+        assert "exit_signal=9" in detail
+        assert "cgroup_oom_kill_delta=1" in detail

@@ -1896,3 +1896,45 @@ def test_reliability_protocol_heartbeat_and_worker_phase_audit(tmp_path,monkeypa
             assert "raw" not in audit["phases"]
             assert audit["first_output_ms"]>=100
             assert not cp._node_reserved(identity["node_id"])
+
+
+def test_prepared_relocation_reserves_only_warm_idle_with_measured_gain(monkeypatch):
+    import asyncio
+    import time
+    import compute_plane as cp
+    for name in ("_reservations","_prefetch_reservations","_parallel_reservations","_parallel_pending",
+                 "_queue_waiters","_started_reservations","_lease_predictions"):
+        monkeypatch.setattr(cp,name,{})
+    a=cp.NodeConnection(ws=None,node_id="a",runtime_capable=True,prefetch_capable=True,
+                        prepared_capable=True,resident_models=frozenset({"m"}))
+    b=cp.NodeConnection(ws=None,node_id="b",runtime_capable=True,
+                        resident_models=frozenset({"m"}))
+    monkeypatch.setattr(cp,"_connections",{"a":a,"b":b})
+    monkeypatch.setattr(cp,"_record",lambda n:{"revoked":False,"allow_private":True})
+    monkeypatch.setattr(cp.core,"provider_cooldown_remaining",lambda *a,**kw:0)
+    monkeypatch.setattr(cp.core,"provider_preflight_skip_reason",lambda *a,**kw:None)
+    def endpoint(n):
+        return {"node_id":n,"model":"m","compute_metrics":{"benchmark":{
+                 "prompt_tps":20,"generation_tps":10,"load_seconds":3}}}
+    async def run():
+        payload={"max_tokens":20}
+        _,active,*_=await cp._reserve_pool([endpoint("a")],timeout=300,inference=True,payload=payload)
+        cp._started_reservations[active]=(a,"m")
+        cp._lease_predictions[active].update(started=time.monotonic(),estimate=100.)
+        _,pending,_,pre,deadline=await cp._reserve_pool([endpoint("a")],timeout=300,inference=True,payload=payload)
+        assert pre
+        cp._queue_waiters["older"]=(frozenset({"b"}),deadline,time.monotonic()-200)
+        assert cp._reserve_relocation([endpoint("b")],"a",a,pending,payload,deadline,"private") is None
+        cp._queue_waiters.clear()
+        monkeypatch.setattr(cp,"_record",lambda n:{"revoked":False,"allow_private":False})
+        assert cp._reserve_relocation([endpoint("b")],"a",a,pending,payload,deadline,"private") is None
+        monkeypatch.setattr(cp,"_record",lambda n:{"revoked":False,"allow_private":True})
+        move=cp._reserve_relocation([endpoint("b")],"a",a,pending,payload,deadline,"private")
+        assert move and move[0]["node_id"]=="b" and move[-1]==deadline
+        assert cp._prefetch_reservations["a"]==pending and cp._reservations["b"]==move[1]
+        assert cp._reserve_relocation([endpoint("b")],"a",a,pending,payload,deadline,"private") is None
+        cp._release("b",move[1])
+        cp._release("a",pending)
+        cp._release("a",active)
+        assert not cp._lease_predictions
+    asyncio.run(run())

@@ -1156,3 +1156,37 @@ def test_retention_prefers_recent_frequently_used_expensive_runtime():
     a=Runtime("a",1,("a",),gib,2*gib,last_used=now-10,hits=30,load_seconds=40)
     b=Runtime("b",2,("b",),gib,2*gib,last_used=now-200,hits=1,load_seconds=2)
     assert RuntimeManager._retention(b,now)<RuntimeManager._retention(a,now)
+
+
+def test_prepared_retract_only_pending_no_active_cancellation(tmp_path,monkeypatch):
+    worker=isolated_worker(tmp_path,monkeypatch)
+    async def run():
+        ws=object()
+        worker._prefetch_session=ws
+        worker._prefetch_enabled=True
+        worker._prepared_negotiated=True
+        active={"id":"a"*32,"model":"test-model"}
+        pending={"id":"b"*32,"model":"test-model"}
+        worker._prefetch_active=active
+        worker._prefetch_next=pending
+        worker._prefetch_seen[pending["id"]]=None
+        events=[]
+        async def send(ws,msg):
+            events.append(msg)
+            await asyncio.sleep(0)
+        worker.send=send
+        await worker._retract_prepared(ws,active["id"])
+        assert events[-1]["type"]=="retract_denied"
+        assert worker._prefetch_active is active and not worker._prefetch_cancel
+        await worker._retract_prepared(ws,pending["id"])
+        assert events[-1]["type"]=="retracted"
+        assert worker._prefetch_next is None
+        assert pending["id"] in worker._prefetch_seen
+        await worker._retract_prepared(ws,pending["id"])
+        assert events[-1]["type"]=="retract_denied"
+        # Promotion wins: a request in the active slot is never retractable.
+        worker._prefetch_active=pending
+        await worker._retract_prepared(ws,pending["id"])
+        assert events[-1]["type"]=="retract_denied"
+        assert worker._prefetch_active is pending and not worker._prefetch_cancel
+    asyncio.run(run())

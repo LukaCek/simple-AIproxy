@@ -346,6 +346,7 @@ class Worker:
         # pending envelope; the runner never waits for a new proxy command
         # before promoting the pending request.
         self._prefetch_enabled = False
+        self._prepared_negotiated = False
         self._prefetch_session = None
         self._prefetch_active = None
         self._prefetch_next = None
@@ -1812,6 +1813,21 @@ class Worker:
                 self._prefetch_cancel=False
                 self._prefetch_terminal=False
 
+    async def _retract_prepared(self,ws,cid):
+        """Remove only a still-prepared envelope; never cancel active work.
+
+        Promotion and this check-and-clear have no intervening await, so
+        exactly one can win on the session's event loop. The duplicate-ID
+        tombstone remains. A generic cancel ACK is not a retract ACK.
+        """
+        if (self._prepared_negotiated and self._prefetch_session is ws
+                and self._prefetch_next is not None
+                and self._prefetch_next["id"]==cid):
+            self._prefetch_next=None
+            await self.send(ws,{"type":"retracted","id":cid})
+        else:
+            await self.send(ws,{"type":"retract_denied","id":cid})
+
     async def _cancel_prefetch(self,ws,cid):
         if self._prefetch_next and self._prefetch_next["id"]==cid:
             self._prefetch_next=None
@@ -1839,6 +1855,7 @@ class Worker:
         self._prefetch_terminal=False
         self._prefetch_seen.clear()
         self._prefetch_enabled=False
+        self._prepared_negotiated=False
 
     async def _receive_ws_messages(self, ws):
         """Handle authenticated commands; no arbitrary proxy-side shell actions."""
@@ -1851,6 +1868,8 @@ class Worker:
                 await self.receive_policy(ws, cmd)
             elif kind == "update_available":
                 queue_host_update_notice(cmd.get("revision"))
+            elif kind == "retract" and cid and self._prepared_negotiated:
+                await self._retract_prepared(ws,cid)
             elif kind == "cancel":
                 if await self._parallel_cancel(ws,cid):
                     continue
@@ -1893,7 +1912,7 @@ class Worker:
                                    ping_interval=20, ping_timeout=90) as ws:
                     await self.send(ws, {"type": "auth", **identity, "protocol": 1,
                                          "catalog_protocol": 1, "update_protocol": 1,
-                                         "prefetch_protocol": 1,"reliability_protocol":1,
+                                         "prefetch_protocol": 1,"reliability_protocol":1,"prepared_protocol":1,
                                          **({"runtime_protocol":1, "smart_preload_protocol":1} if self._runtime is not None else {}),
                                          **({"concurrency_protocol":2} if self._parallel_max>1 and not self._parallel_broken else {}),
                                          "build_revision": os.getenv("WORKER_BUILD_REVISION", "")})
@@ -1902,6 +1921,8 @@ class Worker:
                         raise RuntimeError("Authentication rejected")
                     self._reliability_negotiated=type(msg.get("reliability_protocol")) is int and msg["reliability_protocol"]==1
                     self._prefetch_enabled = type(msg.get("prefetch_protocol")) is int and msg["prefetch_protocol"]==1
+                    self._prepared_negotiated=(self._prefetch_enabled and self._reliability_negotiated
+                        and type(msg.get("prepared_protocol")) is int and msg["prepared_protocol"]==1)
                     self._prefetch_session = ws if self._prefetch_enabled else None
                     self._runtime_negotiated = (self._runtime is not None and self._prefetch_enabled
                         and type(msg.get("runtime_protocol")) is int and msg["runtime_protocol"]==1)

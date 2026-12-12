@@ -946,3 +946,37 @@ def test_concurrency_needs_no_worker_configuration():
     for setting in (True,0,"5",[]):
         with pytest.raises(ValueError):
             validate_setup({**VALID,"max_concurrent_inference":setting})
+
+
+def test_installer_retry_lookup_is_local_and_bound_to_origin(tmp_path):
+    import hashlib
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    script = (Path(__file__).resolve().parents[1] / "worker" / "install.sh").read_text()
+    marker = 'INSTALL_DIR="$(python3 - "$ENROLLMENT_CODE" "$PROXY_ORIGIN" <<\'PY\'\n'
+    embedded = script.split(marker, 1)[1].split("\nPY\n", 1)[0]
+    target = tmp_path / ".local/share/simpleai-compute/test-worker"
+    target.mkdir(parents=True)
+    token = "A" * 43
+    origin = "https://proxy.example.com"
+    (target / ".setup-token.sha256").write_text(hashlib.sha256(token.encode()).hexdigest())
+    (target / ".env").write_text("SIMPLEAI_PROXY_URL=" + origin + "\n")
+    (target / "docker-compose.yml").write_text("services:\n  compute-worker: {}\n")
+    def lookup(code, url):
+        return subprocess.check_output([sys.executable, "-c", embedded, code, url],
+                                       env={**os.environ, "HOME": str(tmp_path)}, text=True).strip()
+    assert lookup(token, origin) == str(target)
+    assert lookup("B" * 43, origin) == ""
+    assert lookup(token, "https://different.example.com") == ""
+    (target / "docker-compose.yml").unlink()
+    assert lookup(token, origin) == ""
+
+
+def test_installer_does_not_force_recreate_on_enrollment_or_retry():
+    from pathlib import Path
+    script = (Path(__file__).resolve().parents[1] / "worker" / "install.sh").read_text()
+    assert "docker compose start compute-worker" in script
+    assert "--force-recreate" not in script
+    assert "os.rename(temporary, target)" in script

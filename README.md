@@ -206,6 +206,12 @@ One unavailable profile is returned as an error item while healthy profiles
 remain available. Responses include `Cache-Control: no-store` and never include
 OAuth tokens or ChatGPT account IDs.
 
+Remote MCP clients can call the read-only `codex_usage` tool with an empty
+argument object to retrieve the same live results, including used and remaining
+percentages, reset times, additional limits, credits, and per-profile errors.
+An authorized MCP read or operate connection is required; no proxy API key or
+inference request is needed. Refresh the client's tool list after an upgrade.
+
 The included `omarchy_agent_usage.py` collector converts this response into the
 record consumed by Omarchy's Agents panel. Its configuration supports either a
 direct `apiKey`, the `AIPROXY_API_KEY` environment variable, or a reference to

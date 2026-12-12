@@ -366,3 +366,64 @@ def test_existing_logs_are_migrated_without_fabricating_stream_completion(client
     with core.get_db_connection() as db:
         columns2 = {row[1] for row in db.execute("PRAGMA table_info(Logs)")}
     assert "stream_outcome" in columns2
+
+
+def test_codex_usage_live_read_scope_and_partial_failure(client, monkeypatch):
+    import codex_usage_entrypoint as usage
+    from fastapi import HTTPException
+
+    monkeypatch.setattr(usage._impl, "get_providers", lambda: [
+        {"name": "codex-test", "is_codex_oauth": True, "access_token": "PRIVATE_ACCESS"},
+        {"name": "codex-expired", "is_codex_oauth": True, "refresh_token": "PRIVATE_REFRESH"},
+        {"name": "ollama", "is_codex_oauth": False},
+    ])
+    calls = []
+
+    async def fake_fetch(provider_name):
+        calls.append(provider_name)
+        if provider_name == "codex-expired":
+            raise HTTPException(status_code=401, detail="PRIVATE_UPSTREAM_BODY")
+        result = usage.normalize_codex_usage({
+            "plan_type": "plus",
+            "rate_limit": {
+                "allowed": True,
+                "primary_window": {
+                    "used_percent": 25, "limit_window_seconds": 18000,
+                    "reset_at": int(time.time()) + 3600,
+                },
+                "secondary_window": {
+                    "used_percent": 40, "limit_window_seconds": 604800,
+                    "reset_at": int(time.time()) + 86400,
+                },
+            },
+        })
+        result["provider"] = provider_name
+        return result
+
+    monkeypatch.setattr(usage, "fetch_codex_usage", fake_fetch)
+    key = token(client, "read")["token"]
+    listed = rpc(client, key, "tools/list").json()["result"]["tools"]
+    spec = next(item for item in listed if item["name"] == "codex_usage")
+    assert spec["annotations"]["readOnlyHint"] is True
+    assert not calls
+    result = call(client, key, "codex_usage")["result"]
+    assert result["isError"] is False
+    data = result["structuredContent"]
+    assert data["object"] == "codex.usage.list"
+    assert data["fetched_at"]
+    assert set(calls) == {"codex-test", "codex-expired"}
+    healthy, expired = data["data"]
+    assert healthy["ok"] is True
+    assert healthy["usage"]["fetched_at"]
+    primary, weekly = healthy["usage"]["windows"]
+    assert (primary["label"], primary["used_percent"], primary["remaining_percent"]) == ("5 hours", 25, 75)
+    assert (weekly["label"], weekly["used_percent"], weekly["remaining_percent"]) == ("Weekly", 40, 60)
+    assert primary["reset_iso"] and weekly["reset_iso"]
+    assert expired["ok"] is False
+    assert expired["error"]["status"] == 401
+    for secret in ("PRIVATE_ACCESS", "PRIVATE_REFRESH", "PRIVATE_UPSTREAM_BODY", key):
+        assert secret not in json.dumps(result)
+    # Every call refreshes the live usage rather than returning an old snapshot.
+    assert call(client, key, "codex_usage")["result"]["isError"] is False
+    assert len(calls) == 4
+    assert call(client, key, "codex_usage", unexpected=True)["result"]["isError"] is True

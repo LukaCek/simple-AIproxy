@@ -83,6 +83,7 @@ TOOLS = [
          {"level":{"type":"string","enum":["", "warning","error","critical"]},**LIMIT}),
     spec("error_overview", "Aggregate recent request, provider and worker errors for quick debugging.", {}),
     spec("codex_status", "Inspect Codex provider account availability and recent error categories; OAuth tokens withheld.", {}),
+    spec("codex_usage", "Fetch live Codex subscription usage for all configured OAuth profiles, including used and remaining percentages, reset times, additional limits and credits. No inference requests; credentials and account IDs withheld.", {}, open_world=True),
     spec("get_operation", "Read the status of an earlier worker model action.", {"operation_id":string("Operation ID",maxlen=40)}, ("operation_id",)),
     spec("inspect_gguf", "Inspect public Hugging Face GGUF repository using pinned SHA256/commit metadata; does not download weights.",
          {"source":string("Hugging Face repository or GGUF link",maxlen=350)}, ("source",),open_world=True),
@@ -532,6 +533,9 @@ async def execute(name: str, args: dict, app) -> dict:
                 "worker_diagnostics":[e for e in _events(core,{"limit":90})
                                       if e["status"] in ("warning","error","failed")],
                 "proxy_runtime":runtime_log.events(level="error",limit=30)["events"]}
+    if name == "codex_usage":
+        from codex_usage_entrypoint import fetch_all_codex_usage
+        return await fetch_all_codex_usage()
     if name == "codex_status":
         return {"providers":[p for p in _providers(core)
                              if "codex" in str(p["api_mode"]).lower() or "codex" in p["name"].lower()],

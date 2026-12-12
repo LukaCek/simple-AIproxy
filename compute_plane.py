@@ -242,8 +242,8 @@ def _warm_now(conn, endpoint, now):
     if now-conn.last_telemetry_at>30:
         return False
     model=endpoint.get("model")
-    if conn.runtime_capable:
-        return model in conn.resident_models
+    if getattr(conn,"runtime_capable",False):
+        return model in getattr(conn,"resident_models",())
     return isinstance(model,str) and model==getattr(conn,"legacy_ready_model",None)
 
 
@@ -282,8 +282,8 @@ def _safe_memory_accounting(raw):
 
 
 def _ram_plan(conn,model,now):
-    if conn.reliability_capable and now-conn.last_telemetry_at<=30:
-        return conn.ram_admission.get(model,{})
+    if getattr(conn,"reliability_capable",False) and now-conn.last_telemetry_at<=30:
+        return getattr(conn,"ram_admission",{}).get(model,{})
     return {}
 
 
@@ -309,12 +309,12 @@ def _worker_failure(conn,model,code,now):
 
 def _worker_blocked(conn,endpoint,now):
     model=endpoint.get("model")
-    failure=conn.model_failures.get(model)
+    failure=getattr(conn,"model_failures",{}).get(model)
     if failure and now<failure[0]:
         return "cooldown"
     if _warm_now(conn,endpoint,now):
         return None
-    if now<conn.ram_cooldown_until:
+    if now<getattr(conn,"ram_cooldown_until",0.):
         return "ram_cooldown"
     if _ram_plan(conn,model,now).get("state")=="blocked":
         return "ram_admission"

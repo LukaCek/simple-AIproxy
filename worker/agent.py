@@ -1357,7 +1357,7 @@ class Worker:
             self._activity("idle")
 
     async def _report_phases(self,ws,cid,phases):
-        if self._reliability_negotiated:
+        if self._reliability_negotiated and phases:
             await self.send(ws,{"type":"phase","id":cid,"metrics":phases})
 
     async def inference(self, ws, msg):

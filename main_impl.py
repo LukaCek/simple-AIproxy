@@ -2905,7 +2905,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
             await ensure_provider_token(endpoint)
             api_mode = str(endpoint.get("api_mode", "openai_chat_completions"))
             if api_mode == "compute_worker":
-                from compute_plane import forward as compute_forward
+                from compute_plane import forward_http as compute_forward, sse_has_output
                 pool = candidate_pool(endpoints, endpoint_index)
                 pooled_compute_indices.update(range(endpoint_index + 1, endpoint_index + len(pool)))
 
@@ -2931,7 +2931,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                         error = None
                         try:
                             async for part in original_iterator:
-                                if part and first_at is None:
+                                if first_at is None and sse_has_output(part):
                                     first_at = datetime.utcnow().isoformat()
                                 yield part
                             if getattr(output,"compute_stream_error",None):

@@ -207,11 +207,16 @@ async def _stop_worker_release_watch() -> None:
 
 
 def _wait_timeout() -> float:
+    config=getattr(core,"config_data",{})
+    configured=config.get("compute_queue_wait_seconds") if isinstance(config,dict) else None
+    if type(configured) is int and 0<=configured<=600:
+        return float(configured)
+    # Backward compatible explicit environment override; no setup required.
     try:
-        value = float(os.environ.get("AIPROXY_COMPUTE_QUEUE_WAIT_SECONDS", "60"))
+        value = float(os.environ.get("AIPROXY_COMPUTE_QUEUE_WAIT_SECONDS", "300"))
     except ValueError:
-        return 60.0
-    return value if math.isfinite(value) and 0 <= value <= 600 else 60.0
+        return 300.0
+    return value if math.isfinite(value) and 0 <= value <= 600 else 300.0
 
 
 class ComputeQueueError(HTTPException):
@@ -1815,6 +1820,145 @@ async def forward(endpoint: dict[str, Any], payload: dict[str, Any], *,
     return response
 
 
+_HEARTBEAT_SECONDS=15.0
+_HEARTBEAT=b": compute waiting\n\n"
+
+
+def sse_has_output(frame):
+    """Actual output rather than heartbeat, role-only or usage frames."""
+    if not isinstance(frame,bytes):
+        return False
+    for line in frame.splitlines():
+        if not line.startswith(b"data:"):
+            continue
+        try:
+            event=json.loads(line[5:].strip())
+            choices=event.get("choices",[]) if isinstance(event,dict) else []
+            for choice in choices:
+                delta=choice.get("delta",{}) if isinstance(choice,dict) else {}
+                if isinstance(delta,dict) and (delta.get("content") or delta.get("reasoning_content")
+                                               or delta.get("reasoning") or delta.get("tool_calls")):
+                    return True
+        except (ValueError,TypeError):
+            pass
+    return False
+
+
+class _HeartbeatComputeResponse(StreamingResponse):
+    """Bounded single-reader bridge. After committing headers, errors are SSE.
+
+    The pending preparation/next-frame task is owned by this response. Never
+    cancel a read merely to send a heartbeat; only disconnect/close cancels it.
+    """
+    def __init__(self, preparation):
+        self.preparation=preparation
+        self.inner=None
+        self.read_task=None
+        self.compute_stream_error=None
+        self._closed=False
+        self.iterator=self._iterate()
+        super().__init__(self.iterator,media_type="text/event-stream",
+                         headers={"Cache-Control":"no-cache, no-transform","X-Accel-Buffering":"no"})
+
+    async def _iterate(self):
+        try:
+            if not self.preparation.done():
+                yield _HEARTBEAT
+            while not self.preparation.done():
+                done,_=await asyncio.wait({self.preparation},timeout=_HEARTBEAT_SECONDS)
+                if not done:
+                    yield _HEARTBEAT
+            self.inner=self.preparation.result()
+            iterator=self.inner.body_iterator
+            while True:
+                self.read_task=asyncio.ensure_future(anext(iterator))
+                while not self.read_task.done():
+                    done,_=await asyncio.wait({self.read_task},timeout=_HEARTBEAT_SECONDS)
+                    if not done:
+                        yield _HEARTBEAT
+                try:
+                    part=self.read_task.result()
+                except StopAsyncIteration:
+                    break
+                self.read_task=None
+                yield part
+            self.compute_stream_error=getattr(self.inner,"compute_stream_error",None)
+        except (asyncio.CancelledError,GeneratorExit):
+            raise
+        except Exception as exc:
+            reason=(exc.reason if isinstance(exc,(ComputeQueueError,ComputeInferenceError))
+                    else "pre_dispatch_rejected" if isinstance(exc,HTTPException) else "unexpected_error")
+            self.compute_stream_error=reason
+            status=getattr(exc,"status_code",502)
+            error={"error":{"message":"Compute request "+reason.replace("_"," "),
+                            "type":"compute_error","code":reason,"status":status}}
+            yield b"data: "+json.dumps(error,separators=(",",":")).encode()+b"\n\n"
+        finally:
+            await self.close_owned()
+
+    async def close_owned(self):
+        if self._closed:
+            return
+        self._closed=True
+        with CancelScope(shield=True):
+            for task in (self.read_task,self.preparation):
+                if task is not None and not task.done():
+                    task.cancel()
+                if task is not None:
+                    await asyncio.gather(task,return_exceptions=True)
+            if self.inner is None and not self.preparation.cancelled():
+                try:
+                    self.inner=self.preparation.result()
+                except Exception:
+                    pass
+            if self.inner is not None:
+                try:
+                    await self.inner.body_iterator.aclose()
+                finally:
+                    cleanup=getattr(self.inner,"_prepared_cleanup",None)
+                    if cleanup is not None:
+                        await cleanup()
+
+    async def __call__(self,scope,receive,send):
+        try:
+            await super().__call__(scope,receive,send)
+        finally:
+            with CancelScope(shield=True):
+                try:
+                    close=getattr(self.body_iterator,"aclose",None)
+                    if close is not None:
+                        await close()
+                finally:
+                    await self.close_owned()
+
+
+async def forward_http(endpoint,payload,**kwargs):
+    """Keep normal HTTP status for immediate failures; keep slow SSE alive.
+
+    The direct forward() API retains its prepared-response contract. ASGI owns
+    disconnect monitoring after the header boundary, not the queue watcher.
+    No extra inference, queue or retry is introduced.
+    """
+    if not payload.get("stream"):
+        return await forward(endpoint,payload,**kwargs)
+    original_disconnect=kwargs.get("disconnected")
+    committed=False
+    async def disconnected():
+        return bool(not committed and original_disconnect is not None and await original_disconnect())
+    kwargs["disconnected"]=disconnected
+    task=asyncio.create_task(forward(endpoint,payload,**kwargs))
+    response=_HeartbeatComputeResponse(task)
+    try:
+        done,_=await asyncio.wait({task},timeout=_HEARTBEAT_SECONDS)
+        if done:
+            task.result()  # Pre-header failure retains its actual HTTP status.
+        committed=True
+        return response
+    except BaseException:
+        await response.close_owned()
+        raise
+
+
 @router.get("/admin/compute-setup", response_class=HTMLResponse, dependencies=[Depends(core.verify_admin)])
 async def setup_page(request: Request):
     staging = os.environ.get("AIPROXY_COMPUTE_HOME_TEST") == "1"
@@ -2458,6 +2602,25 @@ async def change_model_policy(request: Request) -> dict[str, Any]:
     return policy
 
 
+@router.get("/admin/api/compute/timeout", dependencies=[Depends(core.verify_admin)])
+async def timeout_settings():
+    return {"wait_seconds":_wait_timeout(),"maximum_seconds":600,"heartbeat_seconds":_HEARTBEAT_SECONDS}
+
+
+@router.post("/admin/api/compute/timeout", dependencies=[Depends(require_admin_write)])
+async def update_timeout(request: Request):
+    data=await request.json()
+    value=data.get("wait_seconds") if isinstance(data,dict) else None
+    if type(value) is not int or not 0<=value<=600:
+        raise HTTPException(400,"wait_seconds must be an integer from 0 to 600")
+    import copy
+    with core.config_lock:
+        updated=copy.deepcopy(core.config_data)
+        updated["compute_queue_wait_seconds"]=value
+        core.save_config(updated)
+    return await timeout_settings()
+
+
 @router.get("/admin/api/compute/admission", dependencies=[Depends(core.verify_admin)])
 async def admission_settings():
     return {"mode":admission_mode()}
@@ -2576,6 +2739,7 @@ async def admin_page(request: Request):
          "built_in_models": frozenset(BUILTIN_CATALOG),
          "policy": global_policy, "placement_mode": mode,
          "concurrency_mode":concurrency_mode(),
+         "queue_wait_seconds":_wait_timeout(),
          "assignments": {r["id"]: _node_policy(r["id"], global_policy)["models"] for r in rows},
          "recommendations": {r["id"]: model_recommendations(dict(r)) for r in rows}},
     )

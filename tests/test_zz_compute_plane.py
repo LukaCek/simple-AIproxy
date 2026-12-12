@@ -1718,3 +1718,73 @@ def test_measured_warm_prefetch_beats_expensive_cold_load_without_extra_pending(
         cp._release("b",other)
         assert not cp._lease_predictions
     asyncio.run(run())
+
+
+def test_compute_timeout_config_precedes_legacy_env(monkeypatch):
+    import compute_plane as cp
+    monkeypatch.delenv("AIPROXY_COMPUTE_QUEUE_WAIT_SECONDS",raising=False)
+    monkeypatch.setattr(cp.core,"config_data",{})
+    assert cp._wait_timeout()==300
+    monkeypatch.setenv("AIPROXY_COMPUTE_QUEUE_WAIT_SECONDS","60")
+    assert cp._wait_timeout()==60
+    cp.core.config_data["compute_queue_wait_seconds"]=300
+    assert cp._wait_timeout()==300
+    cp.core.config_data["compute_queue_wait_seconds"]=0
+    assert cp._wait_timeout()==0
+    cp.core.config_data["compute_queue_wait_seconds"]=601
+    assert cp._wait_timeout()==60
+
+
+def test_http_heartbeat_retains_fast_failure_and_late_error(monkeypatch):
+    import asyncio
+    import pytest
+    import compute_plane as cp
+    monkeypatch.setattr(cp,"_HEARTBEAT_SECONDS",.01)
+    async def fail(*args,**kwargs):
+        raise cp.ComputeQueueError("wait_timeout")
+    monkeypatch.setattr(cp,"forward",fail)
+    async def run():
+        with pytest.raises(cp.ComputeQueueError):
+            await cp.forward_http({},{"stream":True})
+        async def late(*args,**kwargs):
+            await asyncio.sleep(.035)
+            raise cp.ComputeQueueError("wait_timeout")
+        monkeypatch.setattr(cp,"forward",late)
+        response=await cp.forward_http({},{"stream":True})
+        parts=[p async for p in response.body_iterator]
+        assert parts[0]==cp._HEARTBEAT
+        assert b'"code":"wait_timeout"' in parts[-1]
+        assert b"[DONE]" not in b"".join(parts)
+        assert response.compute_stream_error=="wait_timeout"
+        assert not cp.sse_has_output(cp._HEARTBEAT)
+    asyncio.run(run())
+
+
+def test_heartbeat_does_not_cancel_next_frame_and_closes_on_disconnect(monkeypatch):
+    import asyncio
+    import compute_plane as cp
+    monkeypatch.setattr(cp,"_HEARTBEAT_SECONDS",.01)
+    closed=[]
+    async def frames():
+        try:
+            await asyncio.sleep(.035)
+            yield b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+            await asyncio.sleep(10)
+        finally:
+            closed.append(True)
+    async def fake(*args,**kwargs):
+        return cp.StreamingResponse(frames(),media_type="text/event-stream")
+    monkeypatch.setattr(cp,"forward",fake)
+    async def run():
+        res=await cp.forward_http({},{"stream":True})
+        assert await anext(res.body_iterator)==cp._HEARTBEAT
+        while True:
+            p=await anext(res.body_iterator)
+            if cp.sse_has_output(p):
+                break
+        assert b'"ok"' in p
+        assert await anext(res.body_iterator)==cp._HEARTBEAT
+        await res.body_iterator.aclose()
+        assert closed==[True]
+        assert res.read_task.done()
+    asyncio.run(run())

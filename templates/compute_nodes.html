@@ -229,6 +229,9 @@
       <button type="button" id="save-placement" class="rounded-lg border px-3 py-2">Save placement mode</button>
     </div>
     <div class="mt-3 flex flex-wrap items-center gap-3 rounded-lg bg-slate-50 p-3 text-sm">
+      <label for="queue-wait-seconds">Queue wait (seconds)</label>
+      <input id="queue-wait-seconds" type="number" min="0" max="600" step="1" value="{{ queue_wait_seconds | int }}" class="rounded-lg border p-2 w-24">
+      <button type="button" id="save-queue-wait" class="rounded-lg border px-3 py-2">Save timeout</button>
       <label for="concurrency-mode">Concurrent inference</label>
       <select id="concurrency-mode" class="rounded-lg border p-2">
         <option value="auto" {{ 'selected' if concurrency_mode == 'auto' else '' }}>Automatic (measured benefit only)</option>
@@ -389,6 +392,14 @@ document.getElementById("model-policy").onsubmit = async (event) => {
     const result = await post("/admin/api/compute/model-policy", {models:chosen});
     show("Model policy updated (revision "+result.revision+"). Workers will self-test the selected models.");
     setTimeout(() => location.reload(), 1200);
+  } catch(err) { show(err.message); }
+};
+document.getElementById("save-queue-wait").onclick = async () => {
+  try {
+    const wait_seconds=Number(document.getElementById("queue-wait-seconds").value);
+    const result=await post("/admin/api/compute/timeout",{wait_seconds});
+    show("Queue wait: "+result.wait_seconds+" seconds. New requests only.");
+    setTimeout(() => location.reload(),1200);
   } catch(err) { show(err.message); }
 };
 document.getElementById("save-concurrency-mode").onclick = async () => {

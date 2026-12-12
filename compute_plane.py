@@ -814,7 +814,7 @@ _EVENT_TYPES = frozenset({
     "model_loaded", "model_unloaded", "operation_started", "operation_succeeded",
     "operation_failed", "private_access_enabled", "private_access_disabled",
     "revoked", "removed", "worker_diagnostic", "update_offered",
-    "connection_replaced", "concurrency_calibration",
+    "connection_replaced", "concurrency_calibration", "renamed",
 })
 _MODEL_STATES = frozenset({"untested", "testing", "supported", "unsupported", "error"})
 
@@ -2816,6 +2816,25 @@ async def node_recommendations(node_id: str):
     if not node:
         raise HTTPException(404, "Node not found")
     return {"node_id": node_id, "models": model_recommendations(node)}
+
+
+@router.post("/admin/api/compute/nodes/{node_id}/rename", dependencies=[Depends(require_admin_write)])
+async def rename_node(node_id: str, request: Request):
+    """Update the display label, never enrollment identity or provider ID."""
+    data=await request.json()
+    name=data.get("name") if isinstance(data,dict) else None
+    if not isinstance(name,str):
+        raise HTTPException(400,"Expected a worker name")
+    name=name.strip()
+    if not 1<=len(name)<=80 or any(not c.isprintable() for c in name):
+        raise HTTPException(400,"Worker name must contain 1–80 printable characters")
+    with _db() as db:
+        result=db.execute("UPDATE ComputeNodes SET name=? WHERE id=? AND revoked=0",
+                          (name,node_id))
+        if not result.rowcount:
+            raise HTTPException(404,"Worker not found")
+    _event(node_id,"renamed")
+    return {"node_id":node_id,"name":name}
 
 
 @router.post("/admin/api/compute/nodes/{node_id}/trust", dependencies=[Depends(require_admin_write)])

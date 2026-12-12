@@ -69,7 +69,10 @@
   <div id="live-workers" class="compute-workers">
     {% for node in nodes %}
     <article id="worker-{{ node.id }}" data-node-id="{{ node.id }}" class="compute-card rounded-2xl border border-slate-200 bg-white">
-      <h3 class="compute-name text-lg font-semibold">{{ node.name }}</h3>
+      <div class="flex items-center justify-between gap-2 pr-3">
+        <h3 class="compute-name text-lg font-semibold" data-display-name>{{ node.name }}</h3>
+        <button type="button" class="compute-admin-action mt-3 rounded-lg border px-3 py-1 text-xs" onclick="openWorkerSettings(this)">Settings</button>
+      </div>
       <div data-live-body class="compute-card-live">
         <p class="text-sm text-slate-600" data-worker-state>{{ 'Online' if node.online else 'Offline' }} · waiting for latest telemetry</p>
       </div>
@@ -80,6 +83,12 @@
       <details class="compute-node-tools">
         <summary>Settings &amp; diagnostics</summary>
         <div class="compute-details">
+          {% if not node.revoked %}
+          <form class="flex flex-wrap items-end gap-2 mb-3" onsubmit="renameWorker(event,this)">
+            <label class="flex-1 min-w-0 text-xs">Display name<input name="name" maxlength="80" required value="{{ node.name }}" class="w-full rounded-lg border px-3 py-2 mt-1 text-sm"></label>
+            <button type="submit" class="rounded-lg border px-3 py-2 text-sm">Rename</button>
+          </form>
+          {% endif %}
           <div class="flex flex-wrap items-center gap-2">
             <span class="text-xs text-slate-500">Registration status</span>
             <span data-node-online class="rounded-full px-3 py-1 text-xs {{ 'bg-green-100 text-green-800' if node.online else 'bg-slate-100 text-slate-700' }}">{{ 'Online' if node.online else 'Offline' }}</span>
@@ -106,6 +115,7 @@
         <strong>Host updater</strong>
         <p data-host-updater-summary class="mt-1">Checking reported listener and backup timer status…</p>
         <p data-host-updater-history class="mt-1 text-slate-500"></p>
+        <button type="button" data-repair-updater hidden class="mt-2 rounded-lg border px-3 py-2 text-xs" onclick="copyUpdaterRepair()">Copy updater repair command</button>
       </div>
       <p data-node-busy class="mt-1 text-xs text-slate-500">
         Inference: {{ 'Busy' if node.models.get('busy') else 'Idle' }} ·
@@ -425,6 +435,31 @@ document.getElementById("enroll").onclick = async () => {
     document.getElementById("token-panel").classList.remove("hidden");
   } catch(err) { show(err.message); }
 };
+function openWorkerSettings(button) {
+  const panel=button.closest("[data-node-id]").querySelector(".compute-node-tools");
+  if(panel) { panel.open=true; panel.scrollIntoView({block:"nearest"}); }
+}
+async function renameWorker(event,form) {
+  event.preventDefault();
+  const id=form.closest("[data-node-id]").dataset.nodeId;
+  const name=form.elements.name.value.trim();
+  if(!name) return;
+  const button=form.querySelector("button");
+  button.disabled=true;
+  try {
+    await post("/admin/api/compute/nodes/"+encodeURIComponent(id)+"/rename",{name});
+    form.closest("[data-node-id]").querySelector("[data-display-name]").textContent=name;
+    show("Worker renamed. Its identity, models and connection are unchanged.");
+    await refreshNodeStatuses(true);
+  } catch(err) { show(err.message); }
+  finally {button.disabled=false;}
+}
+async function copyUpdaterRepair() {
+  const origin=location.origin;
+  const command="curl -fsSL "+origin+"/compute/enable-auto-updates.sh -o /tmp/simpleai-update.sh && bash /tmp/simpleai-update.sh "+origin;
+  try { await navigator.clipboard.writeText(command); show("Run the copied command on the worker host, as its installing user. Do not re-enroll."); }
+  catch (_) { window.prompt("Copy and run on the worker host:",command); }
+}
 async function setTrust(id, enabled) {
   if(enabled && !confirm("The remote computer operator can read your private prompts. Approve this node?")) return;
   try {
@@ -467,6 +502,8 @@ function refreshHostUpdater(node, card) {
   const history = card.querySelector("[data-host-updater-history]");
   if(!summary || !history) return;
   const state = node.models?.host_updater;
+  const repair=card.querySelector("[data-repair-updater]");
+  if(repair) repair.hidden=!!(state?.listener_active && state?.timer_enabled && state?.reported_at && node.online && Date.now()/1000-state.reported_at<=180);
   if(!state) {
     summary.textContent = "Not reported yet — host listener setup may be required.";
     history.textContent = node.online ?
@@ -784,6 +821,10 @@ async function refreshNodeStatuses(force = false) {
         .find(el => el.dataset.nodeId === node.id);
       if(!card) continue;
       const models = node.models || {};
+      const heading=card.querySelector("[data-display-name]");
+      if(heading) heading.textContent=node.name;
+      const nameInput=card.querySelector("input[name=name]");
+      if(nameInput && document.activeElement!==nameInput && !nameInput.form.querySelector("button").disabled) nameInput.value=node.name;
       refreshHostUpdater(node, card);
       refreshConnectionHealth(node, card);
       const caps = models.capabilities || {};

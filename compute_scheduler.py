@@ -141,3 +141,24 @@ def observed_remaining(samples,age,now):
     residual=[seconds-age for ts,seconds in samples
               if 0<=now-ts<=3600 and seconds>age]
     return min(residual) if len(residual)>=8 else None
+
+
+def measured_service(samples,now):
+    """Median of recent matching successful leases; no sparse-data claims."""
+    values=sorted(seconds for ts,seconds in samples
+                  if 0<=now-ts<=3600 and .001<=seconds<=3600)
+    if len(values)<4:
+        return None
+    return values[len(values)//2]
+
+
+def predicted_remaining(samples,age,now,baseline):
+    # Conditional duration: a request that is still running cannot be
+    # predicted from already shorter completed observations.
+    residual=sorted(seconds-age for ts,seconds in samples
+                    if 0<=now-ts<=3600 and age<seconds<=3600)
+    if len(residual)>=4:
+        return residual[len(residual)//2]
+    if baseline is not None and age<baseline:
+        return baseline-age
+    return None

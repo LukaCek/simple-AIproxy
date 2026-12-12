@@ -346,6 +346,7 @@ class Worker:
         # pending envelope; the runner never waits for a new proxy command
         # before promoting the pending request.
         self._prefetch_enabled = False
+        self._prepared_negotiated = False
         self._prefetch_session = None
         self._prefetch_active = None
         self._prefetch_next = None
@@ -1426,7 +1427,7 @@ class Worker:
             raise
         except Exception as exc:
             self._diag("inference", "inference_failed", level="error", model=mid)
-            code=error_code(exc)
+            code=self._inference_error_code(exc, "backend" if backend_started is not None else "prepare")
             if preparation is not None and "prepare_ms" not in phases:
                 phases["prepare_ms"]=(time.monotonic()-preparation)*1000
             if backend_started is not None:
@@ -1435,14 +1436,24 @@ class Worker:
             if self._prefetch_enabled:
                 self._prefetch_terminal=True
             await self._report_phases(ws,cid,phases)
-            await self.send(ws, {"type": "error", "id": cid, "error": str(exc)[:400],
-                                 **({"code":code} if self._reliability_negotiated else {})})
+            await self._reject_run(ws,cid,code,"Inference failed: "+code)
         finally:
             self.tasks.pop(cid, None)
             self._activity("idle")
             # Immediately release the stale busy flag instead of waiting up to
             # the next 15-second heartbeat before the scheduler scores us.
             await self.telemetry(ws)
+
+    @staticmethod
+    def _inference_error_code(exc,stage):
+        if isinstance(exc,httpx.TimeoutException):
+            return "backend_timeout" if stage=="backend" else "timeout"
+        if isinstance(exc,httpx.TransportError):
+            return "backend_transport_error" if stage=="backend" else "transport_error"
+        code=error_code(exc)
+        if code!="unknown_error":
+            return code
+        return "backend_internal_error" if stage=="backend" else "prepare_failed"
 
     async def _inference_stream(self, ws, cid, mid, payload, *, send_end=True):
             backend_started=time.monotonic()
@@ -1451,8 +1462,9 @@ class Worker:
                     "POST", f"http://127.0.0.1:{self._backend_port(mid)}/v1/chat/completions", json=payload
                 ) as res:
                     if res.status_code != 200:
-                        body = await res.aread()
-                        raise RuntimeError(f"llama.cpp HTTP {res.status_code}: {body[:160]!r}")
+                        # Response bodies can contain the user prompt. Never
+                        # relay them in a diagnostic/error message.
+                        raise RuntimeError(f"llama.cpp HTTP {res.status_code}")
                     # Do not request a fixed 32 KiB read: HTTPX would wait
                     # for that much output (or EOF), defeating token-by-token SSE.
                     # Bound each WSS message without buffering tiny SSE frames.
@@ -1563,23 +1575,23 @@ class Worker:
             if (slots is None or self._parallel_session is not ws or self._parallel_broken
                     or self.lock.locked() or self._prefetch_active is not None
                     or any(t not in slots.active for t in self.tasks)):
-                await self.send(ws,{"type":"error","id":cid,"error":"Worker unavailable for concurrent inference"})
+                await self._reject_run(ws,cid,"worker_busy","Worker unavailable for concurrent inference")
                 return
             if not isinstance(cid,str) or not re.fullmatch(r"[a-f0-9]{32}",cid):
-                await self.send(ws,{"type":"error","id":cid,"error":"Invalid request ID"})
+                await self._reject_run(ws,cid,"invalid_inference","Invalid request ID")
                 return
             if cid in slots.seen or cid in self._prefetch_seen:
                 return
             if (not isinstance(mid,str) or mid not in CATALOG or not isinstance(payload,dict)
                     or len(json.dumps(payload))>256*1024):
-                await self.send(ws,{"type":"error","id":cid,"error":"Invalid inference"})
+                await self._reject_run(ws,cid,"invalid_inference","Invalid inference")
                 return
             if self._auto_concurrency and mid not in self._calibrated_models():
-                await self.send(ws,{"type":"error","id":cid,"error":"Model pair has no valid concurrency calibration"})
+                await self._reject_run(ws,cid,"runtime_not_ready","Model pair has no valid concurrency calibration")
                 return
             wait=cmd.get("queue_wait_ms")
             if wait is not None and (type(wait) is not int or not 1<=wait<=600000):
-                await self.send(ws,{"type":"error","id":cid,"error":"Invalid queue deadline"})
+                await self._reject_run(ws,cid,"invalid_inference","Invalid queue deadline")
                 return
             now=time.monotonic()
             run=Run(cid,mid,self._parallel_extra_bytes(),now+(wait/1000 if wait is not None else 15))
@@ -1587,7 +1599,7 @@ class Worker:
                                 ram_headroom=self._parallel_headroom(),now=now,
                                 allow_prefetch=wait is not None)
             if outcome not in ("active","prefetch"):
-                await self.send(ws,{"type":"error","id":cid,"error":"Concurrent admission "+outcome})
+                await self._reject_run(ws,cid,"runtime_not_ready","Concurrent admission unavailable")
                 return
             self._parallel_payloads[cid]={**payload,"model":mid}
             await self.send(ws,{"type":"accepted","id":cid,"queued":outcome=="prefetch"})
@@ -1617,9 +1629,7 @@ class Worker:
             runtime=self._runtime.get(mid,self._runtime_fingerprint(mid))
             if runtime is None:
                 raise RuntimeError("Concurrent runtime disappeared")
-            runtime.last_used=time.monotonic()
-            runtime.hits+=1
-            self._runtime.hits+=1
+            self._runtime.record_use(runtime)
             self._sync_runtime(mid)
             self.last_used[mid]=time.time()
             self._save_state()
@@ -1632,8 +1642,9 @@ class Worker:
             terminal={"type":"cancelled","id":cid}
         except Exception as exc:
             self._diag("inference","inference_failed",level="error",model=mid)
-            terminal={"type":"error","id":cid,"error":str(exc)[:400],
-                      **({"code":error_code(exc)} if self._reliability_negotiated else {})}
+            code=self._inference_error_code(exc,"backend" if started else "prepare")
+            terminal={"type":"error","id":cid,"error":"Inference failed: "+code,
+                      **({"code":code} if self._reliability_negotiated else {})}
         self._parallel_finishing.add(cid)
         try:
             if started and terminal["type"]!="end":
@@ -1669,7 +1680,7 @@ class Worker:
             if run is None:
                 run=slots.cancel_pending(slots.pending.id)
             self._parallel_payloads.pop(run.id,None)
-            await self.send(ws,{"type":"error","id":run.id,"error":"Concurrent prefetch unavailable"})
+            await self._reject_run(ws,run.id,"runtime_not_ready","Concurrent prefetch unavailable")
 
     async def _parallel_cancel(self,ws,cid):
         async with self._slot_lock:
@@ -1708,28 +1719,32 @@ class Worker:
         self._parallel_payloads.clear()
         self._parallel_finishing.clear()
 
+    async def _reject_run(self,ws,cid,code,message):
+        await self.send(ws,{"type":"error","id":cid,"error":message,
+                            **({"code":code} if self._reliability_negotiated else {})})
+
     async def _accept_prefetch(self, ws, cmd):
         """One pending envelope, in-memory only, scoped to this WSS session."""
         cid=cmd["id"]
         if not re.fullmatch(r"[a-f0-9]{32}",cid):
-            await self.send(ws,{"type":"error","id":cid,"error":"Invalid request ID"})
+            await self._reject_run(ws,cid,"invalid_inference","Invalid request ID")
             return
         if (self._slots is not None and cid in self._slots.seen):
             return
         if cid in self._prefetch_seen or (self._prefetch_active and self._prefetch_active["id"]==cid) or (self._prefetch_next and self._prefetch_next["id"]==cid):
             return  # Do not execute duplicate IDs or terminate a live request.
         if self._prefetch_session is not ws or self._parallel_busy():
-            await self.send(ws,{"type":"error","id":cid,"error":"Session not ready or concurrent inference busy"})
+            await self._reject_run(ws,cid,"worker_busy","Session not ready or concurrent inference busy")
             return
         mid=cmd.get("model")
         payload=cmd.get("payload")
         if (mid not in CATALOG or (self.policy is not None and mid not in self.policy)
                 or not isinstance(payload,dict) or len(json.dumps(payload))>256*1024):
-            await self.send(ws,{"type":"error","id":cid,"error":"Invalid inference"})
+            await self._reject_run(ws,cid,"invalid_inference","Invalid inference")
             return
         waiting=self._prefetch_active is not None
         if self._prefetch_next is not None or (not waiting and self.tasks):
-            await self.send(ws,{"type":"error","id":cid,"error":"Worker busy"})
+            await self._reject_run(ws,cid,"worker_busy","Worker busy")
             return
         cmd=dict(cmd)
         # Ignore private internal fields on the wire. Only a bounded
@@ -1739,13 +1754,13 @@ class Worker:
         wait=cmd.get("queue_wait_ms")
         if wait is not None:
             if type(wait) is not int or not 1<=wait<=600000:
-                await self.send(ws,{"type":"error","id":cid,"error":"Invalid queue deadline"})
+                await self._reject_run(ws,cid,"invalid_inference","Invalid queue deadline")
                 return
             cmd["_queue_deadline"]=time.monotonic()+wait/1000
         if waiting and not self._prefetch_terminal:
             different=self._prefetch_active["model"]!=mid
             if wait is None or (different and not (self._runtime_negotiated and self._model_ready(mid))):
-                await self.send(ws,{"type":"error","id":cid,"error":"Invalid prefetch"})
+                await self._reject_run(ws,cid,"runtime_not_ready","Invalid prefetch")
                 return
             if different:
                 cmd["_prefetch_warm_required"]=True
@@ -1784,7 +1799,7 @@ class Worker:
                     await self.send(ws,{"type":"cancelled","id":cid})
                 elif cmd.get("_queue_deadline",float("inf"))<=time.monotonic():
                     self._prefetch_terminal=True
-                    await self.send(ws,{"type":"error","id":cid,"error":"Prefetch deadline expired"})
+                    await self._reject_run(ws,cid,"prefetch_expired","Prefetch deadline expired")
                 else:
                     child=asyncio.create_task(self.inference(ws,cmd))
                     self._prefetch_child=child
@@ -1811,6 +1826,21 @@ class Worker:
                 self._prefetch_next=None
                 self._prefetch_cancel=False
                 self._prefetch_terminal=False
+
+    async def _retract_prepared(self,ws,cid):
+        """Remove only a still-prepared envelope; never cancel active work.
+
+        Promotion and this check-and-clear have no intervening await, so
+        exactly one can win on the session's event loop. The duplicate-ID
+        tombstone remains. A generic cancel ACK is not a retract ACK.
+        """
+        if (self._prepared_negotiated and self._prefetch_session is ws
+                and self._prefetch_next is not None
+                and self._prefetch_next["id"]==cid):
+            self._prefetch_next=None
+            await self.send(ws,{"type":"retracted","id":cid})
+        else:
+            await self.send(ws,{"type":"retract_denied","id":cid})
 
     async def _cancel_prefetch(self,ws,cid):
         if self._prefetch_next and self._prefetch_next["id"]==cid:
@@ -1839,6 +1869,7 @@ class Worker:
         self._prefetch_terminal=False
         self._prefetch_seen.clear()
         self._prefetch_enabled=False
+        self._prepared_negotiated=False
 
     async def _receive_ws_messages(self, ws):
         """Handle authenticated commands; no arbitrary proxy-side shell actions."""
@@ -1851,6 +1882,8 @@ class Worker:
                 await self.receive_policy(ws, cmd)
             elif kind == "update_available":
                 queue_host_update_notice(cmd.get("revision"))
+            elif kind == "retract" and cid and self._prepared_negotiated:
+                await self._retract_prepared(ws,cid)
             elif kind == "cancel":
                 if await self._parallel_cancel(ws,cid):
                     continue
@@ -1893,7 +1926,7 @@ class Worker:
                                    ping_interval=20, ping_timeout=90) as ws:
                     await self.send(ws, {"type": "auth", **identity, "protocol": 1,
                                          "catalog_protocol": 1, "update_protocol": 1,
-                                         "prefetch_protocol": 1,"reliability_protocol":1,
+                                         "prefetch_protocol": 1,"reliability_protocol":1,"prepared_protocol":1,
                                          **({"runtime_protocol":1, "smart_preload_protocol":1} if self._runtime is not None else {}),
                                          **({"concurrency_protocol":2} if self._parallel_max>1 and not self._parallel_broken else {}),
                                          "build_revision": os.getenv("WORKER_BUILD_REVISION", "")})
@@ -1902,6 +1935,8 @@ class Worker:
                         raise RuntimeError("Authentication rejected")
                     self._reliability_negotiated=type(msg.get("reliability_protocol")) is int and msg["reliability_protocol"]==1
                     self._prefetch_enabled = type(msg.get("prefetch_protocol")) is int and msg["prefetch_protocol"]==1
+                    self._prepared_negotiated=(self._prefetch_enabled and self._reliability_negotiated
+                        and type(msg.get("prepared_protocol")) is int and msg["prepared_protocol"]==1)
                     self._prefetch_session = ws if self._prefetch_enabled else None
                     self._runtime_negotiated = (self._runtime is not None and self._prefetch_enabled
                         and type(msg.get("runtime_protocol")) is int and msg["runtime_protocol"]==1)

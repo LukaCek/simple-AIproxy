@@ -96,3 +96,14 @@ def test_observed_remaining_requires_fresh_matching_evidence():
     assert observed_remaining([(99,100)]*8,10,100)==90
     assert observed_remaining([(99,5)]*8,10,100) is None
     assert observed_remaining([(99,100)]*8,10,3700) is None
+
+
+def test_measured_service_and_conditional_residual():
+    from compute_scheduler import measured_service,predicted_remaining
+    samples=[(99,10),(98,20),(97,30),(96,40),(95,50),(94,60)]
+    assert measured_service(samples,100)==40
+    assert measured_service(samples[:3],100) is None
+    assert predicted_remaining(samples,20,100,10)==30
+    assert predicted_remaining(samples,50,100,80)==30
+    assert predicted_remaining(samples,100,100,80) is None
+    assert measured_service(samples,4000) is None

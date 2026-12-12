@@ -32,7 +32,7 @@ from compute_catalog import (CATALOG, BUILTIN_CATALOG, MAX_CATALOG_MODELS,
 from compute_hf_catalog import lookup_gguf_models
 from compute_worker_diagnostics import describe as describe_worker_diagnostic, validate as validate_worker_diagnostic
 from compute_placement import models_for_node
-from compute_scheduler import auto_candidates as select_auto_candidates, service_estimate, workload_key, observed_remaining, estimate_tokens
+from compute_scheduler import auto_candidates as select_auto_candidates, service_estimate, workload_key, observed_remaining, estimate_tokens, measured_service, predicted_remaining
 from compute_setup import compose_text, env_text, validate_setup
 from worker.concurrency_calibration import evaluate as evaluate_concurrency, TTL as CALIBRATION_TTL, BUDGET as CALIBRATION_BUDGET, TOKENS as CALIBRATION_TOKENS, ROUNDS as CALIBRATION_ROUNDS
 
@@ -250,7 +250,11 @@ def _warm_now(conn, endpoint, now):
 _RESOURCE_FAILURES=frozenset({"ram_available","ram_limit","backend_out_of_memory"})
 _WORKER_FAILURES=_RESOURCE_FAILURES|frozenset({"llama_crashed","llama_not_ready","backend_load_failed",
     "backend_unsupported","backend_chat_template_error","llama_http_error","worker_busy",
-    "disk_limit","disk_full","checksum_mismatch","download_failed","timeout","unknown_error"})
+    "disk_limit","disk_full","checksum_mismatch","download_failed","timeout","unknown_error",
+    "invalid_inference","policy_rejected","runtime_not_ready","prefetch_expired",
+    "backend_transport_error","backend_timeout","backend_http_client_error","backend_http_server_error",
+    "backend_internal_error","prepare_failed","worker_internal_error","transport_error",
+    "download_forbidden","download_not_found"})
 
 
 def _safe_ram_admission(raw):
@@ -321,7 +325,7 @@ def _worker_blocked(conn,endpoint,now):
     return None
 
 
-def _lease_remaining(node,conn,now,*,observed=False):
+def _lease_remaining(node,conn,now,*,observed=False, include_prepared=False):
     """Estimate only a known active sequential lease, never maintenance or
     stale sessions. Parallel/pending/unknown work is deliberately uncertain."""
     if (_parallel_reservations.get(node) or node in _parallel_pending
@@ -330,15 +334,12 @@ def _lease_remaining(node,conn,now,*,observed=False):
     token=_reservations.get(node)
     item=_lease_predictions.get(token)
     if (item is None or item["conn"] is not conn or item["started"] is None
-            or (not observed and node in _prefetch_reservations)):
+            or (not observed and not include_prepared and node in _prefetch_reservations)):
         return None
     age=max(0,now-item["started"])
     if observed:
         return observed_remaining(conn.service_history.get(item["key"],()),age,now)
-    seconds=item["estimate"]
-    if seconds is None or age>=seconds:
-        return None
-    return seconds-age
+    return predicted_remaining(getattr(conn,"service_history",{}).get(item["key"],()),age,now,item["estimate"])
 
 
 def _note_lease(node,token,conn,key,estimate,prefetched):
@@ -393,10 +394,14 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_pr
     def cost(e,c,now):
         warm=_warm_now(c,e,now)
         estimates=profiles[e["node_id"]]
+        key,baseline=estimates[warm]
+        actual=measured_service(getattr(c,"service_history",{}).get(key,()),now)
+        if actual is not None:
+            return actual
         measured=_ram_plan(c,e.get("model"),now).get("load_estimate_ms")
         if not warm and measured is not None and estimates[True][1] is not None:
             return estimates[True][1]+measured/1000
-        return estimates[warm][1]
+        return baseline
     with _reservation_lock:
         if len(_queue_waiters) >= _MAX_QUEUE:
             _queue_counts["full"] += 1
@@ -447,28 +452,41 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_pr
                 preferred_prefetch=None
                 # A warm prefetch may beat a cold idle worker by a wide margin.
                 # Only reorder this request's choices (never bypass FIFO).
-                if inference and payload is not None and allow_prefetch and now-enqueued_at<5:
+                if inference and payload is not None and allow_prefetch:
                     idle=[(e,c) for e,c in online if e["node_id"] not in earlier
-                          and not _node_reserved(e["node_id"])]
+                          and not _node_reserved(e["node_id"]) and not _worker_blocked(c,e,now)
+                          and not (c.maintenance_busy and now-c.last_telemetry_at<=30)]
                     if idle and all(not _warm_now(c,e,now) for e,c in idle):
                         costs=[cost(e,c,now) for e,c in idle]
                         if all(v is not None for v in costs):
+                            warm_choices=[]
                             for e,c in online:
                                 node=e["node_id"]
                                 rem=_lease_remaining(node,c,now)
                                 seconds=cost(e,c,now)
                                 started=_started_reservations.get(_reservations.get(node))
                                 if (node not in earlier and c.prefetch_capable and _warm_now(c,e,now)
+                                        and not _worker_blocked(c,e,now)
                                         and rem is not None and seconds is not None and started
                                         and started[0] is c
                                         and (started[1]==e["model"] or c.runtime_capable)
                                         and rem+2<deadline-now and rem+seconds+5<min(costs)*.8):
-                                    preferred_prefetch=node
-                                    phases=("preferred_prefetch","idle","parallel","prefetch")
-                                    break
+                                    warm_choices.append((rem+seconds,node))
+                            if warm_choices:
+                                preferred_prefetch=min(warm_choices)[1]
+                                phases=("preferred_prefetch","idle","parallel","prefetch")
                 for phase in phases:
                     prefetch = phase in ("prefetch","preferred_prefetch")
-                    for e,conn in online:
+                    ranked=online
+                    if prefetch and inference and payload is not None:
+                        def pending_rank(entry):
+                            e,c=entry
+                            rem=_lease_remaining(e["node_id"],c,now)
+                            seconds=cost(e,c,now)
+                            return (rem+seconds if rem is not None and seconds is not None else float("inf"),
+                                    not _warm_now(c,e,now))
+                        ranked=sorted(online,key=pending_rank)
+                    for e,conn in ranked:
                         node=e["node_id"]
                         if node in earlier or (phase=="preferred_prefetch" and node!=preferred_prefetch):
                             continue
@@ -514,15 +532,21 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_pr
                                     or started is None or started[0] is not conn or
                                     (started[1]!=model and not cross_ready)):
                                 continue
+                            # Unknown or overdue active work stays in the global queue.
+                            if inference and getattr(conn,"prepared_capable",False):
+                                remaining=_lease_remaining(node,conn,now)
+                                if remaining is None or remaining+2>=deadline-now:
+                                    continue
                             _prefetch_reservations[node]=token
                         _queue_counts["assigned"]+=1
                         if prefetch:
                             _queue_counts["prefetched"]+=1
                         if inference and payload is not None:
                             resident=_warm_now(conn,e,now)
-                            key,seconds=profiles[node][resident]
-                            _note_lease(node,token,conn,key,seconds,prefetch)
+                            key,_=profiles[node][resident]
+                            _note_lease(node,token,conn,key,cost(e,conn,now),prefetch)
                             _lease_predictions[token]["global_queue_ms"]=(now-enqueued_at)*1000
+                            _lease_predictions[token]["enqueued_at"]=enqueued_at
                             _queue_counts["warm_assigned" if resident else "cold_assigned"]+=1
                         if admission_observed:
                             _queue_counts["admission_shadow_admitted"]+=1
@@ -565,6 +589,76 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_pr
             _queue_waiters.pop(token,None)
 
 
+def _reserve_relocation(pool, source_node, source_conn, source_token, payload,
+                        deadline, visibility, free_pool_scope=False):
+    """Provisional destination lease, never a second execution grant.
+
+    Only an idle, freshly observed warm replica with a material estimated
+    gain is considered. Older compatible global waiters keep their priority.
+    The original admission deadline survives handoff.
+    """
+    now=time.monotonic()
+    if deadline-now<5 or source_conn.closed:
+        return None
+    plausible=[e for e in pool if e["node_id"]!=source_node
+               and (c:=_connections.get(e["node_id"])) is not None
+               and not c.closed and not _node_reserved(e["node_id"])
+               and _warm_now(c,e,now)]
+    if not plausible:
+        return None
+    eligible=[]
+    for e in plausible:
+        row=_record(e["node_id"])
+        if (not row or row["revoked"] or (visibility=="private" and not row["allow_private"])
+                or core.provider_cooldown_remaining(e)>0
+                or (free_pool_scope and core.provider_cooldown_remaining(e,scope=core.FREE_POOL_UNAVAILABLE_SCOPE)>0)
+                or core.provider_preflight_skip_reason(payload,e)):
+            continue
+        eligible.append(e)
+    with _reservation_lock:
+        now=time.monotonic()
+        old=_lease_predictions.get(source_token)
+        if (deadline-now<5 or old is None or old["conn"] is not source_conn
+                or _connections.get(source_node) is not source_conn
+                or _prefetch_reservations.get(source_node)!=source_token
+                or source_token in _started_reservations):
+            return None
+        remaining=_lease_remaining(source_node,source_conn,now,include_prepared=True)
+        if remaining is None:
+            remaining=_lease_remaining(source_node,source_conn,now,observed=True)
+        if remaining is None or old["estimate"] is None:
+            return None
+        current=remaining+old["estimate"]
+        older=set()
+        age=old.get("enqueued_at",now)
+        for nodes,expires,enqueued in _queue_waiters.values():
+            if expires>now and enqueued<=age:
+                older.update(nodes)
+        choices=[]
+        for e in eligible:
+            node=e["node_id"]
+            c=_connections.get(node)
+            if (node in older or c is None or c.closed or _node_reserved(node)
+                    or c.maintenance_busy or not _warm_now(c,e,now) or _worker_blocked(c,e,now)):
+                continue
+            key=workload_key(e["model"],payload,True)
+            seconds=measured_service(c.service_history.get(key,()),now)
+            if seconds is None:
+                seconds=service_estimate(e,payload,warm=True)
+            if seconds is not None and current-(seconds+2)>=max(5.,current*.20):
+                choices.append((seconds,node,e,c))
+        if not choices:
+            return None
+        seconds,node,e,c=min(choices,key=lambda item:(item[0],item[1]))
+        token=uuid.uuid4().hex
+        _reservations[node]=token
+        _note_lease(node,token,c,workload_key(e["model"],payload,True),seconds,False)
+        _lease_predictions[token]["global_queue_ms"]=(now-age)*1000
+        _lease_predictions[token]["enqueued_at"]=age
+        _queue_counts["prepared_retract_requested"]+=1
+        return e,token,c,False,deadline
+
+
 def _release(node_id: str, token: str) -> None:
     with _reservation_lock:
         _lease_predictions.pop(token,None)
@@ -597,12 +691,14 @@ def queue_status():
                 "prefetch_reserved":len(_prefetch_reservations)+len(_parallel_pending),
                 "oldest_wait_seconds":round(max((now-t for _,_,t in _queue_waiters.values()),default=0),2),
                 "prefetch_capable_workers":sum(c.prefetch_capable and not c.closed for c in list(_connections.values())),
+                "prepared_capable_workers":sum(getattr(c,"prepared_capable",False) and not c.closed for c in list(_connections.values())),
                 "counts":dict(_queue_counts),
                 "concurrency_mode":concurrency_mode(),
                 "admission_mode":admission_mode(),
                 "nodes":[{"node_id":node,"reserved":int(node in _reservations)+len(_parallel_reservations.get(node,{})),
                           "prefetch_reserved":int(node in _prefetch_reservations or node in _parallel_pending),
                           "prefetch_capable":conn.prefetch_capable,
+                          "prepared_capable":getattr(conn,"prepared_capable",False),
                           "concurrent_slots":_effective_parallel_slots(conn,time.monotonic())}
                          for node,conn in list(_connections.items())[:250] if not conn.closed]}
 
@@ -1112,6 +1208,7 @@ class NodeConnection:
     resident_models: frozenset[str] = field(default_factory=frozenset)
     legacy_ready_model: str | None = None
     reliability_capable: bool = False
+    prepared_capable: bool = False
     ram_admission: dict = field(default_factory=dict)
     maintenance_busy: bool = False
     model_failures: dict = field(default_factory=dict)
@@ -1137,6 +1234,12 @@ class ComputeInferenceError(RuntimeError):
     def __init__(self, outcome: str, reason: str, status_code: int = 502):
         self.outcome, self.reason, self.status_code = outcome, reason, status_code
         super().__init__("Compute inference " + reason.replace("_", " "))
+
+
+class _PreparedRetracted(Exception):
+    """Internal handoff, raised only after an explicit pending-only ACK."""
+    def __init__(self, reservation):
+        self.reservation=reservation
 
 
 # Private internal marker, not a worker-authored wire message.
@@ -1258,7 +1361,7 @@ def _write_inference_audit(sql: str, args: tuple, *, prune: bool = False) -> Non
 
 _WORKER_PHASES=frozenset({"storage_ms","load_ms","prepare_ms","backend_ms"})
 _PROXY_PHASES=frozenset({"global_queue_ms","accept_ms","worker_start_ms","prompt_ms","generation_ms",
-                         "prompt_tokens","completion_tokens"})|_WORKER_PHASES
+                         "prompt_tokens","completion_tokens","prepared_wait_ms","relocation_count"})|_WORKER_PHASES
 
 
 def _safe_phase_metrics(raw,*,worker=False):
@@ -1385,7 +1488,7 @@ class _InferenceAttempt:
 
 async def _stream(node_id: str, model: str, payload: dict[str, Any], *,
                   visibility: str = "private", attempt: _InferenceAttempt,
-                  reservation: tuple):
+                  reservation: tuple, relocate=None):
     # Recheck privacy and policy immediately before dispatch, including SSE.
     current = _record(node_id)
     if not current or current["revoked"]:
@@ -1398,13 +1501,17 @@ async def _stream(node_id: str, model: str, payload: dict[str, Any], *,
     token,conn,prefetched,deadline = reservation
     if conn.closed or _connections.get(node_id) is not conn:
         raise ComputeQueueError("connection_changed")
-    if prefetched and time.monotonic()>=deadline:
+    if (prefetched or attempt.phases.get("relocation_count")) and time.monotonic()>=deadline:
         raise ComputeQueueError("wait_timeout")
     request_id = attempt.id
     queue: asyncio.Queue = asyncio.Queue(maxsize=64)
     conn.pending[request_id] = queue
     terminal = False
     accepted = started = False
+    queued_ack=False
+    move=None
+    retract_sent=False
+    retract_deadline=0.
     phase_messages=0
     try:
         # From the moment send is attempted, absence of acknowledgement does
@@ -1429,6 +1536,18 @@ async def _stream(node_id: str, model: str, payload: dict[str, Any], *,
                 message["queue_wait_ms"]=max(1,int((deadline-time.monotonic())*1000))
             await conn.send(message)
         while True:
+            # One attempt per logical request; no additional round trip on the
+            # normal path. Do not send retract until a queued ACK was received.
+            probing=(relocate is not None and prefetched and queued_ack and not started
+                     and getattr(conn,"prepared_capable",False) and not retract_sent)
+            if probing:
+                move=relocate()
+                if move is not None:
+                    retract_sent=True
+                    retract_deadline=min(deadline,time.monotonic()+2.)
+                    async with asyncio.timeout(max(.001,retract_deadline-time.monotonic())):
+                        await conn.send({"type":"retract","id":request_id})
+                    probing=False
             try:
                 timeout=_INFERENCE_TIMEOUT
                 if conn.prefetch_capable and not accepted:
@@ -1438,13 +1557,36 @@ async def _stream(node_id: str, model: str, payload: dict[str, Any], *,
                     if remaining<=0:
                         raise asyncio.TimeoutError
                     timeout=min(timeout,remaining)
-                item = await _pending_item(conn, queue, timeout)
+                if move is not None:
+                    timeout=min(timeout,max(.001,retract_deadline-time.monotonic()))
+                poll=probing and timeout>.25
+                item = await _pending_item(conn, queue, .25 if poll else timeout)
             except asyncio.TimeoutError as exc:
+                if move is not None:
+                    raise ComputeInferenceError("uncertain","prepared_retract_timeout",504) from exc
+                if probing and time.monotonic()<deadline:
+                    continue
                 reason="queue_start_timeout" if prefetched and not started else "timeout"
                 raise ComputeInferenceError("uncertain", reason, 504) from exc
             if item is _TRANSPORT_LOST:
                 raise ComputeInferenceError("uncertain", "transport_lost")
             kind=item.get("type")
+            if kind=="retracted":
+                if move is None or started or not retract_sent:
+                    raise ComputeInferenceError("uncertain","invalid_retract_ack")
+                terminal=True
+                target,move=move,None
+                attempt.phases["prepared_wait_ms"]=(time.monotonic()-attempt.started)*1000
+                _queue_counts["prepared_retracted"]+=1
+                raise _PreparedRetracted(target)
+            if kind=="retract_denied":
+                if not retract_sent:
+                    raise ComputeInferenceError("uncertain","invalid_retract_ack")
+                if move is not None:
+                    _release(move[0]["node_id"],move[1])
+                    move=None
+                _queue_counts["prepared_retract_denied"]+=1
+                continue
             if kind=="phase" and conn.reliability_capable:
                 phase_messages+=1
                 if phase_messages>3 or (conn.prefetch_capable and not started):
@@ -1453,12 +1595,16 @@ async def _stream(node_id: str, model: str, payload: dict[str, Any], *,
                 continue
             if kind=="accepted" and conn.prefetch_capable:
                 accepted=True
+                queued_ack=item.get("queued") is True
                 attempt.phases["accept_ms"]=(time.monotonic()-attempt.started)*1000
                 continue
             if kind=="started" and conn.prefetch_capable:
                 if not accepted or started:
                     raise ComputeInferenceError("uncertain","invalid_start_ack")
                 started=True
+                if move is not None:
+                    _release(move[0]["node_id"],move[1])
+                    move=None
                 attempt.phases["worker_start_ms"]=(time.monotonic()-attempt.started)*1000
                 with _reservation_lock:
                     _started_reservations[token]=(conn,model)
@@ -1501,12 +1647,14 @@ async def _stream(node_id: str, model: str, payload: dict[str, Any], *,
                     code="unknown_error"
                 _worker_failure(conn,model,code,time.monotonic())
                 reason="worker_error" if code=="unknown_error" else "worker_"+code
-                raise ComputeInferenceError("failed",reason)
-    except (asyncio.CancelledError, GeneratorExit, ComputeInferenceError):
+                raise ComputeInferenceError("failed",reason,504 if code=="prefetch_expired" else 502)
+    except (asyncio.CancelledError, GeneratorExit, ComputeInferenceError, _PreparedRetracted):
         raise
     except Exception as exc:
         raise ComputeInferenceError("uncertain", "dispatch_or_transport_error") from exc
     finally:
+        if move is not None:
+            _release(move[0]["node_id"],move[1])
         # A negotiated worker may still hold the pending request or be
         # promoting it. Never reuse its lease without a terminal acknowledgement.
         with _reservation_lock:
@@ -1801,8 +1949,52 @@ async def forward(endpoint: dict[str, Any], payload: dict[str, Any], *,
         prediction=_lease_predictions.get(token)
         if prediction and "global_queue_ms" in prediction:
             attempt.phases["global_queue_ms"]=prediction["global_queue_ms"]
-        source = _stream(node_id, endpoint["model"], payload, visibility=visibility, attempt=attempt,
-                         reservation=(token,conn,prefetched,deadline))
+        logical_id=attempt.request_id
+
+        async def relocated_source():
+            nonlocal endpoint, node_id, token, conn, prefetched, deadline, attempt
+            relocated=False
+            while True:
+                can_move=(not relocated and prefetched and getattr(conn,"prepared_capable",False)
+                          and token not in _parallel_reservations.get(node_id,{})
+                          and node_id not in _parallel_pending)
+                def choose():
+                    return _reserve_relocation(pool,node_id,conn,token,payload,deadline,
+                                               visibility,free_pool_scope)
+                stream_kwargs=dict(visibility=visibility,attempt=attempt,
+                                   reservation=(token,conn,prefetched,deadline))
+                if can_move:
+                    stream_kwargs["relocate"]=choose
+                inner=_stream(node_id,endpoint["model"],payload,**stream_kwargs)
+                try:
+                    async for chunk in inner:
+                        yield chunk
+                    return
+                except _PreparedRetracted as exc:
+                    # Only this explicit proof authorizes a new wire attempt.
+                    # Switch ownership synchronously before any await.
+                    attempt.finish("retracted","prepared_retracted")
+                    _release(node_id,token)
+                    endpoint,token,conn,prefetched,deadline=exc.reservation
+                    node_id=endpoint["node_id"]
+                    relocated=True
+                    attempt=_InferenceAttempt(node_id,endpoint["model"],logical_id,streaming)
+                    prediction=_lease_predictions.get(token,{})
+                    attempt.phases["global_queue_ms"]=prediction.get("global_queue_ms",0.)
+                    attempt.phases["relocation_count"]=1
+                    _queue_counts["prepared_relocated"]+=1
+                    if on_selected is not None:
+                        on_selected(endpoint)
+                    if time.monotonic()>=deadline:
+                        raise ComputeInferenceError("failed","prepared_deadline_expired",504)
+                except (ComputeQueueError,HTTPException) as exc:
+                    if relocated:
+                        raise ComputeInferenceError("failed","prepared_destination_unavailable",503) from exc
+                    raise
+                finally:
+                    with CancelScope(shield=True):
+                        await inner.aclose()
+        source=relocated_source()
     except BaseException:
         _release(node_id,token)
         raise
@@ -2115,8 +2307,13 @@ async def forward_http(endpoint,payload,**kwargs):
     disconnect monitoring after the header boundary, not the queue watcher.
     No extra inference, queue or retry is introduced.
     """
+    request_id=kwargs.get("request_id")
+    valid_id=isinstance(request_id,str) and re.fullmatch(r"[a-f0-9]{32}",request_id)
     if not payload.get("stream"):
-        return await forward(endpoint,payload,**kwargs)
+        output=await forward(endpoint,payload,**kwargs)
+        if valid_id:
+            output.headers["X-Request-ID"]=request_id
+        return output
     original_disconnect=kwargs.get("disconnected")
     committed=False
     async def disconnected():
@@ -2124,11 +2321,15 @@ async def forward_http(endpoint,payload,**kwargs):
     kwargs["disconnected"]=disconnected
     task=asyncio.create_task(forward(endpoint,payload,**kwargs))
     response=_HeartbeatComputeResponse(task)
+    if valid_id:
+        response.headers["X-Request-ID"]=request_id
     try:
         done,_=await asyncio.wait({task},timeout=_HEARTBEAT_SECONDS)
         if done:
             prepared=task.result()  # Immediate failure retains HTTP status.
             if not isinstance(prepared,StreamingResponse):
+                if valid_id:
+                    prepared.headers["X-Request-ID"]=request_id
                 return prepared
         committed=True
         return response
@@ -2327,6 +2528,8 @@ async def compute_ws(ws: WebSocket):
                                               else ""))
         conn.runtime_capable=conn.runtime_capable and conn.prefetch_capable
         conn.reliability_capable=type(data.get("reliability_protocol")) is int and data["reliability_protocol"]==1
+        conn.prepared_capable=(conn.prefetch_capable and conn.reliability_capable and
+            type(data.get("prepared_protocol")) is int and data["prepared_protocol"]==1)
         conn.smart_preload_capable=(conn.runtime_capable and
             type(data.get("smart_preload_protocol")) is int and data["smart_preload_protocol"] == 1)
         protocol=data.get("concurrency_protocol")
@@ -2341,6 +2544,7 @@ async def compute_ws(ws: WebSocket):
                          **({"prefetch_protocol":1} if conn.prefetch_capable else {}),
                          **({"runtime_protocol":1} if conn.runtime_capable else {}),
                          **({"reliability_protocol":1} if conn.reliability_capable else {}),
+                         **({"prepared_protocol":1} if conn.prepared_capable else {}),
                          **({"concurrency_protocol":2 if conn.auto_concurrency else 1} if conn.concurrency_capable else {})})
         # A node's policy may differ from the globally approved model list.
         await _send_node_policy(conn)
@@ -2430,7 +2634,9 @@ async def compute_ws(ws: WebSocket):
                 # ACK only after committing to SQLite; the worker can replay
                 # pending events after an interrupted WSS connection.
                 await conn.send({"type": "diagnostic_ack", "seq": safe["seq"]})
-            elif kind in ("chunk","result","end","error","accepted","started","cancelled","phase"):
+            elif kind in ("chunk","result","end","error","accepted","started","cancelled","phase","retracted","retract_denied"):
+                if kind in ("retracted","retract_denied") and not conn.prepared_capable:
+                    continue
                 if kind=="phase" and not conn.reliability_capable:
                     continue
                 if kind in ("accepted","started","cancelled") and not conn.prefetch_capable:

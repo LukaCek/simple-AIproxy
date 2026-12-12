@@ -37,6 +37,8 @@ class Runtime:
     load_seconds: float = 0
     hits: int = 0
     exclusive: bool = False
+    demand_score: float = 0.
+    demand_at: float = 0.
 
     @property
     def alive(self):
@@ -65,6 +67,7 @@ class RuntimeManager:
         self.entries: dict[str, Runtime] = {}
         self.loads = self.hits = self.evictions = 0
         self.load_estimates={}
+        self.demand_history={}
 
     def get(self, mid, fingerprint=None):
         r = self.entries.get(mid)
@@ -114,8 +117,23 @@ class RuntimeManager:
         age=max(0.,now-runtime.last_used)
         recent=math.exp(-min(age,3600.)/120.)
         cost=max(1.,min(runtime.load_seconds,120.))
-        return (recent*(1+math.log1p(min(runtime.hits,1000)))*cost /
+        demand=(runtime.demand_score*math.exp(-max(0.,now-runtime.demand_at)/300.)
+                if runtime.demand_at else runtime.hits)
+        return (recent*(1+math.log1p(min(demand,1000)))*cost /
                 max(0.25,runtime.reserved_bytes/1024**3),runtime.last_used,runtime.model)
+
+    def record_use(self,runtime,*,hit=True):
+        now=time.monotonic()
+        previous,at=self.demand_history.pop(runtime.model,(0.,now))
+        score=min(1000.,previous*math.exp(-max(0.,now-at)/300.)+1.)
+        self.demand_history[runtime.model]=(score,now)
+        while len(self.demand_history)>128:
+            self.demand_history.pop(next(iter(self.demand_history)))
+        runtime.demand_score,runtime.demand_at=score,now
+        runtime.last_used=now
+        if hit:
+            runtime.hits+=1
+            self.hits+=1
 
     def admission_plan(self, mid, fingerprint, required, exclusive, protected=(),
                        *, available=None, limit=None, used="sample"):
@@ -203,9 +221,7 @@ class RuntimeManager:
                 await self.unload(name)
         old=self.get(mid,fingerprint)
         if old is not None:
-            old.last_used=time.monotonic()
-            old.hits+=1
-            self.hits+=1
+            self.record_use(old)
             return old
         # Fail impossible requests before destroying working runtimes.
         if required+self._margin()>self.memory_limit():
@@ -255,6 +271,7 @@ class RuntimeManager:
             runtime.last_used=time.monotonic()
             runtime.load_seconds=runtime.last_used-started
             self.loads+=1
+            self.record_use(runtime,hit=False)
             previous=self.load_estimates.pop(mid,None)
             measured=min(3600.,max(0.,runtime.load_seconds))
             self.load_estimates[mid]=measured if previous is None else .7*measured+.3*previous

@@ -1070,8 +1070,10 @@ def test_parallel_worker_distinct_models_and_independent_cancellation(tmp_path, 
     monkeypatch.setattr(agent,"CATALOG",catalog)
     worker.policy=list(catalog)
     ready=set(catalog)
-    runtimes={m:SimpleNamespace(last_used=0,hits=0) for m in catalog}
-    worker._runtime=SimpleNamespace(get=lambda mid,*_:runtimes[mid],hits=0)
+    from worker.runtime_manager import RuntimeManager,Runtime
+    runtimes={m:Runtime(m,i,(),0,1) for i,m in enumerate(catalog)}
+    worker._runtime=RuntimeManager(4,10000,lambda:8*1024**3,lambda:8*1024**3,lambda:0,lambda:0)
+    worker._runtime.get=lambda mid,*_:runtimes[mid]
     monkeypatch.setattr(worker,"_runtime_fingerprint",lambda mid:mid)
     monkeypatch.setattr(worker,"_model_ready",lambda mid:mid in ready)
     monkeypatch.setattr(worker,"_sync_runtime",lambda *_:None)
@@ -1156,3 +1158,57 @@ def test_retention_prefers_recent_frequently_used_expensive_runtime():
     a=Runtime("a",1,("a",),gib,2*gib,last_used=now-10,hits=30,load_seconds=40)
     b=Runtime("b",2,("b",),gib,2*gib,last_used=now-200,hits=1,load_seconds=2)
     assert RuntimeManager._retention(b,now)<RuntimeManager._retention(a,now)
+
+
+def test_prepared_retract_only_pending_no_active_cancellation(tmp_path,monkeypatch):
+    worker=isolated_worker(tmp_path,monkeypatch)
+    async def run():
+        ws=object()
+        worker._prefetch_session=ws
+        worker._prefetch_enabled=True
+        worker._prepared_negotiated=True
+        active={"id":"a"*32,"model":"test-model"}
+        pending={"id":"b"*32,"model":"test-model"}
+        worker._prefetch_active=active
+        worker._prefetch_next=pending
+        worker._prefetch_seen[pending["id"]]=None
+        events=[]
+        async def send(ws,msg):
+            events.append(msg)
+            await asyncio.sleep(0)
+        worker.send=send
+        await worker._retract_prepared(ws,active["id"])
+        assert events[-1]["type"]=="retract_denied"
+        assert worker._prefetch_active is active and not worker._prefetch_cancel
+        await worker._retract_prepared(ws,pending["id"])
+        assert events[-1]["type"]=="retracted"
+        assert worker._prefetch_next is None
+        assert pending["id"] in worker._prefetch_seen
+        await worker._retract_prepared(ws,pending["id"])
+        assert events[-1]["type"]=="retract_denied"
+        # Promotion wins: a request in the active slot is never retractable.
+        worker._prefetch_active=pending
+        await worker._retract_prepared(ws,pending["id"])
+        assert events[-1]["type"]=="retract_denied"
+        assert worker._prefetch_active is pending and not worker._prefetch_cancel
+    asyncio.run(run())
+
+
+def test_residency_demand_survives_reload_without_changing_ram_limits():
+    from worker.runtime_manager import RuntimeManager,Runtime
+    manager=RuntimeManager(2,10000,lambda:8*1024**3,lambda:8*1024**3,lambda:0,lambda:0)
+    old=Runtime("a",1,("a",),1024**3,2*1024**3)
+    for _ in range(10):
+        manager.record_use(old)
+    replacement=Runtime("a",1,("a",),1024**3,2*1024**3)
+    manager.record_use(replacement,hit=False)
+    assert replacement.hits==0 and replacement.demand_score>10
+    assert manager.hits==10
+    assert not manager._fits(9*1024**3,False)
+
+
+def test_typed_backend_errors_are_sanitized():
+    assert agent.Worker._inference_error_code(agent.httpx.ReadTimeout("private prompt"),"backend")=="backend_timeout"
+    assert agent.Worker._inference_error_code(agent.httpx.RemoteProtocolError("private response"),"backend")=="backend_transport_error"
+    assert agent.Worker._inference_error_code(RuntimeError("llama.cpp HTTP 503"),"backend")=="backend_http_server_error"
+    assert agent.Worker._inference_error_code(RuntimeError("Prefetch deadline expired"),"prepare")=="prefetch_expired"

@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fastapi.testclient import TestClient
+import pytest
 
 ADMIN = ("admin", "admin")
 
@@ -1860,8 +1861,9 @@ def test_reliability_protocol_heartbeat_and_worker_phase_audit(tmp_path,monkeypa
         identity=enroll_node(client)
         with client.websocket_connect("/compute/ws") as ws:
             ws.send_json({"type":"auth","protocol":1,"prefetch_protocol":1,
-                          "reliability_protocol":1,**identity})
-            assert ws.receive_json()["reliability_protocol"]==1
+                          "reliability_protocol":1,"prepared_protocol":1,**identity})
+            auth=ws.receive_json()
+            assert auth["reliability_protocol"]==1 and auth["prepared_protocol"]==1
             ws.send_json({"type":"telemetry","hardware":{},
                           "models":{"active":mid,"ready":True,
                                     "ram_admission":{mid:{"state":"warm","evictions":0,
@@ -1889,6 +1891,7 @@ def test_reliability_protocol_heartbeat_and_worker_phase_audit(tmp_path,monkeypa
                 assert response.content.endswith(frame+b"data: [DONE]\n\n")
             audit=client.get("/admin/api/compute/inference-attempts",auth=ADMIN).json()["attempts"][0]
             assert audit["outcome"]=="succeeded"
+            assert response.headers["X-Request-ID"]==audit["request_id"]
             assert audit["phases"]["load_ms"]==90
             assert audit["phases"]["backend_ms"]==20
             assert audit["phases"]["prompt_ms"]==12
@@ -1896,3 +1899,142 @@ def test_reliability_protocol_heartbeat_and_worker_phase_audit(tmp_path,monkeypa
             assert "raw" not in audit["phases"]
             assert audit["first_output_ms"]>=100
             assert not cp._node_reserved(identity["node_id"])
+
+
+def test_prepared_relocation_reserves_only_warm_idle_with_measured_gain(monkeypatch):
+    import asyncio
+    import time
+    import compute_plane as cp
+    for name in ("_reservations","_prefetch_reservations","_parallel_reservations","_parallel_pending",
+                 "_queue_waiters","_started_reservations","_lease_predictions"):
+        monkeypatch.setattr(cp,name,{})
+    a=cp.NodeConnection(ws=None,node_id="a",runtime_capable=True,prefetch_capable=True,
+                        prepared_capable=True,resident_models=frozenset({"m"}))
+    b=cp.NodeConnection(ws=None,node_id="b",runtime_capable=True,
+                        resident_models=frozenset({"m"}))
+    monkeypatch.setattr(cp,"_connections",{"a":a,"b":b})
+    monkeypatch.setattr(cp,"_record",lambda n:{"revoked":False,"allow_private":True})
+    monkeypatch.setattr(cp.core,"provider_cooldown_remaining",lambda *a,**kw:0)
+    monkeypatch.setattr(cp.core,"provider_preflight_skip_reason",lambda *a,**kw:None)
+    def endpoint(n):
+        return {"node_id":n,"model":"m","compute_metrics":{"benchmark":{
+                 "prompt_tps":20,"generation_tps":10,"load_seconds":3}}}
+    async def run():
+        payload={"max_tokens":20}
+        _,active,*_=await cp._reserve_pool([endpoint("a")],timeout=300,inference=True,payload=payload)
+        cp._started_reservations[active]=(a,"m")
+        cp._lease_predictions[active].update(started=time.monotonic(),estimate=100.)
+        _,pending,_,pre,deadline=await cp._reserve_pool([endpoint("a")],timeout=300,inference=True,payload=payload)
+        assert pre
+        cp._queue_waiters["older"]=(frozenset({"b"}),deadline,time.monotonic()-200)
+        assert cp._reserve_relocation([endpoint("b")],"a",a,pending,payload,deadline,"private") is None
+        cp._queue_waiters.clear()
+        monkeypatch.setattr(cp,"_record",lambda n:{"revoked":False,"allow_private":False})
+        assert cp._reserve_relocation([endpoint("b")],"a",a,pending,payload,deadline,"private") is None
+        monkeypatch.setattr(cp,"_record",lambda n:{"revoked":False,"allow_private":True})
+        move=cp._reserve_relocation([endpoint("b")],"a",a,pending,payload,deadline,"private")
+        assert move and move[0]["node_id"]=="b" and move[-1]==deadline
+        assert cp._prefetch_reservations["a"]==pending and cp._reservations["b"]==move[1]
+        assert cp._reserve_relocation([endpoint("b")],"a",a,pending,payload,deadline,"private") is None
+        cp._release("b",move[1])
+        cp._release("a",pending)
+        cp._release("a",active)
+        assert not cp._lease_predictions
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("handoff",["retracted","denied","started","lost","timeout","cancelled"])
+def test_forward_prepared_handoff_and_request_id(monkeypatch,handoff):
+    """Use actual reservations, forward_http and WSS message queues."""
+    import asyncio
+    import time
+    import compute_plane as cp
+    for name in ("_reservations","_prefetch_reservations","_parallel_reservations","_parallel_pending",
+                 "_queue_waiters","_started_reservations","_lease_predictions"):
+        monkeypatch.setattr(cp,name,{})
+    monkeypatch.setattr(cp,"_write_inference_audit",lambda *a,**kw:None)
+    monkeypatch.setattr(cp,"_record",lambda n:{"revoked":False,"allow_private":True})
+    monkeypatch.setattr(cp,"_model_policy",lambda:{"revision":1,"models":[]})
+    monkeypatch.setattr(cp.core,"provider_cooldown_remaining",lambda *a,**kw:0)
+    monkeypatch.setattr(cp.core,"provider_preflight_skip_reason",lambda *a,**kw:None)
+    model="qwen35-0.8b-q4"
+    a=cp.NodeConnection(ws=None,node_id="a",runtime_capable=True,prefetch_capable=True,
+                        reliability_capable=True,prepared_capable=True,resident_models=frozenset({model}))
+    b=cp.NodeConnection(ws=None,node_id="b",runtime_capable=True,prefetch_capable=True,
+                        reliability_capable=True,prepared_capable=True,resident_models=frozenset({model}))
+    monkeypatch.setattr(cp,"_connections",{"a":a,"b":b})
+    def ep(n):
+        return {"node_id":n,"model":model,"compute_metrics":{"benchmark":{
+                 "prompt_tps":20,"generation_tps":10,"load_seconds":3}}}
+    async def run():
+        payload={"messages":[{"role":"user","content":"test"}],"max_tokens":20}
+        _,active,*_=await cp._reserve_pool([ep("a")],timeout=300,inference=True,payload=payload)
+        _,other,*_=await cp._reserve_pool([ep("b")],timeout=300,inference=True,payload=payload)
+        cp._started_reservations[active]=(a,model)
+        cp._lease_predictions[active].update(started=time.monotonic(),estimate=100.)
+        events=[]
+        async def send_a(msg):
+            events.append(("a",msg["type"],msg["id"]))
+            q=a.pending[msg["id"]]
+            if msg["type"]=="run":
+                assert msg["queue_wait_ms"]>0
+                await q.put({"type":"accepted","queued":True})
+                cp._release("b",other)
+            elif msg["type"]=="retract":
+                if handoff=="retracted":
+                    await q.put({"type":"retracted"})
+                elif handoff in ("denied","started"):
+                    for kind in (("retract_denied","started") if handoff=="denied"
+                                 else ("started","retract_denied")):
+                        await q.put({"type":kind})
+                    await q.put({"type":"chunk","body":base64.b64encode(b'{"choices":[{"message":{"content":"OK"}}]}').decode()})
+                    await q.put({"type":"end","status":200})
+                elif handoff=="lost":
+                    a.closed=True
+                    await q.put(cp._TRANSPORT_LOST)
+                elif handoff=="cancelled":
+                    asyncio.current_task().cancel()
+                    await asyncio.sleep(0)
+                # timeout intentionally withholds the ACK.
+            elif msg["type"]=="cancel":
+                await q.put({"type":"cancelled"})
+            else:
+                raise AssertionError(msg)
+        async def send_b(msg):
+            events.append(("b",msg["type"],msg["id"]))
+            assert msg["type"]=="run"
+            q=b.pending[msg["id"]]
+            await q.put({"type":"accepted","queued":False})
+            await q.put({"type":"started"})
+            await q.put({"type":"chunk","body":base64.b64encode(b'{"choices":[{"message":{"content":"OK"}}]}').decode()})
+            await q.put({"type":"end","status":200})
+        a.send=send_a
+        b.send=send_b
+        selected=[]
+        async def call():
+            return await cp.forward_http(ep("a"),payload,request_id="f"*32,candidates=[ep("a"),ep("b")],
+                                         queue_timeout=300,on_selected=lambda e:selected.append(e["node_id"]))
+        if handoff in ("lost","timeout"):
+            with pytest.raises(cp.ComputeInferenceError) as err:
+                await call()
+            assert err.value.reason==("transport_lost" if handoff=="lost" else "prepared_retract_timeout")
+        elif handoff=="cancelled":
+            task=asyncio.create_task(call())
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            result=await call()
+            assert result.status_code==200 and result.headers["X-Request-ID"]=="f"*32
+        if handoff=="retracted":
+            assert [(n,k) for n,k,_ in events]==[("a","run"),("a","retract"),("b","run")]
+            assert events[0][2]==events[1][2] and events[2][2]!=events[0][2]
+            assert selected==["a","b"]
+        else:
+            assert all(n=="a" for n,k,_ in events)
+            assert [k for n,k,_ in events].count("run")==1
+            assert selected==["a"]
+        assert cp._reservations=={"a":active} and not cp._prefetch_reservations
+        cp._release("a",active)
+        assert not cp._lease_predictions
+        assert not a.pending and not b.pending
+    asyncio.run(run())

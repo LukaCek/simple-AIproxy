@@ -896,7 +896,8 @@ async def chat_completions(
                              provider_name, provider_model, exc.status_code, started_at, None,
                              ended_at, first_ms, total_ms, prompt_text, None, error_msg,
                              request_id=request_id)
-            raise HTTPException(exc.status_code, error_msg) from exc
+            raise HTTPException(exc.status_code, error_msg,
+                                headers={"X-Request-ID":request_id,"X-Compute-Error":exc.reason}) from exc
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
             if compute_returned:
                 raise HTTPException(502, "Compute result processing failed; not retried") from exc
@@ -956,6 +957,8 @@ async def chat_completions(
         request_id=request_id,
     )
     if queue_failed:
+        last_queue_error.headers={**(last_queue_error.headers or {}),"X-Request-ID":request_id,
+                                  "X-Compute-Error":last_queue_error.reason}
         raise last_queue_error
     raise HTTPException(
         status_code=status.HTTP_502_BAD_GATEWAY,

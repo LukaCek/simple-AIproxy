@@ -272,7 +272,9 @@ def cpu_count():
 
 def hardware():
     disk = shutil.disk_usage(MODELS)
+    installation = os.getenv("WORKER_INSTALLATION_MODE", "unknown")
     return {
+        "installation_mode": installation if installation in ("compose", "managed_linux") else "unknown",
         "arch": platform.machine(), "os": platform.system(),
         "cpus": cpu_count(), "memory_limit_bytes": memory_limit(),
         "memory_available_bytes": memory_available(),

@@ -1096,6 +1096,8 @@ def _public_node(row: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(models, dict):
         models = {}
     hardware = dict(hardware)
+    if hardware.get("installation_mode") not in ("compose", "managed_linux"):
+        hardware["installation_mode"] = "unknown"
     for key in ("cpus", "memory_limit_bytes", "memory_available_bytes", "disk_free_bytes", "disk_total_bytes"):
         hardware[key] = _nonnegative_int(hardware.get(key))
     models = dict(models)
@@ -2453,6 +2455,7 @@ async def generate_worker_setup(request: Request) -> JSONResponse:
         raise HTTPException(400, str(exc)) from exc
     # This development-only switch is set exclusively by the isolated
     # localhost home-test Compose stack; never supplied by the browser.
+    settings["installation"] = method
     settings["local_test"] = os.environ.get("AIPROXY_COMPUTE_HOME_TEST") == "1"
     enrollment = await create_enrollment()
     with _db() as db:

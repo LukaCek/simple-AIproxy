@@ -20,6 +20,7 @@ services:
       # successful first connection (identity persists in worker-data volume).
       WORKER_ENROLLMENT_TOKEN: REPLACE_WITH_ONE_TIME_ENROLLMENT_TOKEN
       WORKER_NAME: my-compute-worker
+      WORKER_INSTALLATION_MODE: compose
       WORKER_THREADS: "4"
       WORKER_MAX_LOADED_MODELS: "${WORKER_MAX_LOADED_MODELS:-auto}"
       WORKER_MAX_LOADED_MODELS_PINNED: "${WORKER_MAX_LOADED_MODELS_PINNED:-false}"

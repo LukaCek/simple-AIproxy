@@ -22,6 +22,7 @@ def test_generated_compose_is_valid_and_has_no_inline_secret():
     assert service["memswap_limit"] == "4g"
     assert service["oom_score_adj"] == 500
     assert service["environment"]["WORKER_NAME"] == "pi-worker"
+    assert service["environment"]["WORKER_INSTALLATION_MODE"] == "managed_linux"
     assert "PRIVATE_TOKEN" not in compose
     assert "WORKER_ENROLLMENT_TOKEN" in compose
     assert "WORKER_ENROLLMENT_TOKEN=PRIVATE_TOKEN" in env_text(config, "PRIVATE_TOKEN" * 4)
@@ -33,6 +34,7 @@ def test_generated_compose_is_valid_and_has_no_inline_secret():
     {"proxy_url": "http://example.com"},
     {"proxy_url": "https://user:secret@example.com"},
     {"proxy_url": "https://example.com/foo"},
+    {"proxy_url": "https://$HOST.example.com"},
     {"proxy_url": "https://example.com/\n"},
     {"memory_gb": 0}, {"disk_gb": -2},
     {"cpus": True}, {"cpus": float("nan")}, {"threads": 100},
@@ -90,6 +92,7 @@ def test_standalone_compose_contains_validated_limits_and_single_use_secret():
     service = yaml.safe_load(standalone)["services"]["compute-worker"]
     assert service["environment"]["SIMPLEAI_PROXY_URL"] == VALID["proxy_url"]
     assert service["environment"]["WORKER_ENROLLMENT_TOKEN"] == token
+    assert service["environment"]["WORKER_INSTALLATION_MODE"] == "compose"
     assert service["environment"]["WORKER_THREADS"] == "2"
     assert service["environment"]["WORKER_DISK_LIMIT_GB"] == "8"
     assert service["mem_limit"] == service["memswap_limit"] == "4g"
@@ -1015,3 +1018,15 @@ def test_installer_does_not_force_recreate_on_enrollment_or_retry():
     assert "docker compose start compute-worker" in script
     assert "--force-recreate" not in script
     assert "os.rename(temporary, target)" in script
+
+
+def test_image_healthcheck_reports_fresh_local_snapshot_only(tmp_path):
+    from worker.healthcheck import healthy
+    from compute_worker_snapshot import STATUS_FILE, write_snapshot
+    assert not healthy(tmp_path, now=1000)
+    write_snapshot(tmp_path / STATUS_FILE, {"schema": 1, "updated_at": 950, "connected": False})
+    assert healthy(tmp_path, now=1000)
+    assert not healthy(tmp_path, now=1100)
+    assert not healthy(tmp_path, now=900)
+    write_snapshot(tmp_path / STATUS_FILE, {"schema": 1, "updated_at": True})
+    assert not healthy(tmp_path, now=1000)

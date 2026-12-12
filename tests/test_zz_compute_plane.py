@@ -1938,3 +1938,67 @@ def test_prepared_relocation_reserves_only_warm_idle_with_measured_gain(monkeypa
         cp._release("a",active)
         assert not cp._lease_predictions
     asyncio.run(run())
+
+
+def test_forward_prepared_handoff_and_request_id(monkeypatch):
+    """Use actual reservations, forward_http and WSS message queues."""
+    import asyncio
+    import time
+    import compute_plane as cp
+    for name in ("_reservations","_prefetch_reservations","_parallel_reservations","_parallel_pending",
+                 "_queue_waiters","_started_reservations","_lease_predictions"):
+        monkeypatch.setattr(cp,name,{})
+    monkeypatch.setattr(cp,"_write_inference_audit",lambda *a,**kw:None)
+    monkeypatch.setattr(cp,"_record",lambda n:{"revoked":False,"allow_private":True})
+    monkeypatch.setattr(cp,"_model_policy",lambda:{"revision":1,"models":[]})
+    monkeypatch.setattr(cp.core,"provider_cooldown_remaining",lambda *a,**kw:0)
+    monkeypatch.setattr(cp.core,"provider_preflight_skip_reason",lambda *a,**kw:None)
+    model="qwen35-0.8b-q4"
+    a=cp.NodeConnection(ws=None,node_id="a",runtime_capable=True,prefetch_capable=True,
+                        reliability_capable=True,prepared_capable=True,resident_models=frozenset({model}))
+    b=cp.NodeConnection(ws=None,node_id="b",runtime_capable=True,prefetch_capable=True,
+                        reliability_capable=True,prepared_capable=True,resident_models=frozenset({model}))
+    monkeypatch.setattr(cp,"_connections",{"a":a,"b":b})
+    def ep(n):
+        return {"node_id":n,"model":model,"compute_metrics":{"benchmark":{
+                 "prompt_tps":20,"generation_tps":10,"load_seconds":3}}}
+    async def run():
+        payload={"messages":[{"role":"user","content":"test"}],"max_tokens":20}
+        _,active,*_=await cp._reserve_pool([ep("a")],timeout=300,inference=True,payload=payload)
+        _,other,*_=await cp._reserve_pool([ep("b")],timeout=300,inference=True,payload=payload)
+        cp._started_reservations[active]=(a,model)
+        cp._lease_predictions[active].update(started=time.monotonic(),estimate=100.)
+        events=[]
+        async def send_a(msg):
+            events.append(("a",msg["type"],msg["id"]))
+            q=a.pending[msg["id"]]
+            if msg["type"]=="run":
+                assert msg["queue_wait_ms"]>0
+                await q.put({"type":"accepted","queued":True})
+                cp._release("b",other)
+            elif msg["type"]=="retract":
+                await q.put({"type":"retracted"})
+            else:
+                raise AssertionError(msg)
+        async def send_b(msg):
+            events.append(("b",msg["type"],msg["id"]))
+            assert msg["type"]=="run"
+            q=b.pending[msg["id"]]
+            await q.put({"type":"accepted","queued":False})
+            await q.put({"type":"started"})
+            await q.put({"type":"chunk","body":base64.b64encode(b'{"choices":[{"message":{"content":"OK"}}]}').decode()})
+            await q.put({"type":"end","status":200})
+        a.send=send_a
+        b.send=send_b
+        selected=[]
+        result=await cp.forward_http(ep("a"),payload,request_id="f"*32,candidates=[ep("a"),ep("b")],
+                                     queue_timeout=300,on_selected=lambda e:selected.append(e["node_id"]))
+        assert result.status_code==200 and result.headers["X-Request-ID"]=="f"*32
+        assert [(n,k) for n,k,_ in events]==[("a","run"),("a","retract"),("b","run")]
+        assert events[0][2]==events[1][2] and events[2][2]!=events[0][2]
+        assert selected==["a","b"]
+        assert cp._reservations=={"a":active} and not cp._prefetch_reservations
+        cp._release("a",active)
+        assert not cp._lease_predictions
+        assert not a.pending and not b.pending
+    asyncio.run(run())

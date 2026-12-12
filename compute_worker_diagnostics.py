@@ -31,6 +31,9 @@ CODES = frozenset((
     "protocol_rejected", "server_overloaded",
     "backend_unsupported", "backend_load_failed",
     "backend_out_of_memory", "backend_chat_template_error",
+    "invalid_inference","policy_rejected","runtime_not_ready","prefetch_expired",
+    "backend_transport_error","backend_timeout","backend_http_client_error","backend_http_server_error",
+    "backend_internal_error","prepare_failed","worker_internal_error",
 ))
 METRICS = frozenset(("ram_limit_mib", "ram_available_mib", "disk_limit_mib",
                      "disk_used_mib", "model_size_mib"))
@@ -92,6 +95,20 @@ def error_code(reason: object) -> str:
         return "disk_full"
     if "disk limit" in s or "disk quota" in s or "storage quota" in s:
         return "disk_limit"
+    if "prefetch deadline expired" in s:
+        return "prefetch_expired"
+    if "model disabled" in s or "model not approved" in s or "model not enabled" in s:
+        return "policy_rejected"
+    if "runtime is no longer ready" in s or "runtime no longer ready" in s or "runtime disappeared" in s:
+        return "runtime_not_ready"
+    match=re.match(r"llama\.cpp http ([1-5][0-9]{2})(?:\b|:)",s)
+    if match:
+        status=int(match.group(1))
+        if status>=500:
+            return "backend_http_server_error"
+        if status>=400:
+            return "backend_http_client_error"
+        return "llama_http_error"
     if "403" in s or "forbidden" in s:
         return "download_forbidden"
     if "404" in s or "not found" in s:

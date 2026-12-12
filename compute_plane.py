@@ -250,7 +250,11 @@ def _warm_now(conn, endpoint, now):
 _RESOURCE_FAILURES=frozenset({"ram_available","ram_limit","backend_out_of_memory"})
 _WORKER_FAILURES=_RESOURCE_FAILURES|frozenset({"llama_crashed","llama_not_ready","backend_load_failed",
     "backend_unsupported","backend_chat_template_error","llama_http_error","worker_busy",
-    "disk_limit","disk_full","checksum_mismatch","download_failed","timeout","unknown_error"})
+    "disk_limit","disk_full","checksum_mismatch","download_failed","timeout","unknown_error",
+    "invalid_inference","policy_rejected","runtime_not_ready","prefetch_expired",
+    "backend_transport_error","backend_timeout","backend_http_client_error","backend_http_server_error",
+    "backend_internal_error","prepare_failed","worker_internal_error","transport_error",
+    "download_forbidden","download_not_found"})
 
 
 def _safe_ram_admission(raw):
@@ -447,28 +451,41 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_pr
                 preferred_prefetch=None
                 # A warm prefetch may beat a cold idle worker by a wide margin.
                 # Only reorder this request's choices (never bypass FIFO).
-                if inference and payload is not None and allow_prefetch and now-enqueued_at<5:
+                if inference and payload is not None and allow_prefetch:
                     idle=[(e,c) for e,c in online if e["node_id"] not in earlier
-                          and not _node_reserved(e["node_id"])]
+                          and not _node_reserved(e["node_id"]) and not _worker_blocked(c,e,now)
+                          and not (c.maintenance_busy and now-c.last_telemetry_at<=30)]
                     if idle and all(not _warm_now(c,e,now) for e,c in idle):
                         costs=[cost(e,c,now) for e,c in idle]
                         if all(v is not None for v in costs):
+                            warm_choices=[]
                             for e,c in online:
                                 node=e["node_id"]
                                 rem=_lease_remaining(node,c,now)
                                 seconds=cost(e,c,now)
                                 started=_started_reservations.get(_reservations.get(node))
                                 if (node not in earlier and c.prefetch_capable and _warm_now(c,e,now)
+                                        and not _worker_blocked(c,e,now)
                                         and rem is not None and seconds is not None and started
                                         and started[0] is c
                                         and (started[1]==e["model"] or c.runtime_capable)
                                         and rem+2<deadline-now and rem+seconds+5<min(costs)*.8):
-                                    preferred_prefetch=node
-                                    phases=("preferred_prefetch","idle","parallel","prefetch")
-                                    break
+                                    warm_choices.append((rem+seconds,node))
+                            if warm_choices:
+                                preferred_prefetch=min(warm_choices)[1]
+                                phases=("preferred_prefetch","idle","parallel","prefetch")
                 for phase in phases:
                     prefetch = phase in ("prefetch","preferred_prefetch")
-                    for e,conn in online:
+                    ranked=online
+                    if prefetch and inference and payload is not None:
+                        def pending_rank(entry):
+                            e,c=entry
+                            rem=_lease_remaining(e["node_id"],c,now)
+                            seconds=cost(e,c,now)
+                            return (rem+seconds if rem is not None and seconds is not None else float("inf"),
+                                    not _warm_now(c,e,now))
+                        ranked=sorted(online,key=pending_rank)
+                    for e,conn in ranked:
                         node=e["node_id"]
                         if node in earlier or (phase=="preferred_prefetch" and node!=preferred_prefetch):
                             continue
@@ -670,12 +687,14 @@ def queue_status():
                 "prefetch_reserved":len(_prefetch_reservations)+len(_parallel_pending),
                 "oldest_wait_seconds":round(max((now-t for _,_,t in _queue_waiters.values()),default=0),2),
                 "prefetch_capable_workers":sum(c.prefetch_capable and not c.closed for c in list(_connections.values())),
+                "prepared_capable_workers":sum(getattr(c,"prepared_capable",False) and not c.closed for c in list(_connections.values())),
                 "counts":dict(_queue_counts),
                 "concurrency_mode":concurrency_mode(),
                 "admission_mode":admission_mode(),
                 "nodes":[{"node_id":node,"reserved":int(node in _reservations)+len(_parallel_reservations.get(node,{})),
                           "prefetch_reserved":int(node in _prefetch_reservations or node in _parallel_pending),
                           "prefetch_capable":conn.prefetch_capable,
+                          "prepared_capable":getattr(conn,"prepared_capable",False),
                           "concurrent_slots":_effective_parallel_slots(conn,time.monotonic())}
                          for node,conn in list(_connections.items())[:250] if not conn.closed]}
 
@@ -1478,7 +1497,7 @@ async def _stream(node_id: str, model: str, payload: dict[str, Any], *,
     token,conn,prefetched,deadline = reservation
     if conn.closed or _connections.get(node_id) is not conn:
         raise ComputeQueueError("connection_changed")
-    if prefetched and time.monotonic()>=deadline:
+    if (prefetched or attempt.phases.get("relocation_count")) and time.monotonic()>=deadline:
         raise ComputeQueueError("wait_timeout")
     request_id = attempt.id
     queue: asyncio.Queue = asyncio.Queue(maxsize=64)
@@ -1624,7 +1643,7 @@ async def _stream(node_id: str, model: str, payload: dict[str, Any], *,
                     code="unknown_error"
                 _worker_failure(conn,model,code,time.monotonic())
                 reason="worker_error" if code=="unknown_error" else "worker_"+code
-                raise ComputeInferenceError("failed",reason)
+                raise ComputeInferenceError("failed",reason,504 if code=="prefetch_expired" else 502)
     except (asyncio.CancelledError, GeneratorExit, ComputeInferenceError, _PreparedRetracted):
         raise
     except Exception as exc:
@@ -2284,8 +2303,13 @@ async def forward_http(endpoint,payload,**kwargs):
     disconnect monitoring after the header boundary, not the queue watcher.
     No extra inference, queue or retry is introduced.
     """
+    request_id=kwargs.get("request_id")
+    valid_id=isinstance(request_id,str) and re.fullmatch(r"[a-f0-9]{32}",request_id)
     if not payload.get("stream"):
-        return await forward(endpoint,payload,**kwargs)
+        output=await forward(endpoint,payload,**kwargs)
+        if valid_id:
+            output.headers["X-Request-ID"]=request_id
+        return output
     original_disconnect=kwargs.get("disconnected")
     committed=False
     async def disconnected():
@@ -2293,11 +2317,15 @@ async def forward_http(endpoint,payload,**kwargs):
     kwargs["disconnected"]=disconnected
     task=asyncio.create_task(forward(endpoint,payload,**kwargs))
     response=_HeartbeatComputeResponse(task)
+    if valid_id:
+        response.headers["X-Request-ID"]=request_id
     try:
         done,_=await asyncio.wait({task},timeout=_HEARTBEAT_SECONDS)
         if done:
             prepared=task.result()  # Immediate failure retains HTTP status.
             if not isinstance(prepared,StreamingResponse):
+                if valid_id:
+                    prepared.headers["X-Request-ID"]=request_id
                 return prepared
         committed=True
         return response

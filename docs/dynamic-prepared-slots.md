@@ -19,3 +19,23 @@ Unknown estimates do not authorize movement. Never move started work.
 The original warm-only cross-model prefetch requirement remains. New peers
 avoid prefetch when remaining active lease duration is unknown or beyond
 the queue deadline. All RAM/CPU admission and policy checks remain.
+
+
+## Diagnostics and residency
+Compute HTTP success responses (including heartbeats) and immediate inference
+errors expose X-Request-ID; immediate failures also carry X-Compute-Error.
+Audit rows distinguish retracted attempts from actual inference and retain a
+shared logical ID, prepared wait, and relocation count. Worker rejection and
+backend HTTP/transport/timeouts now emit fixed safe categories, without raw
+backend response bodies. Unknown underlying causes remain unknown; categories
+are not proof of nonexecution. Pre-dispatch queue rejections retain normal
+HTTP semantics. Stream errors continue to use explicit SSE errors and never
+a fabricated DONE.
+
+The scheduler ranks eligible prefetches by estimated remaining+service
+duration, prefers a warm pending slot over substantially more expensive cold
+idle loading when measured, and respects cooldown and maintenance. Runtime
+eviction considers decaying demand across unload/reload, not just hits since
+last load. No RAM admission formula, reservation ledger, protected runtime
+or CPU limit is relaxed. Demand is bounded to 128 model records per worker;
+it is an in-memory heuristic, including maintenance use.

@@ -235,6 +235,7 @@ def _public_worker(node: dict) -> dict:
                    "max_loaded_models": models.get("max_loaded_models",1),
                    "runtime_counts": models.get("runtime_counts",{}),
                    "ram_admission": models.get("ram_admission",{}),
+                   "memory_accounting": models.get("memory_accounting",{}),
                    "failure_cooldowns": models.get("failure_cooldowns",{}),
                    "ram_cooldown_seconds": models.get("ram_cooldown_seconds",0),
                    "running_tasks": models.get("running_tasks",0),

@@ -266,7 +266,19 @@ def _safe_ram_admission(raw):
                 and 0<=cost<=14_400_000 and type(required) is int and 0<required<=2**50):
             result[mid]={"state":row["state"],"evictions":evictions,
                          "eviction_cost_ms":cost,"required_bytes":required}
+            estimate=row.get("load_estimate_ms")
+            if type(estimate) is int and 0<=estimate<=3_600_000:
+                result[mid]["load_estimate_ms"]=estimate
     return result
+
+
+def _safe_memory_accounting(raw):
+    if not isinstance(raw,dict):
+        return {}
+    return {k:raw[k] for k in ("limit_bytes","host_available_bytes","cgroup_used_bytes",
+                              "clean_file_cache_bytes","effective_available_bytes","reserved_bytes",
+                              "resident_file_bytes","safety_margin_bytes")
+            if type(raw.get(k)) is int and 0<=raw[k]<=2**50}
 
 
 def _ram_plan(conn,model,now):
@@ -280,6 +292,9 @@ def _worker_failure(conn,model,code,now):
     # to replay. It affects subsequent scheduling decisions only.
     if conn.closed or _connections.get(conn.node_id) is not conn or model not in CATALOG:
         return
+    for mid,entry in list(conn.model_failures.items()):
+        if mid not in CATALOG or now-entry[2]>=300:
+            conn.model_failures.pop(mid,None)
     old=conn.model_failures.get(model)
     count=min(6,old[1]+1) if old and now-old[2]<300 else 1
     base=5 if code in _RESOURCE_FAILURES else 2
@@ -376,7 +391,12 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_pr
                 service_estimate(e,payload,warm=warm,tokens=tokens))
                 for warm in (False,True)}
     def cost(e,c,now):
-        return profiles[e["node_id"]][_warm_now(c,e,now)][1]
+        warm=_warm_now(c,e,now)
+        estimates=profiles[e["node_id"]]
+        measured=_ram_plan(c,e.get("model"),now).get("load_estimate_ms")
+        if not warm and measured is not None and estimates[True][1] is not None:
+            return estimates[True][1]+measured/1000
+        return estimates[warm][1]
     with _reservation_lock:
         if len(_queue_waiters) >= _MAX_QUEUE:
             _queue_counts["full"] += 1
@@ -418,9 +438,10 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_pr
                         plan=_ram_plan(c,e.get("model"),now)
                         # Prefer an already resident model, then avoid
                         # evictions if there is another compatible replica.
-                        return (not _warm_now(c,e,now),plan.get("evictions",0),
+                        return (not _warm_now(c,e,now),
                                 (seconds+plan.get("eviction_cost_ms",0)/1000
-                                 if seconds is not None else float("inf")))
+                                 if seconds is not None else float("inf")),
+                                plan.get("evictions",0))
                     online.sort(key=rank)
                 phases=("idle","parallel","prefetch") if allow_prefetch else ("idle","parallel")
                 preferred_prefetch=None
@@ -1000,6 +1021,7 @@ def _public_node(row: dict[str, Any]) -> dict[str, Any]:
     now=time.monotonic()
     models["ram_admission"]=(conn.ram_admission if conn and conn.reliability_capable
                              and now-conn.last_telemetry_at<=30 else {})
+    models["memory_accounting"]=_safe_memory_accounting(models.get("memory_accounting"))
     models["failure_cooldowns"]={mid:{"remaining_seconds":round(v[0]-now,2),"code":v[3],"failures":v[1]}
                                  for mid,v in conn.model_failures.items() if v[0]>now} if conn else {}
     models["ram_cooldown_seconds"]=round(max(0.,conn.ram_cooldown_until-now),2) if conn else 0.
@@ -1249,7 +1271,7 @@ def _safe_phase_metrics(raw,*,worker=False):
         if key.endswith("_tokens"):
             if type(v) is int and 0<=v<=10_000_000:
                 result[key]=v
-        elif type(v) in (int,float) and math.isfinite(v) and 0<=v<=86_400_000:
+        elif type(v) in (int,float) and 0<=v<=86_400_000 and math.isfinite(v):
             result[key]=round(v,3)
     return result
 
@@ -1383,6 +1405,7 @@ async def _stream(node_id: str, model: str, payload: dict[str, Any], *,
     conn.pending[request_id] = queue
     terminal = False
     accepted = started = False
+    phase_messages=0
     try:
         # From the moment send is attempted, absence of acknowledgement does
         # not prove non-execution. Do not retry on another endpoint.
@@ -1423,6 +1446,9 @@ async def _stream(node_id: str, model: str, payload: dict[str, Any], *,
                 raise ComputeInferenceError("uncertain", "transport_lost")
             kind=item.get("type")
             if kind=="phase" and conn.reliability_capable:
+                phase_messages+=1
+                if phase_messages>3 or (conn.prefetch_capable and not started):
+                    raise ComputeInferenceError("uncertain","invalid_phase_report")
                 attempt.phases.update(_safe_phase_metrics(item.get("metrics"),worker=True))
                 continue
             if kind=="accepted" and conn.prefetch_capable:
@@ -2061,7 +2087,9 @@ class _HeartbeatComputeResponse(StreamingResponse):
                     pass
             if self.inner is not None:
                 try:
-                    await self.inner.body_iterator.aclose()
+                    close=getattr(getattr(self.inner,"body_iterator",None),"aclose",None)
+                    if close is not None:
+                        await close()
                 finally:
                     cleanup=getattr(self.inner,"_prepared_cleanup",None)
                     if cleanup is not None:
@@ -2099,7 +2127,9 @@ async def forward_http(endpoint,payload,**kwargs):
     try:
         done,_=await asyncio.wait({task},timeout=_HEARTBEAT_SECONDS)
         if done:
-            task.result()  # Pre-header failure retains its actual HTTP status.
+            prepared=task.result()  # Immediate failure retains HTTP status.
+            if not isinstance(prepared,StreamingResponse):
+                return prepared
         committed=True
         return response
     except BaseException:
@@ -2974,7 +3004,10 @@ async def _smart_preload_once():
                           and not state.get("running_tasks")
                           and not _node_reserved(other_id)
                           for m in warm}
+            ram_plan=_ram_plan(conn,mid,now)
             if (not conn.smart_preload_capable or models.get("busy")
+                    or _worker_blocked(conn,{"model":mid},now)
+                    or (ram_plan and ram_plan.get("state")!="cold")
                     or not estimate or estimate > work_seconds / 2
                     or not set(residents).issubset(spare_warm)
                     or models.get("running_tasks") or models["max_loaded_models"] <= 1

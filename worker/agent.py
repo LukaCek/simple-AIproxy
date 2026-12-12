@@ -171,8 +171,9 @@ def _reclaimable_file_cache(stat_path: str, key: str) -> int:
         return 0
 
 
-def memory_available():
-    host = memory_limit()
+def memory_details():
+    limit=memory_limit()
+    host = limit
     try:
         for line in Path("/proc/meminfo").read_text().splitlines():
             if line.startswith("MemAvailable:"):
@@ -198,8 +199,15 @@ def memory_available():
             continue
         inactive_file = _reclaimable_file_cache(stat_path, inactive_key)
         effective_used = max(0, used - min(used, inactive_file))
-        return max(0, min(host, memory_limit() - effective_used))
-    return max(0, min(host, memory_limit()))
+        return {"limit_bytes":limit,"host_available_bytes":host,
+                "cgroup_used_bytes":used,"clean_file_cache_bytes":min(used,inactive_file),
+                "effective_available_bytes":max(0,min(host,limit-effective_used))}
+    return {"limit_bytes":limit,"host_available_bytes":host,
+            "effective_available_bytes":max(0,min(host,limit))}
+
+
+def memory_available():
+    return memory_details()["effective_available_bytes"]
 
 
 def model_ram_requirement(model_bytes: int) -> int:
@@ -749,6 +757,13 @@ class Worker:
                 "network": self._network_status()}
         if self._reliability_negotiated:
             status["ram_admission"]=self._ram_admission()
+            details=memory_details()
+            if self._runtime is not None:
+                entries=list(self._runtime.entries.values())
+                details["reserved_bytes"]=sum(r.reserved_bytes for r in entries)
+                details["resident_file_bytes"]=sum(r.file_bytes for r in entries)
+                details["safety_margin_bytes"]=max(memory_safety_margin(),memory_limit()//10)
+            status["memory_accounting"]=details
             status["maintenance_busy"]=bool(self.lock.locked() and not self.tasks
                 and self._prefetch_active is None and not self._parallel_busy())
         if self._slots is not None:
@@ -1348,6 +1363,8 @@ class Worker:
     async def inference(self, ws, msg):
         cid, mid = msg["id"], msg.get("model")
         phases={}
+        preparation=None
+        backend_started=None
         try:
             if mid not in CATALOG:
                 raise RuntimeError("Model not approved")
@@ -1377,11 +1394,15 @@ class Worker:
                     if self._runtime is None:
                         await self.unload()
                     t=time.monotonic()
-                    await self.ensure_installed(mid)
-                    phases["storage_ms"]=(time.monotonic()-t)*1000
+                    try:
+                        await self.ensure_installed(mid)
+                    finally:
+                        phases["storage_ms"]=(time.monotonic()-t)*1000
                     t=time.monotonic()
-                    await self.load(mid)
-                    phases["load_ms"]=(time.monotonic()-t)*1000
+                    try:
+                        await self.load(mid)
+                    finally:
+                        phases["load_ms"]=(time.monotonic()-t)*1000
                     await self.telemetry(ws)
                 elif self._runtime is not None:
                     # Reuse updates recency and the compatibility active view.
@@ -1393,6 +1414,7 @@ class Worker:
                 self.last_used[mid] = time.time()
                 self._save_state()
                 self._activity("generating", mid, "inference")
+                backend_started=time.monotonic()
                 try:
                     await self._inference_stream(ws, cid, mid, payload)
                 except BaseException:
@@ -1405,6 +1427,10 @@ class Worker:
         except Exception as exc:
             self._diag("inference", "inference_failed", level="error", model=mid)
             code=error_code(exc)
+            if preparation is not None and "prepare_ms" not in phases:
+                phases["prepare_ms"]=(time.monotonic()-preparation)*1000
+            if backend_started is not None:
+                phases["backend_ms"]=(time.monotonic()-backend_started)*1000
             self._diag("inference", code, level="error", model=mid)
             if self._prefetch_enabled:
                 self._prefetch_terminal=True

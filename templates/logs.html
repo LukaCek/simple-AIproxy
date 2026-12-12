@@ -74,6 +74,11 @@
 
     <div class="overflow-y-auto p-6">
       <div id="modalMeta" class="grid gap-3 md:grid-cols-2 xl:grid-cols-4"></div>
+      <section id="modalComputePhases" class="hidden mt-5 rounded-2xl border border-slate-200 bg-white p-4">
+        <h4 class="text-sm font-semibold">Compute inference phases</h4>
+        <p id="modalPhaseNote" class="mt-1 text-xs text-slate-500"></p>
+        <div id="modalPhaseGrid" class="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-4"></div>
+      </section>
 
       <div class="mt-6 grid gap-4 lg:grid-cols-3">
         <section class="rounded-2xl border border-slate-200 bg-slate-50 p-4">
@@ -125,6 +130,45 @@
   }
 
   let previousLogFocus = null;
+  let phaseRequestSequence = 0;
+  async function loadComputePhases(log) {
+    const sequence=++phaseRequestSequence;
+    const section=document.getElementById('modalComputePhases');
+    const note=document.getElementById('modalPhaseNote');
+    const grid=document.getElementById('modalPhaseGrid');
+    section.classList.add('hidden');
+    grid.replaceChildren();
+    if (!String(log.provider_name||'').startsWith('compute-') ||
+        !/^[a-f0-9]{32}$/.test(log.request_id||'')) return;
+    section.classList.remove('hidden');
+    note.textContent='Loading measured phases…';
+    try {
+      const result=await fetch('/admin/api/compute/inference-attempts?limit=5&request_id='+encodeURIComponent(log.request_id),
+                              {cache:'no-store',signal:AbortSignal.timeout(4000)});
+      if (!result.ok) throw Error('unavailable');
+      const data=await result.json();
+      if (sequence!==phaseRequestSequence) return;
+      const attempt=data.attempts?.[0];
+      if (!attempt) { note.textContent='No dispatched compute attempt (or historical metrics unavailable).'; return; }
+      const p=attempt.phases||{};
+      const fmt=v=>typeof v==='number'&&Number.isFinite(v)?(v/1000).toFixed(2)+' s':'—';
+      const fields=[['Global queue',fmt(p.global_queue_ms)],
+                    ['Dispatch to acceptance',fmt(p.accept_ms)],
+                    ['Dispatch to start',fmt(p.worker_start_ms)],
+                    ['Storage / verification',fmt(p.storage_ms)],
+                    ['Model loading',fmt(p.load_ms)],
+                    ['Preparation total',fmt(p.prepare_ms)],
+                    ['Prompt processing',fmt(p.prompt_ms)],
+                    ['Generation',fmt(p.generation_ms)],
+                    ['Backend wall time',fmt(p.backend_ms)],
+                    ['First output after dispatch',fmt(attempt.first_output_ms)],
+                    ['Prompt tokens',p.prompt_tokens??'—'],['Completion tokens',p.completion_tokens??'—']];
+      note.textContent='Attempt '+attempt.outcome+' · '+attempt.reason+'. Phases can overlap or include other phases; unavailable measurements are not estimated.';
+      grid.innerHTML=fields.map(([label,value])=>metaCard(label,value)).join('');
+    } catch (error) {
+      if (sequence===phaseRequestSequence) note.textContent='Phase measurements unavailable.';
+    }
+  }
   function openLogModal(id) {
     const log = readLogPayload(id);
     if (!log) return;
@@ -159,6 +203,7 @@
     document.getElementById('modalOutput').textContent = valueOrDash(log.output);
     document.getElementById('modalError').textContent = valueOrDash(log.error);
     document.getElementById('modalRaw').textContent = JSON.stringify(log, null, 2);
+    loadComputePhases(log);
     document.getElementById('logModal').classList.remove('hidden');
     document.getElementById('logModal').classList.add('flex');
     document.getElementById('closeLogDetails').focus();
@@ -166,6 +211,7 @@
 
   function closeLogModal() {
     if (document.getElementById('logModal').classList.contains('hidden')) return;
+    ++phaseRequestSequence;
     document.getElementById('logModal').classList.add('hidden');
     document.getElementById('logModal').classList.remove('flex');
     previousLogFocus?.focus();

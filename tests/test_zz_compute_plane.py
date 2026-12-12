@@ -1846,3 +1846,53 @@ def test_inference_phase_audit_persists_only_allowlisted_metrics(tmp_path,monkey
         assert client.get(path).status_code==401
         result=client.get(path,auth=ADMIN).json()["attempts"]
         assert len(result)==1 and result[0]["phases"]=={"global_queue_ms":42,"load_ms":12}
+
+
+def test_reliability_protocol_heartbeat_and_worker_phase_audit(tmp_path,monkeypatch):
+    import time
+    import compute_plane as cp
+    monkeypatch.setattr(cp,"_HEARTBEAT_SECONDS",.03)
+    mid="qwen35-0.8b-q4"
+    body={"model":"local/"+mid,"stream":True,"aiproxy_visibility":"public",
+          "messages":[{"role":"user","content":"test"}]}
+    headers={"Authorization":"Bearer local-test-key"}
+    with fixture_client(tmp_path,monkeypatch) as client:
+        identity=enroll_node(client)
+        with client.websocket_connect("/compute/ws") as ws:
+            ws.send_json({"type":"auth","protocol":1,"prefetch_protocol":1,
+                          "reliability_protocol":1,**identity})
+            assert ws.receive_json()["reliability_protocol"]==1
+            ws.send_json({"type":"telemetry","hardware":{},
+                          "models":{"active":mid,"ready":True,
+                                    "ram_admission":{mid:{"state":"warm","evictions":0,
+                                                   "eviction_cost_ms":0,"required_bytes":1000000}}}})
+            for _ in range(100):
+                if cp.endpoints(body["model"]):
+                    break
+                time.sleep(.02)
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future=executor.submit(client.post,"/v1/chat/completions",json=body,headers=headers)
+                run=ws.receive_json()
+                ws.send_json({"type":"accepted","id":run["id"]})
+                ws.send_json({"type":"started","id":run["id"]})
+                time.sleep(.14)
+                ws.send_json({"type":"phase","id":run["id"],"metrics":{
+                              "prepare_ms":100,"load_ms":90,"storage_ms":8,"raw":"private"}})
+                frame=b'data: {"choices":[{"delta":{"content":"OK"}}],"timings":{"prompt_ms":12,"predicted_ms":8,"predicted_n":2}}\n\n'
+                ws.send_json({"type":"chunk","id":run["id"],"body":base64.b64encode(frame).decode()})
+                ws.send_json({"type":"chunk","id":run["id"],"body":base64.b64encode(b"data: [DONE]\n\n").decode()})
+                ws.send_json({"type":"phase","id":run["id"],"metrics":{"backend_ms":20}})
+                ws.send_json({"type":"end","id":run["id"],"status":200})
+                response=future.result(timeout=10)
+                assert response.status_code==200
+                assert response.content.count(cp._HEARTBEAT)>=2
+                assert response.content.endswith(frame+b"data: [DONE]\n\n")
+            audit=client.get("/admin/api/compute/inference-attempts",auth=ADMIN).json()["attempts"][0]
+            assert audit["outcome"]=="succeeded"
+            assert audit["phases"]["load_ms"]==90
+            assert audit["phases"]["backend_ms"]==20
+            assert audit["phases"]["prompt_ms"]==12
+            assert audit["phases"]["completion_tokens"]==2
+            assert "raw" not in audit["phases"]
+            assert audit["first_output_ms"]>=100
+            assert not cp._node_reserved(identity["node_id"])

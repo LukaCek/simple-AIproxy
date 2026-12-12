@@ -64,6 +64,7 @@ class RuntimeManager:
         self.safety_margin = safety_margin
         self.entries: dict[str, Runtime] = {}
         self.loads = self.hits = self.evictions = 0
+        self.load_estimates={}
 
     def get(self, mid, fingerprint=None):
         r = self.entries.get(mid)
@@ -143,9 +144,11 @@ class RuntimeManager:
             ledger=limit-sum(r.reserved_bytes for r in entries)
             return required+margin<=min(physical,ledger)
         def result(state):
+            measured=self.load_estimates.get(mid)
             return {"state":state,"evictions":len(victims),
                     "eviction_cost_ms":round(sum(min(3600.,max(0.,r.load_seconds)) for r in victims)*1000),
-                    "required_bytes":required}
+                    "required_bytes":required,
+                    **({"load_estimate_ms":round(measured*1000)} if measured is not None else {})}
         if required+margin>limit:
             return result("blocked")
         while not fits():
@@ -252,6 +255,11 @@ class RuntimeManager:
             runtime.last_used=time.monotonic()
             runtime.load_seconds=runtime.last_used-started
             self.loads+=1
+            previous=self.load_estimates.pop(mid,None)
+            measured=min(3600.,max(0.,runtime.load_seconds))
+            self.load_estimates[mid]=measured if previous is None else .7*measured+.3*previous
+            while len(self.load_estimates)>128:
+                self.load_estimates.pop(next(iter(self.load_estimates)))
             return runtime
         except BaseException:
             await finish_cleanup(self._stop(runtime))

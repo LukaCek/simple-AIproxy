@@ -2061,3 +2061,27 @@ def test_rename_worker_preserves_identity_and_trust(tmp_path,monkeypatch):
             assert ws.receive_json()["type"]=="auth_ok"
         client.post(f"/admin/api/compute/nodes/{node}/revoke",auth=ADMIN,headers=headers)
         assert client.post(url,auth=ADMIN,headers=headers,json={"name":"Revoked"}).status_code==404
+
+
+def test_worker_statistics_measured_tokens_and_last_success(tmp_path, monkeypatch):
+    import time
+    import main_impl as core
+    import compute_plane as plane
+    with fixture_client(tmp_path, monkeypatch) as client:
+        node = enroll_node(client)["node_id"]
+        now = time.time()
+        with sqlite3.connect(str(core.DB_PATH)) as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(ComputeInferenceAttempts)")}
+            assert "phases_json" in columns
+        # Use the actual attempt helper, avoiding schema assumptions for IDs.
+        with plane._db() as db:
+            for i, phase in enumerate(('{"completion_tokens":42}', '{}')):
+                db.execute("INSERT INTO ComputeInferenceAttempts (id,request_id,node_id,model,started_at,finished_at,outcome,reason,phases_json) VALUES (?,?,?,?,?,?,?,?,?)",
+                           (f"stat-{i}",f"stat-request-{i}",node,"qwen35-0.8b-q4",now-10,now-i,"succeeded","",phase))
+        stats=client.get("/admin/api/compute/inference-stats",params={"node_id":node},auth=ADMIN).json()
+        assert stats["completion_tokens"] == 42
+        assert stats["completion_token_samples"] == 1
+        assert stats["counts"]["succeeded"] == 2
+        assert stats["last_success_at"] == now
+        empty=client.get("/admin/api/compute/inference-stats",params={"node_id":"missing"},auth=ADMIN).json()
+        assert empty["completion_tokens"] is None and empty["last_success_at"] is None

@@ -24,7 +24,7 @@ def validate_setup(data: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(name, str) or not NAME_RE.fullmatch(name):
         raise ValueError("name must contain 1-64 letters, digits, dashes or underscores")
     url = data.get("proxy_url", "")
-    if (not isinstance(url, str) or len(url) > 250 or
+    if (not isinstance(url, str) or len(url) > 250 or "$" in url or "\\" in url or
             any(ord(char) <= 32 or ord(char) == 127 for char in url)):
         raise ValueError("Enter a public HTTPS origin without whitespace or control characters")
     parsed = urlsplit(url)
@@ -94,6 +94,7 @@ def compose_text(settings: dict[str, Any], *, enrollment_token: str | None = Non
         threads = "$" + "{WORKER_THREADS:?Run the host installer first}"
         disk = "$" + "{WORKER_DISK_BUDGET_GB:?Run the host installer first}"
 
+    installation = "compose" if enrollment_token is not None or settings.get("installation") == "compose" else "managed_linux"
     local = bool(settings.get("local_test", False))
     image = ("simpleai-home-test/worker:local" if local else IMAGE)
     parts = [
@@ -114,6 +115,7 @@ def compose_text(settings: dict[str, Any], *, enrollment_token: str | None = Non
         f"    memswap_limit: {ram}\n",
         f"    cpus: {cpu}\n",
         "    environment:\n",
+        f"      WORKER_INSTALLATION_MODE: {json.dumps(installation)}\n",
         f"      SIMPLEAI_PROXY_URL: {json.dumps(proxy_env)}\n",
         f"      WORKER_ENROLLMENT_TOKEN: {json.dumps(token_env)}\n",
         f"      WORKER_NAME: {name}\n",

@@ -64,11 +64,11 @@ report_host_update_status() {
 import json, os, pathlib, sys, time
 path = pathlib.Path(sys.argv[1])
 result, error, source = sys.argv[2:5]
-if result not in {"heartbeat", "checking", "up_to_date", "updated", "deferred",
+if result not in {"heartbeat", "checking", "up_to_date", "updated", "updated_unverified", "deferred",
                   "blocked", "rolled_back", "failed"}:
     raise SystemExit(2)
 if error not in {"none", "registry_unavailable", "release_invalid",
-                 "health_check_failed", "rollback_failed", "config_invalid"}:
+                 "health_check_failed", "rollback_failed", "config_invalid", "drain_unavailable", "drain_timeout", "inference_unverified", "inference_check_failed"}:
     raise SystemExit(2)
 if source not in {"proxy", "scheduled_or_manual", "host"}:
     raise SystemExit(2)
@@ -94,18 +94,18 @@ state = {
     "last_success_at": past_timestamp(prior.get("last_success_at")),
     "last_failure_at": past_timestamp(prior.get("last_failure_at")),
     "last_result": known_choice("last_result", {
-        "unknown", "checking", "up_to_date", "updated", "deferred",
+        "unknown", "checking", "up_to_date", "updated", "updated_unverified", "deferred",
         "blocked", "rolled_back", "failed"}, "unknown"),
     "last_error": known_choice("last_error", {
         "none", "registry_unavailable", "release_invalid",
-        "health_check_failed", "rollback_failed", "config_invalid"}, "none"),
+        "health_check_failed", "rollback_failed", "config_invalid", "drain_unavailable", "drain_timeout", "inference_unverified", "inference_check_failed"}, "none"),
     "last_source": known_choice("last_source", {
         "proxy", "scheduled_or_manual", "host"}, "host"),
 }
 if result != "heartbeat":
     state.update(last_check_at=now, last_result=result,
                  last_error=error, last_source=source)
-    if result == "updated":
+    if result in ("updated", "updated_unverified"):
         state["last_success_at"] = now
     if result in ("failed", "rolled_back"):
         state["last_failure_at"] = now
@@ -332,45 +332,159 @@ UNIT
 }
 
 worker_idle() {
-  docker compose exec -T compute-worker python -c '
-import json
+  timeout 10s docker compose exec -T compute-worker python -c '
+import json, time
 from pathlib import Path
 s=json.loads(Path("/data/worker-runtime-status.json").read_text())
+assert 0 <= time.time() - s.get("updated_at", 0) <= 30
 assert s.get("phase") in ("idle", "disconnected", "connecting")
 assert not s.get("models", {}).get("busy", True)
+assert s.get("models", {}).get("prefetch_pending", 0) == 0
+assert s.get("models", {}).get("running_tasks", 0) == 0
 ' >/dev/null 2>&1
 }
 
+worker_identity() {
+  timeout 10s docker compose exec -T compute-worker python -c '
+import json, pathlib, re
+node = json.loads(pathlib.Path("/data/identity.json").read_text())["node_id"]
+assert isinstance(node, str) and re.fullmatch(r"[0-9a-f]{32}", node)
+print(node)
+' 2>/dev/null
+}
+
+# The updater uses only the existing worker identity. No administrator key,
+# host command protocol or new privilege is introduced. Secrets never leave
+# the protected TLS request body or appear in arguments/output.
+worker_drain_request() {
+  timeout 15s docker compose exec -T compute-worker python -c '
+import json, os, pathlib, sys, urllib.request
+from urllib.parse import urlsplit
+identity = json.loads(pathlib.Path("/data/identity.json").read_text())
+origin = os.environ["SIMPLEAI_PROXY_URL"].rstrip("/")
+parsed = urlsplit(origin)
+assert parsed.scheme == "https" and parsed.hostname and not parsed.username and not parsed.password
+assert not parsed.query and not parsed.fragment and not parsed.path
+body = {k: identity[k] for k in ("node_id", "node_secret")}
+body.update(lease=sys.argv[1], action=sys.argv[2])
+request = urllib.request.Request(origin + "/compute/update-drain",
+    data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}, method="POST")
+with urllib.request.urlopen(request, timeout=10) as response:
+    reply = json.load(response)
+if sys.argv[2] == "release":
+    assert reply.get("draining") is False
+    print("released")
+else:
+    assert reply.get("draining") is True
+    assert type(reply.get("drained")) is bool
+    print("drained" if reply["drained"] else "waiting")
+' "$1" "$2" 2>/dev/null
+}
+
+release_worker_drain() {
+  [[ -n "${1:-}" ]] || return 0
+  if [[ "$(worker_drain_request "$1" release || :)" != "released" ]]; then
+    log "Drain release not confirmed; bounded proxy lease will expire automatically."
+  fi
+}
+
 worker_connected_since() {
-  docker compose exec -T compute-worker python -c '
+  timeout 10s docker compose exec -T compute-worker python -c '
 import json, pathlib, sys, time
 p=pathlib.Path("/data/worker-runtime-status.json")
 s=json.loads(p.read_text())
-assert pathlib.Path("/data/identity.json").is_file()
+identity = json.loads(pathlib.Path("/data/identity.json").read_text())
+assert identity.get("node_id") and (not sys.argv[2] or identity["node_id"] == sys.argv[2])
 assert s.get("connected") is True
-assert s.get("updated_at", 0) >= int(sys.argv[1])
-assert time.time() - s["updated_at"] <= 30
-' "$1" >/dev/null 2>&1
+assert s.get("updated_at", 0) >= float(sys.argv[1])
+assert 0 <= time.time() - s["updated_at"] <= 30
+import os
+revision = os.getenv("WORKER_BUILD_REVISION", "")
+assert not revision or s.get("hardware", {}).get("build_revision") == revision
+' "$1" "${2:-}" >/dev/null 2>&1
 }
 
 wait_connected() {
-  local started="$1"
+  local started="$1" deadline=$((SECONDS+180))
   for _ in $(seq 1 36); do
-    if worker_connected_since "$started"; then return 0; fi
+    if worker_connected_since "$started" "${2:-}"; then return 0; fi
+    if (( SECONDS >= deadline )); then break; fi
     sleep 5
   done
   return 1
 }
 
+worker_probe_model() {
+  timeout 10s docker compose exec -T compute-worker python -c '
+import json, pathlib, re
+models = json.loads(pathlib.Path("/data/worker-runtime-status.json").read_text())["models"]
+mid = models.get("active")
+if (models.get("ready") is True and isinstance(mid, str)
+        and re.fullmatch(r"[a-z][a-z0-9._-]{1,63}", mid)
+        and models.get("capabilities", {}).get(mid, {}).get("status") == "supported"):
+    print(mid)
+' 2>/dev/null || :
+}
+
+worker_probe_request() {
+  timeout 10s docker compose exec -T compute-worker python -c '
+import json, pathlib, sys, time
+from compute_worker_snapshot import write_snapshot
+write_snapshot(pathlib.Path("/data/update-probe-request.json"),
+    {"schema": 1, "id": sys.argv[1], "model": sys.argv[2], "expires_at": int(time.time()) + 240})
+' "$1" "$2" >/dev/null 2>&1
+}
+
+worker_probe_result() {
+  timeout 10s docker compose exec -T compute-worker python -c '
+import json, pathlib, sys
+p = pathlib.Path("/data/update-probe-result.json")
+if p.is_file() and p.stat().st_size <= 1024:
+    result = json.loads(p.read_text())
+    if result.get("id") == sys.argv[1] and result.get("status") in ("passed", "failed", "inconclusive"):
+        print(result["status"])
+' "$1" 2>/dev/null || :
+}
+
+clear_worker_probe() {
+  timeout 10s docker compose exec -T compute-worker python -c '
+import json, pathlib, sys
+p = pathlib.Path("/data/update-probe-request.json")
+try:
+    if json.loads(p.read_text()).get("id") == sys.argv[1]:
+        p.unlink()
+except (OSError, ValueError, TypeError):
+    pass
+' "$1" >/dev/null 2>&1 || :
+}
+
+run_worker_probe() {
+  local probe_id="$1" model="$2" outcome='' deadline=$((SECONDS+180))
+  if [[ -z "$probe_id" || -z "$model" ]] || ! worker_probe_request "$probe_id" "$model"; then
+    printf 'inconclusive'
+    return 0
+  fi
+  for _ in $(seq 1 36); do
+    outcome="$(worker_probe_result "$probe_id")"
+    case "$outcome" in passed|failed|inconclusive) break;; esac
+    if (( SECONDS >= deadline )); then break; fi
+    sleep 5
+  done
+  clear_worker_probe "$probe_id"
+  case "$outcome" in passed|failed) printf '%s' "$outcome";; *) printf 'inconclusive';; esac
+}
+
 check_update() {
   [[ $# -eq 0 ]] || die "Usage: updater --check WORKER_NAME"
   command -v flock >/dev/null || die "flock missing."
+  command -v timeout >/dev/null || die "timeout missing."
   check_service_image
   cd "$dir"
   exec 9>"$dir/.update.lock"
   flock -n 9 || { log "Another check is running; skipped."; return 0; }
   report_host_update_status checking none "$(update_source)"
-  local cid old new started rollback_tag status
+  local cid old new started rollback_tag status expected_identity='' lease='' reply=''
+  local baseline_model='' probe_outcome='inconclusive' failure_reason='health_check_failed'
   cid="$(docker compose ps -q compute-worker 2>/dev/null || :)"
   old=''
   if [[ -n "$cid" ]]; then
@@ -408,23 +522,67 @@ check_update() {
     return 0
   fi
 
-  # Avoid interrupting model inference that started while the image pulled.
-  if [[ -n "$cid" && "$status" == "running" ]] && ! worker_idle; then
-    [[ -z "$old" ]] || docker image tag "$old" "$image"
-    log "Worker became busy during pull; defer upgrade."
-    report_host_update_status deferred none "$(update_source)"
-    return 0
+  # Fence the proxy's scheduler before the final idle observation. A fresh
+  # local snapshot alone cannot rule out a newly reserved request.
+  if [[ -n "$cid" && "$status" == "running" ]]; then
+    expected_identity="$(worker_identity || :)"
+    if [[ ! "$expected_identity" =~ ^[0-9a-f]{32}$ ]]; then
+      [[ -z "$old" ]] || docker image tag "$old" "$image"
+      log "Worker identity could not be verified; defer upgrade."
+      report_host_update_status deferred drain_unavailable "$(update_source)"
+      return 0
+    fi
+    lease="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+    for _ in $(seq 1 24); do
+      reply="$(worker_drain_request "$lease" acquire || :)"
+      if [[ "$reply" == "drained" ]] && worker_idle; then break; fi
+      if [[ "$reply" != "drained" && "$reply" != "waiting" ]]; then
+        release_worker_drain "$lease"
+        [[ -z "$old" ]] || docker image tag "$old" "$image"
+        log "Proxy drain unavailable; defer upgrade without recreating the worker."
+        report_host_update_status deferred drain_unavailable "$(update_source)"
+        return 0
+      fi
+      sleep 5
+    done
+    # Renew the bounded lease immediately before touching Docker and check
+    # the local process after all admitted work is known to have drained.
+    if [[ "$(worker_drain_request "$lease" acquire || :)" != "drained" ]] || ! worker_idle; then
+      release_worker_drain "$lease"
+      [[ -z "$old" ]] || docker image tag "$old" "$image"
+      log "Worker did not drain before the deadline; defer upgrade."
+      report_host_update_status deferred drain_timeout "$(update_source)"
+      return 0
+    fi
   fi
+  if [[ -n "$lease" ]]; then baseline_model="$(worker_probe_model)"; fi
   rollback_tag="simpleai-compute-rollback:${name,,}"
-  if [[ -n "$old" ]]; then docker image tag "$old" "$rollback_tag"; fi
+  if [[ -n "$old" ]] && ! docker image tag "$old" "$rollback_tag"; then
+    release_worker_drain "$lease"
+    report_host_update_status failed release_invalid "$(update_source)"
+    die "Cannot pin previous image; refusing upgrade without rollback."
+  fi
   log "New release detected: $new. Recreating only worker $name."
   started="$(date +%s)"
-  if docker compose up -d --no-build --no-deps --force-recreate --pull never compute-worker &&
-     wait_connected "$started"; then
-    rm -f -- "$dir/.update-rejected-image"
-    log "Updated successfully; worker reconnected with the same identity."
-    report_host_update_status updated none "$(update_source)"
-    return 0
+  if timeout --kill-after=5s 90s docker compose up -d --no-build --no-deps --force-recreate --pull never compute-worker &&
+     wait_connected "$started" "$expected_identity"; then
+    if [[ -n "$baseline_model" ]]; then
+      probe_outcome="$(run_worker_probe "$lease" "$baseline_model")"
+    fi
+    if [[ "$probe_outcome" != "failed" ]]; then
+      rm -f -- "$dir/.update-rejected-image"
+      release_worker_drain "$lease"
+      if [[ "$probe_outcome" == "passed" ]]; then
+        log "Updated successfully; same identity, fresh connection and inference self-test verified."
+        report_host_update_status updated none "$(update_source)"
+      else
+        log "Updated successfully at transport level; inference remains unverified (no baseline or inconclusive test)."
+        report_host_update_status updated_unverified inference_unverified "$(update_source)"
+      fi
+      return 0
+    fi
+    failure_reason='inference_check_failed'
+    log "Previously working model failed the post-update backend probe; rolling back."
   fi
   printf '%s\n' "$new" > "$dir/.update-rejected-image"
   chmod 600 "$dir/.update-rejected-image"
@@ -432,18 +590,19 @@ check_update() {
     log "New release failed health check; rolling back."
     docker image tag "$old" "$image"
     started="$(date +%s)"
-    docker compose up -d --no-build --no-deps --force-recreate --pull never compute-worker || {
+    timeout --kill-after=5s 90s docker compose up -d --no-build --no-deps --force-recreate --pull never compute-worker || {
       report_host_update_status failed rollback_failed "$(update_source)"
       die "Rollback container recreation failed. Check Docker logs."
     }
-    wait_connected "$started" || {
+    wait_connected "$started" "$expected_identity" || {
       report_host_update_status failed rollback_failed "$(update_source)"
       die "Old worker restored but not connected. Inspect logs; new image blocked."
     }
+    release_worker_drain "$lease"
     log "Rollback successful; failed release will not be retried until its digest changes."
-    report_host_update_status rolled_back health_check_failed "$(update_source)"
+    report_host_update_status rolled_back "$failure_reason" "$(update_source)"
   else
-    report_host_update_status failed health_check_failed "$(update_source)"
+    report_host_update_status failed "$failure_reason" "$(update_source)"
     die "First release failed; no previous image available for rollback."
   fi
 }

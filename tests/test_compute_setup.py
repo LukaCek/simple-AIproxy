@@ -22,6 +22,7 @@ def test_generated_compose_is_valid_and_has_no_inline_secret():
     assert service["memswap_limit"] == "4g"
     assert service["oom_score_adj"] == 500
     assert service["environment"]["WORKER_NAME"] == "pi-worker"
+    assert service["environment"]["WORKER_INSTALLATION_MODE"] == "managed_linux"
     assert "PRIVATE_TOKEN" not in compose
     assert "WORKER_ENROLLMENT_TOKEN" in compose
     assert "WORKER_ENROLLMENT_TOKEN=PRIVATE_TOKEN" in env_text(config, "PRIVATE_TOKEN" * 4)
@@ -33,6 +34,7 @@ def test_generated_compose_is_valid_and_has_no_inline_secret():
     {"proxy_url": "http://example.com"},
     {"proxy_url": "https://user:secret@example.com"},
     {"proxy_url": "https://example.com/foo"},
+    {"proxy_url": "https://$HOST.example.com"},
     {"proxy_url": "https://example.com/\n"},
     {"memory_gb": 0}, {"disk_gb": -2},
     {"cpus": True}, {"cpus": float("nan")}, {"threads": 100},
@@ -90,6 +92,7 @@ def test_standalone_compose_contains_validated_limits_and_single_use_secret():
     service = yaml.safe_load(standalone)["services"]["compute-worker"]
     assert service["environment"]["SIMPLEAI_PROXY_URL"] == VALID["proxy_url"]
     assert service["environment"]["WORKER_ENROLLMENT_TOKEN"] == token
+    assert service["environment"]["WORKER_INSTALLATION_MODE"] == "compose"
     assert service["environment"]["WORKER_THREADS"] == "2"
     assert service["environment"]["WORKER_DISK_LIMIT_GB"] == "8"
     assert service["mem_limit"] == service["memswap_limit"] == "4g"
@@ -397,6 +400,7 @@ def test_auto_updater_rejects_invalid_worker_name_without_docker(tmp_path):
 
 def test_host_updater_only_recreates_worker_for_new_image_when_idle(tmp_path):
     """Stub Docker API to exercise no-op, busy and upgrade paths safely."""
+    import json
     import os
     import subprocess
     from pathlib import Path
@@ -424,6 +428,17 @@ elif a[:2] == ["inspect", "--format"]:
 elif a[:3] == ["compose", "exec", "-T"]:
     if os.environ.get("MOCK_BUSY") == "1":
         sys.exit(1)
+    cmd = " ".join(a)
+    if "/compute/update-drain" in cmd:
+        if os.environ.get("MOCK_DRAIN_DENIED") == "1":
+            sys.exit(1)
+        print("released" if a[-1] == "release" else "drained")
+    elif 'print(node)' in cmd:
+        print("a" * 32)
+    elif 'print(mid)' in cmd and os.environ.get("MOCK_PROBE_RESULT"):
+        print("qwen35-0.8b-q4")
+    elif 'print(result["status"])' in cmd:
+        print(os.environ.get("MOCK_PROBE_RESULT", "inconclusive"))
     # Only reject the newly updated container's connectivity check.
     if os.environ.get("MOCK_REJECT") == "1" and "assert s.get(\"connected\")" in " ".join(a):
         text = open(os.environ["MOCK_DOCKER_LOG"]).read()
@@ -454,11 +469,29 @@ elif a[:3] == ["image", "inspect", "--format"]:
     assert "defer update" in busy.stdout
     assert "pull --quiet" not in log.read_text()
 
+    denied = run(MOCK_RELEASE="new", MOCK_DRAIN_DENIED="1")
+    assert denied.returncode == 0, denied.stderr
+    assert "Proxy drain unavailable" in denied.stdout
+    assert "compose up " not in log.read_text()
+
     upgraded = run(MOCK_RELEASE="new")
     assert upgraded.returncode == 0, upgraded.stderr
     assert "Updated successfully" in upgraded.stdout
     assert "compose up -d --no-build --no-deps --force-recreate" in log.read_text()
     assert not (root / ".update-rejected-image").exists()
+    status = json.loads((root / ".host-updater-status.json").read_text())
+    assert status["last_result"] == "updated_unverified"
+
+    verified = run(MOCK_RELEASE="new", MOCK_PROBE_RESULT="passed")
+    assert verified.returncode == 0, verified.stderr
+    assert "inference self-test verified" in verified.stdout
+
+    regression = run(MOCK_RELEASE="new", MOCK_PROBE_RESULT="failed")
+    assert regression.returncode == 0, regression.stderr
+    assert "Rollback successful" in regression.stdout
+    status = json.loads((root / ".host-updater-status.json").read_text())
+    assert status["last_error"] == "inference_check_failed"
+    (root / ".update-rejected-image").unlink()
 
     # A failed image triggers rollback; the exact failed image ID is blocked
     # until a different upstream release arrives.
@@ -878,7 +911,11 @@ elif a[:3] == ["image", "inspect", "--format"]:
     print("sha256:new")
 elif a[:3] == ["compose", "exec", "-T"]:
     cmd = " ".join(a)
-    if "p.is_file()" in cmd:
+    if "/compute/update-drain" in cmd:
+        print("released" if a[-1] == "release" else "drained")
+    elif 'print(node)' in cmd:
+        print("a" * 32)
+    elif "p.is_file()" in cmd:
         print("b" * 40)
     elif 'os.getenv("WORKER_BUILD_REVISION"' in cmd:
         print("b" * 40 if pathlib.Path(os.environ["MOCK_UPDATED"]).exists() else "a" * 40)
@@ -906,11 +943,11 @@ elif a[:2] == ["compose", "up"]:
     assert "compose up -d --no-build --no-deps --force-recreate --pull never compute-worker" in log
     import json
     report = json.loads((node / ".host-updater-status.json").read_text())
-    assert report["last_result"] == "updated"
+    assert report["last_result"] == "updated_unverified"
     assert report["last_source"] == "proxy"
     assert report["last_success_at"] > 0
     assert report["last_check_at"] > 0
-    assert report["last_error"] == "none"
+    assert report["last_error"] == "inference_unverified"
     assert (node / ".host-updater-status.json").stat().st_mode & 0o777 == 0o600
 
 
@@ -946,3 +983,50 @@ def test_concurrency_needs_no_worker_configuration():
     for setting in (True,0,"5",[]):
         with pytest.raises(ValueError):
             validate_setup({**VALID,"max_concurrent_inference":setting})
+
+
+def test_installer_retry_lookup_is_local_and_bound_to_origin(tmp_path):
+    import hashlib
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    script = (Path(__file__).resolve().parents[1] / "worker" / "install.sh").read_text()
+    marker = 'INSTALL_DIR="$(python3 - "$ENROLLMENT_CODE" "$PROXY_ORIGIN" <<\'PY\'\n'
+    embedded = script.split(marker, 1)[1].split("\nPY\n", 1)[0]
+    target = tmp_path / ".local/share/simpleai-compute/test-worker"
+    target.mkdir(parents=True)
+    token = "A" * 43
+    origin = "https://proxy.example.com"
+    (target / ".setup-token.sha256").write_text(
+        hashlib.sha256((token + "\0" + origin).encode()).hexdigest())
+    (target / ".env").write_text("SIMPLEAI_PROXY_URL=https://worker-gateway.example.com\n")
+    (target / "docker-compose.yml").write_text("services:\n  compute-worker: {}\n")
+    def lookup(code, url):
+        return subprocess.check_output([sys.executable, "-c", embedded, code, url],
+                                       env={**os.environ, "HOME": str(tmp_path)}, text=True).strip()
+    assert lookup(token, origin) == str(target)
+    assert lookup("B" * 43, origin) == ""
+    assert lookup(token, "https://different.example.com") == ""
+    (target / "docker-compose.yml").unlink()
+    assert lookup(token, origin) == ""
+
+
+def test_installer_does_not_force_recreate_on_enrollment_or_retry():
+    from pathlib import Path
+    script = (Path(__file__).resolve().parents[1] / "worker" / "install.sh").read_text()
+    assert "docker compose start compute-worker" in script
+    assert "--force-recreate" not in script
+    assert "os.rename(temporary, target)" in script
+
+
+def test_image_healthcheck_reports_fresh_local_snapshot_only(tmp_path):
+    from worker.healthcheck import healthy
+    from compute_worker_snapshot import STATUS_FILE, write_snapshot
+    assert not healthy(tmp_path, now=1000)
+    write_snapshot(tmp_path / STATUS_FILE, {"schema": 1, "updated_at": 950, "connected": False})
+    assert healthy(tmp_path, now=1000)
+    assert not healthy(tmp_path, now=1100)
+    assert not healthy(tmp_path, now=900)
+    write_snapshot(tmp_path / STATUS_FILE, {"schema": 1, "updated_at": True})
+    assert not healthy(tmp_path, now=1000)

@@ -207,3 +207,100 @@ def test_wss_replay_after_lost_ack_does_not_duplicate_events(tmp_path, monkeypat
             assert len(rows) == 1
             assert rows[0][0] == 714
             assert rows[0][1].startswith("model_test/transport_error")
+
+
+@pytest.mark.parametrize(("rc", "before", "after", "expected"), [
+    (-9, 2, 3, "backend_cgroup_oom_kill_observed"),
+    (-9, 2, 2, "backend_process_signaled"),
+    (-9, None, 3, "backend_process_signaled"),
+    (-4, 2, 2, "backend_illegal_instruction"),
+    (-11, 2, 2, "backend_segmentation_fault"),
+    (1, 2, 2, "backend_process_exited"),
+])
+def test_backend_exit_evidence(rc, before, after, expected):
+    from compute_worker_diagnostics import backend_exit_diagnostic
+    code, metrics = backend_exit_diagnostic(rc, before, after)
+    assert code == expected
+    assert metrics["exit_signal" if rc < 0 else "exit_status"] == abs(rc)
+    item = validate({**record(code=code), "metrics": metrics})
+    rendered = describe(item)
+    assert ("exit_signal=" if rc < 0 else "exit_status=") in rendered
+    assert "MiB" not in rendered
+
+
+def test_cgroup_snapshot_missing_and_oom_counter(tmp_path):
+    from compute_worker_diagnostics import cgroup_memory_metrics, cgroup_oom_kills
+    assert cgroup_oom_kills(tmp_path) is None
+    assert cgroup_memory_metrics(tmp_path) == {}
+    (tmp_path / "memory.events").write_text("low 0\\noom 3\\noom_kill 2\\n".replace("\\n", "\n"))
+    (tmp_path / "memory.current").write_text(str(1024 ** 2 * 64))
+    (tmp_path / "memory.peak").write_text(str(1024 ** 2 * 128))
+    assert cgroup_oom_kills(tmp_path) == 2
+    assert cgroup_memory_metrics(tmp_path) == {"ram_used_mib": 64, "cgroup_peak_mib": 128}
+
+
+def test_exit_diagnostic_rejects_unbounded_or_private_fields():
+    for metrics in ({"exit_signal": 256}, {"exit_status": -1},
+                    {"stderr": "private"}, {"cgroup_oom_kill_delta": True}):
+        with pytest.raises(ValueError):
+            validate({**record(code="backend_process_exited"), "metrics": metrics})
+
+
+def test_full_exit_evidence_survives_authenticated_transport(tmp_path, monkeypatch):
+    with fixture_client(tmp_path, monkeypatch) as client:
+        identity = enroll_node(client)
+        metrics = {"ram_limit_mib": 1638, "ram_available_mib": 0,
+                   "disk_limit_mib": 102400, "disk_used_mib": 1729,
+                   "model_size_mib": 508, "ram_used_mib": 1638,
+                   "cgroup_peak_mib": 1638, "swap_used_mib": 256,
+                   "exit_signal": 9, "cgroup_oom_kill_delta": 1}
+        item = {**record(code="backend_cgroup_oom_kill_observed"), "metrics": metrics}
+        with client.websocket_connect("/compute/ws") as ws:
+            ws.send_json({"type": "auth", "protocol": 1, **identity})
+            assert ws.receive_json()["type"] == "auth_ok"
+            ws.send_json(item)
+            assert ws.receive_json() == {"type": "diagnostic_ack", "seq": 1}
+        events = client.get("/admin/api/compute/events", auth=ADMIN,
+                            params={"node_id": identity["node_id"]}).json()["events"]
+        detail = next(e["detail"] for e in events if e["event"] == "worker_diagnostic")
+        assert detail == describe(validate(item))
+        assert len(detail) > 120
+        assert "exit_signal=9" in detail
+        assert "cgroup_oom_kill_delta=1" in detail
+
+
+def test_update_drain_fences_new_leases_without_cancelling_existing(tmp_path, monkeypatch):
+    import asyncio
+    import compute_plane as plane
+    with fixture_client(tmp_path, monkeypatch) as client:
+        identity = enroll_node(client)
+        node_id = identity["node_id"]
+        body = {**identity, "lease": "a" * 32, "action": "acquire"}
+        assert client.post("/compute/update-drain", json={**body, "node_secret": "invalid"}).status_code == 401
+        with client.websocket_connect("/compute/ws") as ws:
+            ws.send_json({"type": "auth", "protocol": 1, **identity})
+            assert ws.receive_json()["type"] == "auth_ok"
+            with plane._reservation_lock:
+                plane._reservations[node_id] = "existing"
+            try:
+                reply = client.post("/compute/update-drain", json=body)
+                assert reply.status_code == 200
+                assert reply.json()["draining"] is True
+                assert reply.json()["drained"] is False
+                assert plane._reservations[node_id] == "existing"
+                assert client.post("/compute/update-drain",
+                                   json={**body, "lease": "b" * 32}).status_code == 409
+            finally:
+                plane._release(node_id, "existing")
+            assert client.post("/compute/update-drain", json=body).json()["drained"] is True
+            with pytest.raises(plane.ComputeQueueError):
+                asyncio.run(plane._reserve_pool([{"node_id": node_id}], timeout=0))
+        # Reconnection must not clear a persisted drain.
+        with client.websocket_connect("/compute/ws") as ws:
+            ws.send_json({"type": "auth", "protocol": 1, **identity})
+            assert ws.receive_json()["type"] == "auth_ok"
+            with pytest.raises(plane.ComputeQueueError):
+                asyncio.run(plane._reserve_pool([{"node_id": node_id}], timeout=0))
+            assert client.post("/compute/update-drain", json={**body, "action": "release"}).json()["draining"] is False
+            _, token, _, _, _ = asyncio.run(plane._reserve_pool([{"node_id": node_id}], timeout=0))
+            plane._release(node_id, token)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import socket
+from pathlib import Path
 import ssl
 import time
 
@@ -34,9 +35,79 @@ CODES = frozenset((
     "invalid_inference","policy_rejected","runtime_not_ready","prefetch_expired",
     "backend_transport_error","backend_timeout","backend_http_client_error","backend_http_server_error",
     "backend_internal_error","prepare_failed","worker_internal_error",
+    "backend_process_exited", "backend_process_signaled",
+    "backend_illegal_instruction", "backend_segmentation_fault",
+    "backend_cgroup_oom_kill_observed",
 ))
-METRICS = frozenset(("ram_limit_mib", "ram_available_mib", "disk_limit_mib",
-                     "disk_used_mib", "model_size_mib"))
+MIB_METRICS = frozenset(("ram_limit_mib", "ram_available_mib", "disk_limit_mib",
+                         "disk_used_mib", "model_size_mib", "ram_used_mib",
+                         "cgroup_peak_mib", "swap_used_mib"))
+COUNT_METRICS = frozenset(("exit_status", "exit_signal", "cgroup_oom_kill_delta"))
+METRICS = MIB_METRICS | COUNT_METRICS
+
+
+def cgroup_oom_kills(root: Path = Path("/sys/fs/cgroup")) -> int | None:
+    """Return a cgroup-wide counter, not a process-specific OOM verdict."""
+    for path in (root / "memory.events", root / "memory/memory.oom_control"):
+        try:
+            for line in path.read_text().splitlines():
+                key, value = line.split()
+                if key == "oom_kill":
+                    count = int(value)
+                    return count if count >= 0 else None
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def cgroup_memory_metrics(root: Path = Path("/sys/fs/cgroup")) -> dict[str, int]:
+    """Collect bounded numeric snapshots only; omit unknown measurements."""
+    result = {}
+    paths = {
+        "ram_used_mib": ("memory.current", "memory/memory.usage_in_bytes"),
+        "cgroup_peak_mib": ("memory.peak", "memory/memory.max_usage_in_bytes"),
+        "swap_used_mib": ("memory.swap.current",),
+    }
+    for key, candidates in paths.items():
+        for name in candidates:
+            try:
+                value = int((root / name).read_text().strip()) // (1024 ** 2)
+                if 0 <= value <= 2_000_000:
+                    result[key] = value
+                    break
+            except (OSError, ValueError):
+                continue
+    return result
+
+
+def backend_exit_diagnostic(returncode: int | None, oom_before: int | None,
+                            oom_after: int | None) -> tuple[str, dict[str, int]]:
+    """Python subprocess return codes are negative for Unix signals.
+
+    A concurrent cgroup OOM kill is evidence, not proof of which process died.
+    Never classify SIGKILL alone as OOM.
+    """
+    metrics = {}
+    if type(returncode) is int and -255 <= returncode < 0:
+        metrics["exit_signal"] = -returncode
+    elif type(returncode) is int and 0 <= returncode <= 255:
+        metrics["exit_status"] = returncode
+    if (type(oom_before) is int and type(oom_after) is int
+            and 0 <= oom_before <= oom_after
+            and oom_after - oom_before <= 2_000_000):
+        metrics["cgroup_oom_kill_delta"] = oom_after - oom_before
+    if returncode == -9 and metrics.get("cgroup_oom_kill_delta", 0) > 0:
+        code = "backend_cgroup_oom_kill_observed"
+    elif returncode == -4:
+        code = "backend_illegal_instruction"
+    elif returncode == -11:
+        code = "backend_segmentation_fault"
+    elif "exit_signal" in metrics:
+        code = "backend_process_signaled"
+    else:
+        code = "backend_process_exited"
+    return code, metrics
+
 _MODEL_ID = re.compile(r"[a-z][a-z0-9._-]{1,63}\Z")
 
 
@@ -178,9 +249,10 @@ def validate(entry: dict, *, now: int | None = None) -> dict:
     if not current - 7 * 86400 <= occurred_at <= current + 600:
         raise ValueError("Diagnostic outside replay window")
     raw_metrics = entry.get("metrics", {})
-    if (not isinstance(raw_metrics, dict) or len(raw_metrics) > 5
+    if (not isinstance(raw_metrics, dict) or len(raw_metrics) > len(METRICS)
             or any(k not in METRICS or type(v) is not int or
-                   not 0 <= v <= 2_000_000 for k, v in raw_metrics.items())):
+                   not 0 <= v <= (255 if k in ("exit_status", "exit_signal") else 2_000_000)
+                   for k, v in raw_metrics.items())):
         raise ValueError("Unexpected diagnostic numeric metrics")
     # Discard all unknown keys: a malicious node cannot inject free text.
     return {
@@ -196,8 +268,12 @@ def describe(entry: dict) -> str:
     metrics = entry["metrics"]
     aliases = {"ram_limit_mib": "ram_cap", "ram_available_mib": "ram_free",
                "disk_limit_mib": "disk_cap", "disk_used_mib": "disk_used",
-               "model_size_mib": "weights"}
+               "model_size_mib": "weights", "ram_used_mib": "ram_used",
+               "cgroup_peak_mib": "cgroup_peak", "swap_used_mib": "swap_used",
+               "exit_status": "exit_status", "exit_signal": "exit_signal",
+               "cgroup_oom_kill_delta": "cgroup_oom_kill_delta"}
     if metrics:
-        fields.extend(aliases[key] + "=" + str(metrics[key]) + "MiB"
+        fields.extend(aliases[key] + "=" + str(metrics[key])
+                      + ("MiB" if key in MIB_METRICS else "")
                       for key in sorted(metrics))
     return " ".join(fields)

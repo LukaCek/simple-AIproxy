@@ -22,11 +22,12 @@ ENV LD_LIBRARY_PATH=/usr/local/bin PYTHONUNBUFFERED=1 HOME=/data HF_HOME=/models
 WORKDIR /app
 COPY worker/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
-COPY compute_catalog.py compute_worker_diagnostics.py compute_worker_storage.py compute_worker_snapshot.py worker/agent.py worker/tui.py /app/
+COPY compute_catalog.py compute_worker_diagnostics.py compute_worker_storage.py compute_worker_snapshot.py worker/agent.py worker/tui.py worker/healthcheck.py /app/
 COPY worker/runtime_manager.py worker/inference_slots.py worker/concurrency_calibration.py /app/worker/
 RUN mkdir /data /models && chown -R 10001:10001 /data /models
 # Build revision is informational only: remote WSS cannot modify host Docker.
 ARG WORKER_BUILD_REVISION=local-dev
 ENV WORKER_BUILD_REVISION=${WORKER_BUILD_REVISION}
 USER 10001:10001
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 CMD ["python", "/app/healthcheck.py"]
 CMD ["python", "agent.py"]

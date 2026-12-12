@@ -18,7 +18,9 @@ import httpx
 from websockets.asyncio.client import connect
 from compute_catalog import CATALOG, BUILTIN_CATALOG, MAX_CATALOG_MODELS, validate_model_entry
 from compute_worker_diagnostics import (backend_error_code, error_code,
-                                        websocket_close_code, validate as validate_diagnostic)
+                                        backend_exit_diagnostic, cgroup_oom_kills,
+                                        cgroup_memory_metrics, websocket_close_code,
+                                        validate as validate_diagnostic)
 from compute_worker_snapshot import (STATUS_FILE, write_snapshot, cgroup_cpu_usage,
                                      cgroup_memory_used, llama_server_process, cpu_percent,
                                      active_slot_counter, token_rate)
@@ -82,12 +84,12 @@ def queue_host_update_notice(revision: object) -> bool:
 
 
 _HOST_UPDATE_RESULTS = frozenset({
-    "unknown", "checking", "up_to_date", "updated", "deferred",
+    "unknown", "checking", "up_to_date", "updated", "updated_unverified", "deferred",
     "blocked", "rolled_back", "failed",
 })
 _HOST_UPDATE_ERRORS = frozenset({
     "none", "registry_unavailable", "release_invalid",
-    "health_check_failed", "rollback_failed", "config_invalid",
+    "health_check_failed", "rollback_failed", "config_invalid", "drain_unavailable", "drain_timeout", "inference_unverified", "inference_check_failed",
 })
 _HOST_UPDATE_SOURCES = frozenset({"proxy", "scheduled_or_manual", "host"})
 
@@ -223,6 +225,18 @@ def memory_safety_margin() -> int:
 
 
 MODEL_ERROR_RETRY_SECONDS = 60 * 60
+MAX_MODEL_ERROR_RETRY_SECONDS = 24 * 60 * 60
+MAX_MODEL_FAILURE_COUNT = 8
+
+
+def model_retry_delay(previous):
+    """Bound repeated automatic failures; success or changed policy resets state."""
+    count = previous.get("failure_count", 1)
+    if type(count) is not int:
+        count = 1
+    count = max(1, min(MAX_MODEL_FAILURE_COUNT, count))
+    return min(MAX_MODEL_ERROR_RETRY_SECONDS,
+               MODEL_ERROR_RETRY_SECONDS * 2 ** (count - 1))
 
 
 def should_test_model(previous, *, force=False, now=None):
@@ -241,7 +255,7 @@ def should_test_model(previous, *, force=False, now=None):
         current = int(time.time()) if now is None else now
         last = previous.get("tested_at")
         return (type(last) is not int or last > current or
-                current - last >= MODEL_ERROR_RETRY_SECONDS)
+                current - last >= model_retry_delay(previous))
     return True
 
 
@@ -258,7 +272,9 @@ def cpu_count():
 
 def hardware():
     disk = shutil.disk_usage(MODELS)
+    installation = os.getenv("WORKER_INSTALLATION_MODE", "unknown")
     return {
+        "installation_mode": installation if installation in ("compose", "managed_linux") else "unknown",
         "arch": platform.machine(), "os": platform.system(),
         "cpus": cpu_count(), "memory_limit_bytes": memory_limit(),
         "memory_available_bytes": memory_available(),
@@ -311,6 +327,8 @@ class Worker:
         self.active = None
         self.last_load_seconds = None
         self.backend_log_task = None
+        self._last_backend_exit = {}
+        self._last_backend_error = {}
         self.runtime_setting = os.getenv("WORKER_MAX_LOADED_MODELS", "auto")
         if self.runtime_setting == "1" and os.getenv("WORKER_MAX_LOADED_MODELS_PINNED") != "true":
             self.runtime_setting = "auto"  # Old generated Compose stored the default as a literal 1.
@@ -804,6 +822,71 @@ class Worker:
         async with self.write_lock:
             await ws.send(json.dumps(msg, separators=(",", ":")))
 
+    def _pending_update_probe(self):
+        """Read a local host-updater request; never accept arbitrary commands."""
+        request = DATA / "update-probe-request.json"
+        result = DATA / "update-probe-result.json"
+        try:
+            if request.stat().st_size > 1024:
+                return None
+            value = json.loads(request.read_text())
+            if not isinstance(value, dict):
+                return None
+            ident, mid, expiry = value.get("id"), value.get("model"), value.get("expires_at")
+            now = int(time.time())
+            if (not isinstance(ident, str) or not re.fullmatch(r"[0-9a-f]{32}", ident)
+                    or not isinstance(mid, str) or mid not in CATALOG
+                    or type(expiry) is not int or not now <= expiry <= now + 900):
+                return None
+            if result.is_file() and result.stat().st_size <= 1024:
+                old = json.loads(result.read_text())
+                if isinstance(old, dict) and old.get("id") == ident:
+                    return None
+            return {"id": ident, "model": mid, "expires_at": expiry}
+        except (OSError, ValueError, TypeError):
+            return None
+
+    async def _run_update_probe(self, ws, probe):
+        """One real bounded model benchmark after host-managed image replacement.
+
+        A known-working model is supplied by the local host updater. A resource
+        or ambiguous failure must not be reported as a confirmed regression.
+        """
+        mid = probe["model"]
+        async with self.lock:
+            if self.tasks or self._prefetch_active is not None or self._parallel_busy():
+                return
+            status, reason = "inconclusive", "policy_rejected"
+            if mid in (self.policy or []) and model_file(mid).is_file():
+                self._last_backend_exit.pop(mid, None)
+                self._last_backend_error.pop(mid, None)
+                try:
+                    state = await self.test_model(mid)
+                    exit_code = self._last_backend_exit.get(mid)
+                    backend_code = self._last_backend_error.get(mid)
+                    if state.get("status") == "supported":
+                        status, reason = "passed", "test_supported"
+                    elif exit_code == "backend_cgroup_oom_kill_observed" or backend_code == "backend_out_of_memory":
+                        reason = "backend_out_of_memory"
+                    elif exit_code in {"backend_illegal_instruction", "backend_segmentation_fault"}:
+                        status, reason = "failed", exit_code
+                    elif backend_code in {"backend_unsupported", "backend_chat_template_error"}:
+                        status, reason = "failed", backend_code
+                    else:
+                        reason = error_code(state.get("reason", ""))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    reason = error_code(exc)
+                finally:
+                    self._activity("idle")
+            try:
+                write_snapshot(DATA / "update-probe-result.json",
+                               {"schema": 1, "id": probe["id"], "status": status, "reason": reason})
+            except (OSError, ValueError):
+                pass
+        await self.telemetry(ws)
+
     async def heartbeat(self, ws):
         """15-second network heartbeat, 1-second local diagnostics snapshot.
 
@@ -814,7 +897,10 @@ class Worker:
             if (self.policy is not None and not self.tasks and self._prefetch_active is None
                     and not self._parallel_busy()
                     and (self.reconcile_task is None or self.reconcile_task.done())):
-                if self._reconcile_pending or any(should_test_model(self.capabilities.get(mid)) for mid in self.policy):
+                probe = self._pending_update_probe()
+                if probe is not None:
+                    self.reconcile_task = asyncio.create_task(self._run_update_probe(ws, probe))
+                elif self._reconcile_pending or any(should_test_model(self.capabilities.get(mid)) for mid in self.policy):
                     self.reconcile_task = asyncio.create_task(self.reconcile(ws))
             for _ in range(15):
                 self._publish_snapshot()
@@ -899,7 +985,19 @@ class Worker:
             pass
 
     def mark_model(self, mid, status, reason="", seconds=0, benchmark=None):
+        previous = self.capabilities.get(mid, {})
+        failures = previous.get("failure_count", 0)
+        if type(failures) is not int:
+            failures = 0
+        # The intermediate "testing" state must preserve the backoff history.
+        # Successful tests clear it. Unsupported models already have no retry.
+        failures = max(0, min(MAX_MODEL_FAILURE_COUNT, failures))
+        if status == "error":
+            failures = min(MAX_MODEL_FAILURE_COUNT, failures + 1)
+        elif status in ("supported", "unsupported"):
+            failures = 0
         self.capabilities[mid] = {
+            "failure_count": failures,
             "status": status, "reason": str(reason)[:240],
             "test_seconds": round(float(seconds), 2),
             "tested_at": int(time.time()),
@@ -1129,6 +1227,15 @@ class Worker:
             if version == self.policy_revision and generation == self.policy_generation:
                 break
 
+    def _report_backend_exit(self, mid, returncode, oom_before):
+        """Report startup failure evidence before process cleanup loses it."""
+        code, metrics = backend_exit_diagnostic(
+            returncode, oom_before, cgroup_oom_kills())
+        self._last_backend_exit[mid] = code
+        metrics.update(cgroup_memory_metrics())
+        metrics.update(self._resource_metrics(mid))
+        self._diag("model", code, level="error", model=mid, metrics=metrics)
+
     async def _capture_backend_errors(self, proc, mid):
         """Observe only known llama.cpp stderr failure signatures.
 
@@ -1144,6 +1251,10 @@ class Worker:
                 code = backend_error_code(line)
                 if code and code not in seen:
                     seen.add(code)
+                    # Preserve OOM evidence if subsequent backend cleanup
+                    # emits a more generic failure message.
+                    if self._last_backend_error.get(mid) != "backend_out_of_memory":
+                        self._last_backend_error[mid] = code
                     self._diag("model", code, level="error", model=mid)
         except (OSError, ValueError, asyncio.LimitOverrunError):
             # Capturing stderr is optional diagnostics, not a failure of the
@@ -1186,7 +1297,11 @@ class Worker:
         if not self._model_ready(mid):
             self._activity("loading into RAM",mid)
 
+        oom_before = None
+
         async def spawn(port):
+            nonlocal oom_before
+            oom_before = cgroup_oom_kills()
             return await asyncio.create_subprocess_exec(
                 "/usr/local/bin/llama-server","-m",str(path),"--alias",mid,
                 "--host","127.0.0.1","--port",str(port),
@@ -1200,6 +1315,8 @@ class Worker:
             async with httpx.AsyncClient(timeout=10,trust_env=False) as client:
                 for _ in range(180):
                     if not runtime.alive:
+                        self._report_backend_exit(
+                            mid, getattr(runtime.process, "returncode", None), oom_before)
                         raise RuntimeError("llama-server crashed during startup")
                     try:
                         result=await client.get(f"http://127.0.0.1:{runtime.port}/health")
@@ -1243,6 +1360,7 @@ class Worker:
         await self.unload()
         self._activity("loading into RAM", mid)
         started_loading = time.monotonic()
+        oom_before = cgroup_oom_kills()
         self.process = await asyncio.create_subprocess_exec(
             "/usr/local/bin/llama-server", "-m", str(path), "--alias", mid,
             "--host", "127.0.0.1", "--port", str(PORT),
@@ -1257,6 +1375,7 @@ class Worker:
         async with httpx.AsyncClient(timeout=10) as client:
             for _ in range(180):
                 if self.process.returncode is not None:
+                    self._report_backend_exit(mid, self.process.returncode, oom_before)
                     await self.unload()
                     raise RuntimeError("llama-server crashed during startup")
                 try:

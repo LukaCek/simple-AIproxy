@@ -69,7 +69,6 @@ def test_true_streaming_production_route(tmp_path, monkeypatch):
 
 
 def test_compute_stream_error_is_not_logged_as_success(tmp_path, monkeypatch):
-    import pytest
     monkeypatch.setattr(core, "DB_PATH", tmp_path / "failed-stream.db")
     core.init_database()
     with sqlite3.connect(str(core.DB_PATH)) as db:
@@ -98,12 +97,17 @@ def test_compute_stream_error_is_not_logged_as_success(tmp_path, monkeypatch):
     monkeypatch.setattr(compute_plane, "endpoints", fake_nodes)
     monkeypatch.setattr(compute_plane, "forward", fake_forward)
     with TestClient(app) as client:
-        with pytest.raises(RuntimeError, match="fake disconnect"):
-            client.post("/v1/chat/completions",
-                headers={"Authorization":"Bearer broken-stream-key"},
-                json={"model":"local/qwen35-0.8b-q4","stream":True,
-                      "aiproxy_visibility":"public",
-                      "messages":[{"role":"user","content":"public test"}]})
+        result=client.post("/v1/chat/completions",
+            headers={"Authorization":"Bearer broken-stream-key"},
+            json={"model":"local/qwen35-0.8b-q4","stream":True,
+                  "aiproxy_visibility":"public",
+                  "messages":[{"role":"user","content":"public test"}]})
+        assert result.status_code==200
+        assert "partial" in result.text
+        assert "[DONE]" not in result.text and "fake disconnect" not in result.text
+        errors=[json.loads(line[5:].strip())["error"] for line in result.text.splitlines()
+                if line.startswith("data:") and '"error":' in line]
+        assert len(errors)==1 and errors[0]["code"]=="unexpected_error"
     with sqlite3.connect(str(core.DB_PATH)) as db:
         attempts = db.execute(
             "SELECT action,status_code FROM ProviderAttempts "

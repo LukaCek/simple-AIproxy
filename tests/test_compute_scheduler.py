@@ -47,7 +47,7 @@ def test_wait_limit_is_bounded(monkeypatch):
     assert compute_plane._wait_timeout() == 600.0
     for invalid in ("nan", "inf", "601", "9000", "-1", "oops"):
         monkeypatch.setenv("AIPROXY_COMPUTE_QUEUE_WAIT_SECONDS", invalid)
-        assert compute_plane._wait_timeout() == 60.0
+        assert compute_plane._wait_timeout() == 300.0
 
 
 def test_atomic_single_slot_reservation_and_release():

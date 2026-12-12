@@ -503,7 +503,7 @@ async def chat_completions(
                                    attempt_started_at, attempt_started_monotonic)
                     last_error = "Compute node is not trusted for private requests"
                     continue
-                from compute_plane import forward as compute_forward
+                from compute_plane import forward_http as compute_forward, sse_has_output
                 pool = candidate_pool(endpoints, endpoint_index)
                 pooled_compute_indices.update(range(endpoint_index + 1, endpoint_index + len(pool)))
 
@@ -536,7 +536,7 @@ async def chat_completions(
                         text_capture = bytearray()
                         try:
                             async for part in original_iterator:
-                                if first_at is None:
+                                if first_at is None and sse_has_output(part):
                                     first_at = datetime.utcnow().isoformat()
                                 if isinstance(part, bytes) and len(text_capture) < 65536:
                                     text_capture.extend(part[:65536 - len(text_capture)])

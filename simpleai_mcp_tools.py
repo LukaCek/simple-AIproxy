@@ -59,6 +59,8 @@ TOOLS = [
     spec("request_logs", "Inspect request log metadata, timing, models and provider routing without API keys, prompts, completions or raw exception messages.",
          {"model": string("Optional requested model filter",maxlen=128),
           "errors_only": {"type":"boolean"}, "before_id": bounded("Optional earlier log ID for pagination",top=2147483647), **LIMIT}),
+    spec("compute_inference_attempts","Read per-inference phase durations and actual backend token counts when reported; no prompts or outputs.",
+         {"request_id":string("Optional proxy request ID",maxlen=32),**LIMIT}),
     spec("provider_attempts", "Inspect provider/Codex routing attempts, retry actions, status and structured error categories; never credentials.",
          {"request_id": string("Optional request ID",maxlen=64),
           "provider": string("Optional provider name",maxlen=128), **LIMIT}),
@@ -98,6 +100,8 @@ TOOLS = [
     spec("set_model_policy", "Enable chosen model IDs globally; triggers worker policy sync and tests.",
          {"models":{"type":"array","items":string("Approved model ID",maxlen=80),"maxItems":80},
           **CONFIRM},("models","confirm"),write=True),
+    spec("set_compute_timeout","Set the queue wait limit for new compute requests (0–600 seconds).",
+         {"wait_seconds":{"type":"integer","minimum":0,"maximum":600},**CONFIRM},("wait_seconds","confirm"),write=True),
     spec("set_admission_mode","Choose off, shadow (default), or measured early rejection for compute queue admission.",
          {"mode":{"type":"string","enum":["off","shadow","enforce"]},**CONFIRM},("mode","confirm"),write=True),
     spec("set_concurrency_mode","Enable measured automatic worker concurrency or stop admitting additional parallel runs; existing leases drain.",
@@ -230,6 +234,10 @@ def _public_worker(node: dict) -> dict:
                    "loaded_models": models.get("loaded_models", []),
                    "max_loaded_models": models.get("max_loaded_models",1),
                    "runtime_counts": models.get("runtime_counts",{}),
+                   "ram_admission": models.get("ram_admission",{}),
+                   "memory_accounting": models.get("memory_accounting",{}),
+                   "failure_cooldowns": models.get("failure_cooldowns",{}),
+                   "ram_cooldown_seconds": models.get("ram_cooldown_seconds",0),
                    "running_tasks": models.get("running_tasks",0),
                    "concurrent_max": models.get("concurrent_max",1),
                    "concurrent_slots": models.get("concurrent_slots",1),
@@ -511,6 +519,8 @@ async def execute(name: str, args: dict, app) -> dict:
     if name == "worker_events": return {"events":_events(core,args)}
     if name == "request_logs": return {"logs":_logs(core,args)}
     if name == "provider_attempts": return {"attempts":_attempts(core,args)}
+    if name == "compute_inference_attempts":
+        return {"attempts":compute.recent_inference_attempts(args.get("request_id",""),_limit(args))}
     if name == "compute_queue":
         return compute.queue_status()
     if name == "adaptive_routing":
@@ -611,6 +621,9 @@ async def execute(name: str, args: dict, app) -> dict:
     if name == "set_model_policy":
         _confirm(args)
         return {"policy":await compute.change_model_policy(_Body({"models":args["models"]}))}
+    if name == "set_compute_timeout":
+        _confirm(args)
+        return await compute.update_timeout(_Body({"wait_seconds":args["wait_seconds"]}))
     if name == "set_admission_mode":
         _confirm(args)
         return await compute.update_admission(_Body({"mode":args["mode"]}))

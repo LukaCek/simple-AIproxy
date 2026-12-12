@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -1130,3 +1131,28 @@ def test_parallel_worker_distinct_models_and_independent_cancellation(tmp_path, 
         assert {"type":"end","id":c,"status":200} in messages
         await worker._stop_parallel()
     asyncio.run(run())
+
+
+def test_runtime_admission_plan_is_non_mutating_and_respects_protection():
+    from worker.runtime_manager import RuntimeManager,Runtime
+    gib=1024**3
+    manager=RuntimeManager(2,18228,lambda:8*gib,lambda:6*gib,lambda:2*gib,lambda:gib//4)
+    r=Runtime("a",18228,("a",),2*gib,3*gib,process=_ResidentProcess(),ready=True,
+              last_used=time.monotonic(),load_seconds=12)
+    manager.entries["a"]=r
+    assert manager.admission_plan("a",("a",),3*gib,False)["state"]=="warm"
+    assert manager.admission_plan("b",("b",),2*gib,False)["state"]=="cold"
+    assert manager.admission_plan("b",("b",),5*gib,False,{"a"})["state"]=="blocked"
+    plan=manager.admission_plan("b",("b",),5*gib,False)
+    assert plan["state"]=="evict" and plan["evictions"]==1 and plan["eviction_cost_ms"]==12000
+    assert manager.entries=={"a":r} and r.alive
+    assert manager.admission_plan("b",("b",),8*gib,False)["state"]=="blocked"
+
+
+def test_retention_prefers_recent_frequently_used_expensive_runtime():
+    from worker.runtime_manager import RuntimeManager,Runtime
+    gib=1024**3
+    now=time.monotonic()
+    a=Runtime("a",1,("a",),gib,2*gib,last_used=now-10,hits=30,load_seconds=40)
+    b=Runtime("b",2,("b",),gib,2*gib,last_used=now-200,hits=1,load_seconds=2)
+    assert RuntimeManager._retention(b,now)<RuntimeManager._retention(a,now)

@@ -148,6 +148,63 @@ jobs:
           docker run --rm --network none --entrypoint python simpleai-worker:ci -c 'import time; from pathlib import Path; from compute_worker_snapshot import STATUS_FILE,write_snapshot; import healthcheck; p=Path("/data"); assert not healthcheck.healthy(p); write_snapshot(p/STATUS_FILE,{"schema":1,"updated_at":time.time()}); assert healthcheck.healthy(p); assert not healthcheck.healthy(p,now=time.time()+180)'
           docker image inspect simpleai-worker:ci --format '{{json .Config.Healthcheck}}' | grep -q healthcheck.py
 
+  isolated-inference:
+    needs: verify
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start isolated worker and proxy
+        run: docker compose -f deploy/home-compute-test.compose.yml up -d --build
+      - name: Test real model and streaming inference
+        run: |
+          docker compose -f deploy/home-compute-test.compose.yml exec -T proxy python - <<'PY'
+          import time
+          import compute_staging_smoke as smoke
+          smoke.WORKER = "home-test-worker"
+          smoke.admin_api("/admin/api/compute/model-policy", {"models": [smoke.MODEL]})
+          until = time.monotonic() + 420
+          while time.monotonic() < until:
+              node = smoke.worker_state()
+              if node:
+                  models = node["models"]
+                  if models.get("capabilities", {}).get(smoke.MODEL, {}).get("status") == "supported":
+                      break
+              time.sleep(3)
+          else:
+              raise RuntimeError("Staging model self-test did not pass")
+          smoke.ensure_loaded()
+          smoke.stream_test(False, 96)
+          print("PASS: real isolated model test and inference")
+          PY
+      - name: Verify worker recreation preserves identity and inference
+        run: |
+          docker compose -f deploy/home-compute-test.compose.yml exec -T proxy python -c 'import compute_staging_smoke as s; s.WORKER="home-test-worker"; print(s.worker_state()["id"])' > /tmp/worker-id
+          docker compose -f deploy/home-compute-test.compose.yml up -d --no-deps --force-recreate worker
+          docker compose -f deploy/home-compute-test.compose.yml exec -T proxy python - "$(cat /tmp/worker-id)" <<'PY'
+          import sys, time
+          import compute_staging_smoke as smoke
+          smoke.WORKER = "home-test-worker"
+          until = time.monotonic() + 180
+          while time.monotonic() < until:
+              node = smoke.worker_state()
+              if node and node["id"] == sys.argv[1] and smoke.MODEL in node["models"].get("installed", []):
+                  break
+              time.sleep(3)
+          else:
+              raise RuntimeError("Worker identity or model volume not preserved")
+          smoke.ensure_loaded()
+          smoke.stream_test(False, 96)
+          print("PASS: identity and inference survived recreation")
+          PY
+      - name: Isolated stack status
+        if: always()
+        run: docker compose -f deploy/home-compute-test.compose.yml ps -a
+      - name: Clean up isolated stack
+        if: always()
+        run: docker compose -f deploy/home-compute-test.compose.yml down -v
+
   build-worker:
     needs: verify
     if: github.event_name != 'pull_request'

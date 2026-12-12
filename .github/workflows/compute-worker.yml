@@ -260,12 +260,38 @@ jobs:
 
   publish-index:
     needs: build-worker
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       packages: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: deployment-status
+          fetch-depth: 1
+      - name: Require matching verified proxy deployment before publishing worker release
+        env:
+          EXPECTED_REVISION: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 80); do
+            git fetch --depth=1 origin deployment-status
+            if git show FETCH_HEAD:deployment-status.json > /tmp/proxy-deployment.json && python -c 'import json,os,sys; p=json.load(open("/tmp/proxy-deployment.json")); same=p.get("commit_sha")==os.environ["EXPECTED_REVISION"]; failed=same and p.get("status")=="failed"; verified=same and p.get("deployed_sha")==os.environ["EXPECTED_REVISION"] and p.get("status")=="verified" and p.get("checks",{}).get("fastapi_health") is True; sys.exit(0 if verified else 2 if failed else 1)'; then
+              echo "Matching proxy deployment verified."
+              exit 0
+            else
+              status=$?
+              if [[ "$status" == 2 ]]; then
+                echo "Matching proxy deployment failed; not publishing worker release."
+                exit 1
+              fi
+            fi
+            sleep 30
+          done
+          echo "Matching proxy deployment not verified; not publishing worker release."
+          exit 1
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:

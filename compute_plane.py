@@ -991,7 +991,7 @@ _HOST_UPDATE_RESULTS = frozenset({
 })
 _HOST_UPDATE_ERRORS = frozenset({
     "none", "registry_unavailable", "release_invalid",
-    "health_check_failed", "rollback_failed", "config_invalid",
+    "health_check_failed", "rollback_failed", "config_invalid", "drain_unavailable", "drain_timeout",
 })
 _HOST_UPDATE_SOURCES = frozenset({"proxy", "scheduled_or_manual", "host"})
 _WSS_DISCONNECT_CODES = frozenset({

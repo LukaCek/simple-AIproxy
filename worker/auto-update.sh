@@ -68,7 +68,7 @@ if result not in {"heartbeat", "checking", "up_to_date", "updated", "deferred",
                   "blocked", "rolled_back", "failed"}:
     raise SystemExit(2)
 if error not in {"none", "registry_unavailable", "release_invalid",
-                 "health_check_failed", "rollback_failed", "config_invalid"}:
+                 "health_check_failed", "rollback_failed", "config_invalid", "drain_unavailable", "drain_timeout"}:
     raise SystemExit(2)
 if source not in {"proxy", "scheduled_or_manual", "host"}:
     raise SystemExit(2)
@@ -98,7 +98,7 @@ state = {
         "blocked", "rolled_back", "failed"}, "unknown"),
     "last_error": known_choice("last_error", {
         "none", "registry_unavailable", "release_invalid",
-        "health_check_failed", "rollback_failed", "config_invalid"}, "none"),
+        "health_check_failed", "rollback_failed", "config_invalid", "drain_unavailable", "drain_timeout"}, "none"),
     "last_source": known_choice("last_source", {
         "proxy", "scheduled_or_manual", "host"}, "host"),
 }
@@ -333,12 +333,59 @@ UNIT
 
 worker_idle() {
   docker compose exec -T compute-worker python -c '
-import json
+import json, time
 from pathlib import Path
 s=json.loads(Path("/data/worker-runtime-status.json").read_text())
+assert 0 <= time.time() - s.get("updated_at", 0) <= 30
 assert s.get("phase") in ("idle", "disconnected", "connecting")
 assert not s.get("models", {}).get("busy", True)
+assert s.get("models", {}).get("prefetch_pending", 0) == 0
+assert s.get("models", {}).get("running_tasks", 0) == 0
 ' >/dev/null 2>&1
+}
+
+worker_identity() {
+  docker compose exec -T compute-worker python -c '
+import json, pathlib, re
+node = json.loads(pathlib.Path("/data/identity.json").read_text())["node_id"]
+assert isinstance(node, str) and re.fullmatch(r"[0-9a-f]{32}", node)
+print(node)
+' 2>/dev/null
+}
+
+# The updater uses only the existing worker identity. No administrator key,
+# host command protocol or new privilege is introduced. Secrets never leave
+# the protected TLS request body or appear in arguments/output.
+worker_drain_request() {
+  docker compose exec -T compute-worker python -c '
+import json, os, pathlib, sys, urllib.request
+from urllib.parse import urlsplit
+identity = json.loads(pathlib.Path("/data/identity.json").read_text())
+origin = os.environ["SIMPLEAI_PROXY_URL"].rstrip("/")
+parsed = urlsplit(origin)
+assert parsed.scheme == "https" and parsed.hostname and not parsed.username and not parsed.password
+assert not parsed.query and not parsed.fragment and not parsed.path
+body = {k: identity[k] for k in ("node_id", "node_secret")}
+body.update(lease=sys.argv[1], action=sys.argv[2])
+request = urllib.request.Request(origin + "/compute/update-drain",
+    data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}, method="POST")
+with urllib.request.urlopen(request, timeout=10) as response:
+    reply = json.load(response)
+if sys.argv[2] == "release":
+    assert reply.get("draining") is False
+    print("released")
+else:
+    assert reply.get("draining") is True
+    assert type(reply.get("drained")) is bool
+    print("drained" if reply["drained"] else "waiting")
+' "$1" "$2" 2>/dev/null
+}
+
+release_worker_drain() {
+  [[ -n "${1:-}" ]] || return 0
+  if [[ "$(worker_drain_request "$1" release || :)" != "released" ]]; then
+    log "Drain release not confirmed; bounded proxy lease will expire automatically."
+  fi
 }
 
 worker_connected_since() {
@@ -346,17 +393,21 @@ worker_connected_since() {
 import json, pathlib, sys, time
 p=pathlib.Path("/data/worker-runtime-status.json")
 s=json.loads(p.read_text())
-assert pathlib.Path("/data/identity.json").is_file()
+identity = json.loads(pathlib.Path("/data/identity.json").read_text())
+assert identity.get("node_id") and (not sys.argv[2] or identity["node_id"] == sys.argv[2])
 assert s.get("connected") is True
-assert s.get("updated_at", 0) >= int(sys.argv[1])
-assert time.time() - s["updated_at"] <= 30
-' "$1" >/dev/null 2>&1
+assert s.get("updated_at", 0) >= float(sys.argv[1])
+assert 0 <= time.time() - s["updated_at"] <= 30
+import os
+revision = os.getenv("WORKER_BUILD_REVISION", "")
+assert not revision or s.get("hardware", {}).get("build_revision") == revision
+' "$1" "${2:-}" >/dev/null 2>&1
 }
 
 wait_connected() {
   local started="$1"
   for _ in $(seq 1 36); do
-    if worker_connected_since "$started"; then return 0; fi
+    if worker_connected_since "$started" "${2:-}"; then return 0; fi
     sleep 5
   done
   return 1
@@ -370,7 +421,7 @@ check_update() {
   exec 9>"$dir/.update.lock"
   flock -n 9 || { log "Another check is running; skipped."; return 0; }
   report_host_update_status checking none "$(update_source)"
-  local cid old new started rollback_tag status
+  local cid old new started rollback_tag status expected_identity='' lease='' reply=''
   cid="$(docker compose ps -q compute-worker 2>/dev/null || :)"
   old=''
   if [[ -n "$cid" ]]; then
@@ -408,20 +459,51 @@ check_update() {
     return 0
   fi
 
-  # Avoid interrupting model inference that started while the image pulled.
-  if [[ -n "$cid" && "$status" == "running" ]] && ! worker_idle; then
-    [[ -z "$old" ]] || docker image tag "$old" "$image"
-    log "Worker became busy during pull; defer upgrade."
-    report_host_update_status deferred none "$(update_source)"
-    return 0
+  # Fence the proxy's scheduler before the final idle observation. A fresh
+  # local snapshot alone cannot rule out a newly reserved request.
+  if [[ -n "$cid" && "$status" == "running" ]]; then
+    expected_identity="$(worker_identity || :)"
+    if [[ ! "$expected_identity" =~ ^[0-9a-f]{32}$ ]]; then
+      [[ -z "$old" ]] || docker image tag "$old" "$image"
+      log "Worker identity could not be verified; defer upgrade."
+      report_host_update_status deferred drain_unavailable "$(update_source)"
+      return 0
+    fi
+    lease="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+    for _ in $(seq 1 24); do
+      reply="$(worker_drain_request "$lease" acquire || :)"
+      if [[ "$reply" == "drained" ]] && worker_idle; then break; fi
+      if [[ "$reply" != "drained" && "$reply" != "waiting" ]]; then
+        release_worker_drain "$lease"
+        [[ -z "$old" ]] || docker image tag "$old" "$image"
+        log "Proxy drain unavailable; defer upgrade without recreating the worker."
+        report_host_update_status deferred drain_unavailable "$(update_source)"
+        return 0
+      fi
+      sleep 5
+    done
+    # Renew the bounded lease immediately before touching Docker and check
+    # the local process after all admitted work is known to have drained.
+    if [[ "$(worker_drain_request "$lease" acquire || :)" != "drained" ]] || ! worker_idle; then
+      release_worker_drain "$lease"
+      [[ -z "$old" ]] || docker image tag "$old" "$image"
+      log "Worker did not drain before the deadline; defer upgrade."
+      report_host_update_status deferred drain_timeout "$(update_source)"
+      return 0
+    fi
   fi
   rollback_tag="simpleai-compute-rollback:${name,,}"
-  if [[ -n "$old" ]]; then docker image tag "$old" "$rollback_tag"; fi
+  if [[ -n "$old" ]] && ! docker image tag "$old" "$rollback_tag"; then
+    release_worker_drain "$lease"
+    report_host_update_status failed release_invalid "$(update_source)"
+    die "Cannot pin previous image; refusing upgrade without rollback."
+  fi
   log "New release detected: $new. Recreating only worker $name."
   started="$(date +%s)"
   if docker compose up -d --no-build --no-deps --force-recreate --pull never compute-worker &&
-     wait_connected "$started"; then
+     wait_connected "$started" "$expected_identity"; then
     rm -f -- "$dir/.update-rejected-image"
+    release_worker_drain "$lease"
     log "Updated successfully; worker reconnected with the same identity."
     report_host_update_status updated none "$(update_source)"
     return 0
@@ -436,10 +518,11 @@ check_update() {
       report_host_update_status failed rollback_failed "$(update_source)"
       die "Rollback container recreation failed. Check Docker logs."
     }
-    wait_connected "$started" || {
+    wait_connected "$started" "$expected_identity" || {
       report_host_update_status failed rollback_failed "$(update_source)"
       die "Old worker restored but not connected. Inspect logs; new image blocked."
     }
+    release_worker_drain "$lease"
     log "Rollback successful; failed release will not be retried until its digest changes."
     report_host_update_status rolled_back health_check_failed "$(update_source)"
   else

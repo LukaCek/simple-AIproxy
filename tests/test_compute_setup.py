@@ -424,6 +424,13 @@ elif a[:2] == ["inspect", "--format"]:
 elif a[:3] == ["compose", "exec", "-T"]:
     if os.environ.get("MOCK_BUSY") == "1":
         sys.exit(1)
+    cmd = " ".join(a)
+    if "/compute/update-drain" in cmd:
+        if os.environ.get("MOCK_DRAIN_DENIED") == "1":
+            sys.exit(1)
+        print("released" if a[-1] == "release" else "drained")
+    elif 'print(node)' in cmd:
+        print("a" * 32)
     # Only reject the newly updated container's connectivity check.
     if os.environ.get("MOCK_REJECT") == "1" and "assert s.get(\"connected\")" in " ".join(a):
         text = open(os.environ["MOCK_DOCKER_LOG"]).read()
@@ -453,6 +460,11 @@ elif a[:3] == ["image", "inspect", "--format"]:
     assert busy.returncode == 0, busy.stderr
     assert "defer update" in busy.stdout
     assert "pull --quiet" not in log.read_text()
+
+    denied = run(MOCK_RELEASE="new", MOCK_DRAIN_DENIED="1")
+    assert denied.returncode == 0, denied.stderr
+    assert "Proxy drain unavailable" in denied.stdout
+    assert "compose up " not in log.read_text()
 
     upgraded = run(MOCK_RELEASE="new")
     assert upgraded.returncode == 0, upgraded.stderr
@@ -878,7 +890,11 @@ elif a[:3] == ["image", "inspect", "--format"]:
     print("sha256:new")
 elif a[:3] == ["compose", "exec", "-T"]:
     cmd = " ".join(a)
-    if "p.is_file()" in cmd:
+    if "/compute/update-drain" in cmd:
+        print("released" if a[-1] == "release" else "drained")
+    elif 'print(node)' in cmd:
+        print("a" * 32)
+    elif "p.is_file()" in cmd:
         print("b" * 40)
     elif 'os.getenv("WORKER_BUILD_REVISION"' in cmd:
         print("b" * 40 if pathlib.Path(os.environ["MOCK_UPDATED"]).exists() else "a" * 40)

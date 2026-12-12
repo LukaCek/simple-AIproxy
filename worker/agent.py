@@ -18,7 +18,9 @@ import httpx
 from websockets.asyncio.client import connect
 from compute_catalog import CATALOG, BUILTIN_CATALOG, MAX_CATALOG_MODELS, validate_model_entry
 from compute_worker_diagnostics import (backend_error_code, error_code,
-                                        websocket_close_code, validate as validate_diagnostic)
+                                        backend_exit_diagnostic, cgroup_oom_kills,
+                                        cgroup_memory_metrics, websocket_close_code,
+                                        validate as validate_diagnostic)
 from compute_worker_snapshot import (STATUS_FILE, write_snapshot, cgroup_cpu_usage,
                                      cgroup_memory_used, llama_server_process, cpu_percent,
                                      active_slot_counter, token_rate)
@@ -1129,6 +1131,14 @@ class Worker:
             if version == self.policy_revision and generation == self.policy_generation:
                 break
 
+    def _report_backend_exit(self, mid, returncode, oom_before):
+        """Report startup failure evidence before process cleanup loses it."""
+        code, metrics = backend_exit_diagnostic(
+            returncode, oom_before, cgroup_oom_kills())
+        metrics.update(cgroup_memory_metrics())
+        metrics.update(self._resource_metrics(mid))
+        self._diag("model", code, level="error", model=mid, metrics=metrics)
+
     async def _capture_backend_errors(self, proc, mid):
         """Observe only known llama.cpp stderr failure signatures.
 
@@ -1186,7 +1196,11 @@ class Worker:
         if not self._model_ready(mid):
             self._activity("loading into RAM",mid)
 
+        oom_before = None
+
         async def spawn(port):
+            nonlocal oom_before
+            oom_before = cgroup_oom_kills()
             return await asyncio.create_subprocess_exec(
                 "/usr/local/bin/llama-server","-m",str(path),"--alias",mid,
                 "--host","127.0.0.1","--port",str(port),
@@ -1200,6 +1214,8 @@ class Worker:
             async with httpx.AsyncClient(timeout=10,trust_env=False) as client:
                 for _ in range(180):
                     if not runtime.alive:
+                        self._report_backend_exit(
+                            mid, getattr(runtime.process, "returncode", None), oom_before)
                         raise RuntimeError("llama-server crashed during startup")
                     try:
                         result=await client.get(f"http://127.0.0.1:{runtime.port}/health")
@@ -1243,6 +1259,7 @@ class Worker:
         await self.unload()
         self._activity("loading into RAM", mid)
         started_loading = time.monotonic()
+        oom_before = cgroup_oom_kills()
         self.process = await asyncio.create_subprocess_exec(
             "/usr/local/bin/llama-server", "-m", str(path), "--alias", mid,
             "--host", "127.0.0.1", "--port", str(PORT),
@@ -1257,6 +1274,7 @@ class Worker:
         async with httpx.AsyncClient(timeout=10) as client:
             for _ in range(180):
                 if self.process.returncode is not None:
+                    self._report_backend_exit(mid, self.process.returncode, oom_before)
                     await self.unload()
                     raise RuntimeError("llama-server crashed during startup")
                 try:

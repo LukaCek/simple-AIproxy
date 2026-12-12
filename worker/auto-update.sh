@@ -64,11 +64,11 @@ report_host_update_status() {
 import json, os, pathlib, sys, time
 path = pathlib.Path(sys.argv[1])
 result, error, source = sys.argv[2:5]
-if result not in {"heartbeat", "checking", "up_to_date", "updated", "deferred",
+if result not in {"heartbeat", "checking", "up_to_date", "updated", "updated_unverified", "deferred",
                   "blocked", "rolled_back", "failed"}:
     raise SystemExit(2)
 if error not in {"none", "registry_unavailable", "release_invalid",
-                 "health_check_failed", "rollback_failed", "config_invalid", "drain_unavailable", "drain_timeout"}:
+                 "health_check_failed", "rollback_failed", "config_invalid", "drain_unavailable", "drain_timeout", "inference_unverified", "inference_check_failed"}:
     raise SystemExit(2)
 if source not in {"proxy", "scheduled_or_manual", "host"}:
     raise SystemExit(2)
@@ -94,18 +94,18 @@ state = {
     "last_success_at": past_timestamp(prior.get("last_success_at")),
     "last_failure_at": past_timestamp(prior.get("last_failure_at")),
     "last_result": known_choice("last_result", {
-        "unknown", "checking", "up_to_date", "updated", "deferred",
+        "unknown", "checking", "up_to_date", "updated", "updated_unverified", "deferred",
         "blocked", "rolled_back", "failed"}, "unknown"),
     "last_error": known_choice("last_error", {
         "none", "registry_unavailable", "release_invalid",
-        "health_check_failed", "rollback_failed", "config_invalid", "drain_unavailable", "drain_timeout"}, "none"),
+        "health_check_failed", "rollback_failed", "config_invalid", "drain_unavailable", "drain_timeout", "inference_unverified", "inference_check_failed"}, "none"),
     "last_source": known_choice("last_source", {
         "proxy", "scheduled_or_manual", "host"}, "host"),
 }
 if result != "heartbeat":
     state.update(last_check_at=now, last_result=result,
                  last_error=error, last_source=source)
-    if result == "updated":
+    if result in ("updated", "updated_unverified"):
         state["last_success_at"] = now
     if result in ("failed", "rolled_back"):
         state["last_failure_at"] = now
@@ -332,7 +332,7 @@ UNIT
 }
 
 worker_idle() {
-  docker compose exec -T compute-worker python -c '
+  timeout 10s docker compose exec -T compute-worker python -c '
 import json, time
 from pathlib import Path
 s=json.loads(Path("/data/worker-runtime-status.json").read_text())
@@ -345,7 +345,7 @@ assert s.get("models", {}).get("running_tasks", 0) == 0
 }
 
 worker_identity() {
-  docker compose exec -T compute-worker python -c '
+  timeout 10s docker compose exec -T compute-worker python -c '
 import json, pathlib, re
 node = json.loads(pathlib.Path("/data/identity.json").read_text())["node_id"]
 assert isinstance(node, str) and re.fullmatch(r"[0-9a-f]{32}", node)
@@ -357,7 +357,7 @@ print(node)
 # host command protocol or new privilege is introduced. Secrets never leave
 # the protected TLS request body or appear in arguments/output.
 worker_drain_request() {
-  docker compose exec -T compute-worker python -c '
+  timeout 15s docker compose exec -T compute-worker python -c '
 import json, os, pathlib, sys, urllib.request
 from urllib.parse import urlsplit
 identity = json.loads(pathlib.Path("/data/identity.json").read_text())
@@ -389,7 +389,7 @@ release_worker_drain() {
 }
 
 worker_connected_since() {
-  docker compose exec -T compute-worker python -c '
+  timeout 10s docker compose exec -T compute-worker python -c '
 import json, pathlib, sys, time
 p=pathlib.Path("/data/worker-runtime-status.json")
 s=json.loads(p.read_text())
@@ -405,23 +405,86 @@ assert not revision or s.get("hardware", {}).get("build_revision") == revision
 }
 
 wait_connected() {
-  local started="$1"
+  local started="$1" deadline=$((SECONDS+180))
   for _ in $(seq 1 36); do
     if worker_connected_since "$started" "${2:-}"; then return 0; fi
+    if (( SECONDS >= deadline )); then break; fi
     sleep 5
   done
   return 1
 }
 
+worker_probe_model() {
+  timeout 10s docker compose exec -T compute-worker python -c '
+import json, pathlib, re
+models = json.loads(pathlib.Path("/data/worker-runtime-status.json").read_text())["models"]
+mid = models.get("active")
+if (models.get("ready") is True and isinstance(mid, str)
+        and re.fullmatch(r"[a-z][a-z0-9._-]{1,63}", mid)
+        and models.get("capabilities", {}).get(mid, {}).get("status") == "supported"):
+    print(mid)
+' 2>/dev/null || :
+}
+
+worker_probe_request() {
+  timeout 10s docker compose exec -T compute-worker python -c '
+import json, pathlib, sys, time
+from compute_worker_snapshot import write_snapshot
+write_snapshot(pathlib.Path("/data/update-probe-request.json"),
+    {"schema": 1, "id": sys.argv[1], "model": sys.argv[2], "expires_at": int(time.time()) + 240})
+' "$1" "$2" >/dev/null 2>&1
+}
+
+worker_probe_result() {
+  timeout 10s docker compose exec -T compute-worker python -c '
+import json, pathlib, sys
+p = pathlib.Path("/data/update-probe-result.json")
+if p.is_file() and p.stat().st_size <= 1024:
+    result = json.loads(p.read_text())
+    if result.get("id") == sys.argv[1] and result.get("status") in ("passed", "failed", "inconclusive"):
+        print(result["status"])
+' "$1" 2>/dev/null || :
+}
+
+clear_worker_probe() {
+  timeout 10s docker compose exec -T compute-worker python -c '
+import json, pathlib, sys
+p = pathlib.Path("/data/update-probe-request.json")
+try:
+    if json.loads(p.read_text()).get("id") == sys.argv[1]:
+        p.unlink()
+except (OSError, ValueError, TypeError):
+    pass
+' "$1" >/dev/null 2>&1 || :
+}
+
+run_worker_probe() {
+  local probe_id="$1" model="$2" outcome='' deadline=$((SECONDS+180))
+  if [[ -z "$probe_id" || -z "$model" ]] || ! worker_probe_request "$probe_id" "$model"; then
+    printf 'inconclusive'
+    return 0
+  fi
+  for _ in $(seq 1 36); do
+    outcome="$(worker_probe_result "$probe_id")"
+    case "$outcome" in passed|failed|inconclusive) break;; esac
+    if (( SECONDS >= deadline )); then break; fi
+    sleep 5
+  done
+  clear_worker_probe "$probe_id"
+  case "$outcome" in passed|failed) printf '%s' "$outcome";; *) printf 'inconclusive';; esac
+}
+
 check_update() {
   [[ $# -eq 0 ]] || die "Usage: updater --check WORKER_NAME"
   command -v flock >/dev/null || die "flock missing."
+  command -v timeout >/dev/null || die "timeout missing."
   check_service_image
   cd "$dir"
   exec 9>"$dir/.update.lock"
   flock -n 9 || { log "Another check is running; skipped."; return 0; }
   report_host_update_status checking none "$(update_source)"
   local cid old new started rollback_tag status expected_identity='' lease='' reply=''
+  local baseline_model='' probe_outcome='inconclusive' failure_reason='health_check_failed'
   cid="$(docker compose ps -q compute-worker 2>/dev/null || :)"
   old=''
   if [[ -n "$cid" ]]; then
@@ -492,6 +555,7 @@ check_update() {
       return 0
     fi
   fi
+  if [[ -n "$lease" ]]; then baseline_model="$(worker_probe_model)"; fi
   rollback_tag="simpleai-compute-rollback:${name,,}"
   if [[ -n "$old" ]] && ! docker image tag "$old" "$rollback_tag"; then
     release_worker_drain "$lease"
@@ -500,13 +564,25 @@ check_update() {
   fi
   log "New release detected: $new. Recreating only worker $name."
   started="$(date +%s)"
-  if docker compose up -d --no-build --no-deps --force-recreate --pull never compute-worker &&
+  if timeout --kill-after=5s 90s docker compose up -d --no-build --no-deps --force-recreate --pull never compute-worker &&
      wait_connected "$started" "$expected_identity"; then
-    rm -f -- "$dir/.update-rejected-image"
-    release_worker_drain "$lease"
-    log "Updated successfully; worker reconnected with the same identity."
-    report_host_update_status updated none "$(update_source)"
-    return 0
+    if [[ -n "$baseline_model" ]]; then
+      probe_outcome="$(run_worker_probe "$lease" "$baseline_model")"
+    fi
+    if [[ "$probe_outcome" != "failed" ]]; then
+      rm -f -- "$dir/.update-rejected-image"
+      release_worker_drain "$lease"
+      if [[ "$probe_outcome" == "passed" ]]; then
+        log "Updated successfully; same identity, fresh connection and inference self-test verified."
+        report_host_update_status updated none "$(update_source)"
+      else
+        log "Updated successfully at transport level; inference remains unverified (no baseline or inconclusive test)."
+        report_host_update_status updated_unverified inference_unverified "$(update_source)"
+      fi
+      return 0
+    fi
+    failure_reason='inference_check_failed'
+    log "Previously working model failed the post-update backend probe; rolling back."
   fi
   printf '%s\n' "$new" > "$dir/.update-rejected-image"
   chmod 600 "$dir/.update-rejected-image"
@@ -514,7 +590,7 @@ check_update() {
     log "New release failed health check; rolling back."
     docker image tag "$old" "$image"
     started="$(date +%s)"
-    docker compose up -d --no-build --no-deps --force-recreate --pull never compute-worker || {
+    timeout --kill-after=5s 90s docker compose up -d --no-build --no-deps --force-recreate --pull never compute-worker || {
       report_host_update_status failed rollback_failed "$(update_source)"
       die "Rollback container recreation failed. Check Docker logs."
     }
@@ -524,9 +600,9 @@ check_update() {
     }
     release_worker_drain "$lease"
     log "Rollback successful; failed release will not be retried until its digest changes."
-    report_host_update_status rolled_back health_check_failed "$(update_source)"
+    report_host_update_status rolled_back "$failure_reason" "$(update_source)"
   else
-    report_host_update_status failed health_check_failed "$(update_source)"
+    report_host_update_status failed "$failure_reason" "$(update_source)"
     die "First release failed; no previous image available for rollback."
   fi
 }

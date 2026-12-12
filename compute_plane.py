@@ -986,12 +986,12 @@ def _nonnegative_int(value: Any) -> int:
 
 
 _HOST_UPDATE_RESULTS = frozenset({
-    "unknown", "checking", "up_to_date", "updated", "deferred",
+    "unknown", "checking", "up_to_date", "updated", "updated_unverified", "deferred",
     "blocked", "rolled_back", "failed",
 })
 _HOST_UPDATE_ERRORS = frozenset({
     "none", "registry_unavailable", "release_invalid",
-    "health_check_failed", "rollback_failed", "config_invalid", "drain_unavailable", "drain_timeout",
+    "health_check_failed", "rollback_failed", "config_invalid", "drain_unavailable", "drain_timeout", "inference_unverified", "inference_check_failed",
 })
 _HOST_UPDATE_SOURCES = frozenset({"proxy", "scheduled_or_manual", "host"})
 _WSS_DISCONNECT_CODES = frozenset({

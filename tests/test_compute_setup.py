@@ -397,6 +397,7 @@ def test_auto_updater_rejects_invalid_worker_name_without_docker(tmp_path):
 
 def test_host_updater_only_recreates_worker_for_new_image_when_idle(tmp_path):
     """Stub Docker API to exercise no-op, busy and upgrade paths safely."""
+    import json
     import os
     import subprocess
     from pathlib import Path
@@ -431,6 +432,10 @@ elif a[:3] == ["compose", "exec", "-T"]:
         print("released" if a[-1] == "release" else "drained")
     elif 'print(node)' in cmd:
         print("a" * 32)
+    elif 'print(mid)' in cmd and os.environ.get("MOCK_PROBE_RESULT"):
+        print("qwen35-0.8b-q4")
+    elif 'print(result["status"])' in cmd:
+        print(os.environ.get("MOCK_PROBE_RESULT", "inconclusive"))
     # Only reject the newly updated container's connectivity check.
     if os.environ.get("MOCK_REJECT") == "1" and "assert s.get(\"connected\")" in " ".join(a):
         text = open(os.environ["MOCK_DOCKER_LOG"]).read()
@@ -471,6 +476,19 @@ elif a[:3] == ["image", "inspect", "--format"]:
     assert "Updated successfully" in upgraded.stdout
     assert "compose up -d --no-build --no-deps --force-recreate" in log.read_text()
     assert not (root / ".update-rejected-image").exists()
+    status = json.loads((root / ".host-updater-status.json").read_text())
+    assert status["last_result"] == "updated_unverified"
+
+    verified = run(MOCK_RELEASE="new", MOCK_PROBE_RESULT="passed")
+    assert verified.returncode == 0, verified.stderr
+    assert "inference self-test verified" in verified.stdout
+
+    regression = run(MOCK_RELEASE="new", MOCK_PROBE_RESULT="failed")
+    assert regression.returncode == 0, regression.stderr
+    assert "Rollback successful" in regression.stdout
+    status = json.loads((root / ".host-updater-status.json").read_text())
+    assert status["last_error"] == "inference_check_failed"
+    (root / ".update-rejected-image").unlink()
 
     # A failed image triggers rollback; the exact failed image ID is blocked
     # until a different upstream release arrives.
@@ -922,11 +940,11 @@ elif a[:2] == ["compose", "up"]:
     assert "compose up -d --no-build --no-deps --force-recreate --pull never compute-worker" in log
     import json
     report = json.loads((node / ".host-updater-status.json").read_text())
-    assert report["last_result"] == "updated"
+    assert report["last_result"] == "updated_unverified"
     assert report["last_source"] == "proxy"
     assert report["last_success_at"] > 0
     assert report["last_check_at"] > 0
-    assert report["last_error"] == "none"
+    assert report["last_error"] == "inference_unverified"
     assert (node / ".host-updater-status.json").stat().st_mode & 0o777 == 0o600
 
 

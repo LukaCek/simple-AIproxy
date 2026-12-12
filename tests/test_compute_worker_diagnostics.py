@@ -267,3 +267,40 @@ def test_full_exit_evidence_survives_authenticated_transport(tmp_path, monkeypat
         assert len(detail) > 120
         assert "exit_signal=9" in detail
         assert "cgroup_oom_kill_delta=1" in detail
+
+
+def test_update_drain_fences_new_leases_without_cancelling_existing(tmp_path, monkeypatch):
+    import asyncio
+    import compute_plane as plane
+    with fixture_client(tmp_path, monkeypatch) as client:
+        identity = enroll_node(client)
+        node_id = identity["node_id"]
+        body = {**identity, "lease": "a" * 32, "action": "acquire"}
+        assert client.post("/compute/update-drain", json={**body, "node_secret": "invalid"}).status_code == 401
+        with client.websocket_connect("/compute/ws") as ws:
+            ws.send_json({"type": "auth", "protocol": 1, **identity})
+            assert ws.receive_json()["type"] == "auth_ok"
+            with plane._reservation_lock:
+                plane._reservations[node_id] = "existing"
+            try:
+                reply = client.post("/compute/update-drain", json=body)
+                assert reply.status_code == 200
+                assert reply.json()["draining"] is True
+                assert reply.json()["drained"] is False
+                assert plane._reservations[node_id] == "existing"
+                assert client.post("/compute/update-drain",
+                                   json={**body, "lease": "b" * 32}).status_code == 409
+            finally:
+                plane._release(node_id, "existing")
+            assert client.post("/compute/update-drain", json=body).json()["drained"] is True
+            with pytest.raises(plane.ComputeQueueError):
+                asyncio.run(plane._reserve_pool([{"node_id": node_id}], timeout=0))
+        # Reconnection must not clear a persisted drain.
+        with client.websocket_connect("/compute/ws") as ws:
+            ws.send_json({"type": "auth", "protocol": 1, **identity})
+            assert ws.receive_json()["type"] == "auth_ok"
+            with pytest.raises(plane.ComputeQueueError):
+                asyncio.run(plane._reserve_pool([{"node_id": node_id}], timeout=0))
+            assert client.post("/compute/update-drain", json={**body, "action": "release"}).json()["draining"] is False
+            _, token, _, _, _ = asyncio.run(plane._reserve_pool([{"node_id": node_id}], timeout=0))
+            plane._release(node_id, token)

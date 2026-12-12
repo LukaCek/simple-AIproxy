@@ -69,6 +69,13 @@ def _node_reserved(node):
             or bool(_parallel_reservations.get(node)) or node in _parallel_pending)
 
 
+UPDATE_DRAIN_SECONDS = 900
+
+
+def _worker_draining(conn):
+    return getattr(conn, "update_drain_until", 0) > time.time()
+
+
 def admission_mode():
     config=getattr(core,"config_data",{})
     value=config.get("compute_admission_mode","shadow") if isinstance(config,dict) else "off"
@@ -455,6 +462,7 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_pr
                 if inference and payload is not None and allow_prefetch:
                     idle=[(e,c) for e,c in online if e["node_id"] not in earlier
                           and not _node_reserved(e["node_id"]) and not _worker_blocked(c,e,now)
+                          and not _worker_draining(c)
                           and not (c.maintenance_busy and now-c.last_telemetry_at<=30)]
                     if idle and all(not _warm_now(c,e,now) for e,c in idle):
                         costs=[cost(e,c,now) for e,c in idle]
@@ -466,6 +474,7 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_pr
                                 seconds=cost(e,c,now)
                                 started=_started_reservations.get(_reservations.get(node))
                                 if (node not in earlier and c.prefetch_capable and _warm_now(c,e,now)
+                                        and not _worker_draining(c)
                                         and not _worker_blocked(c,e,now)
                                         and rem is not None and seconds is not None and started
                                         and started[0] is c
@@ -488,7 +497,8 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_pr
                         ranked=sorted(online,key=pending_rank)
                     for e,conn in ranked:
                         node=e["node_id"]
-                        if node in earlier or (phase=="preferred_prefetch" and node!=preferred_prefetch):
+                        if (node in earlier or _worker_draining(conn)
+                                or (phase=="preferred_prefetch" and node!=preferred_prefetch)):
                             continue
                         if inference and _worker_blocked(conn,e,now):
                             continue
@@ -602,8 +612,8 @@ def _reserve_relocation(pool, source_node, source_conn, source_token, payload,
         return None
     plausible=[e for e in pool if e["node_id"]!=source_node
                and (c:=_connections.get(e["node_id"])) is not None
-               and not c.closed and not _node_reserved(e["node_id"])
-               and _warm_now(c,e,now)]
+               and not c.closed and not _worker_draining(c)
+               and not _node_reserved(e["node_id"]) and _warm_now(c,e,now)]
     if not plausible:
         return None
     eligible=[]
@@ -638,7 +648,7 @@ def _reserve_relocation(pool, source_node, source_conn, source_token, payload,
         for e in eligible:
             node=e["node_id"]
             c=_connections.get(node)
-            if (node in older or c is None or c.closed or _node_reserved(node)
+            if (node in older or c is None or c.closed or _worker_draining(c) or _node_reserved(node)
                     or c.maintenance_busy or not _warm_now(c,e,now) or _worker_blocked(c,e,now)):
                 continue
             key=workload_key(e["model"],payload,True)
@@ -782,6 +792,11 @@ def _setup() -> None:
         CREATE INDEX IF NOT EXISTS idx_compute_inference_request
             ON ComputeInferenceAttempts(request_id);
         """)
+        node_cols = {row["name"] for row in db.execute("PRAGMA table_info(ComputeNodes)")}
+        if "update_drain_until" not in node_cols:
+            db.execute("ALTER TABLE ComputeNodes ADD COLUMN update_drain_until INTEGER NOT NULL DEFAULT 0")
+        if "update_drain_lease" not in node_cols:
+            db.execute("ALTER TABLE ComputeNodes ADD COLUMN update_drain_lease TEXT NOT NULL DEFAULT ''")
         # Preserve the worker's original timestamp separately from proxy receipt.
         # Old rows remain unknown rather than falsely being labelled as real-time.
         event_cols = {row["name"] for row in db.execute("PRAGMA table_info(ComputeEvents)")}
@@ -1154,6 +1169,8 @@ def _public_node(row: dict[str, Any]) -> dict[str, Any]:
             _connections[row["id"]].last_update_notice
             if row["id"] in _connections else ""
         ),
+        "update_draining": bool(conn and _worker_draining(conn)),
+        "update_drain_until": _nonnegative_int(row.get("update_drain_until")),
         "allow_private": bool(row["allow_private"]), "revoked": bool(row["revoked"]),
         "hardware": hardware, "models": models, "last_seen": row["last_seen"],
     }
@@ -1214,6 +1231,7 @@ class NodeConnection:
     prepared_capable: bool = False
     ram_admission: dict = field(default_factory=dict)
     maintenance_busy: bool = False
+    update_drain_until: int = 0
     model_failures: dict = field(default_factory=dict)
     ram_cooldown_until: float = 0.0
     service_history: OrderedDict = field(default_factory=OrderedDict)
@@ -2493,6 +2511,52 @@ async def enroll(request: Request) -> dict[str, str]:
     return {"node_id": node_id, "node_secret": secret}
 
 
+@router.post("/compute/update-drain")
+async def update_drain(request: Request) -> dict[str, Any]:
+    """Authenticated worker may temporarily decline new leases for itself.
+
+    This is not a host-command channel. Persist the bounded lease across
+    proxy/worker reconnects, and never cancel a reserved inference.
+    """
+    if len(await request.body()) > 2048:
+        raise HTTPException(413, "Drain request too large")
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(400, "Invalid request")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Invalid request")
+    node_id, secret = body.get("node_id"), body.get("node_secret")
+    lease, action = body.get("lease"), body.get("action")
+    if (not isinstance(node_id, str) or not re.fullmatch(r"[0-9a-f]{32}", node_id)
+            or not isinstance(secret, str) or not 1 <= len(secret) <= 256):
+        raise HTTPException(401, "Invalid worker credentials")
+    if (not isinstance(lease, str) or not re.fullmatch(r"[0-9a-f]{32}", lease)
+            or action not in ("acquire", "release")):
+        raise HTTPException(400, "Invalid drain lease")
+    _setup()
+    now = int(time.time())
+    with _db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT secret_hash,revoked,update_drain_until,update_drain_lease "
+                         "FROM ComputeNodes WHERE id=?", (node_id,)).fetchone()
+        if not row or row["revoked"] or not secrets.compare_digest(row["secret_hash"], _hash(secret)):
+            raise HTTPException(401, "Invalid worker credentials")
+        if row["update_drain_until"] > now and row["update_drain_lease"] != lease:
+            raise HTTPException(409, "Another update drain lease is active")
+        until = now + UPDATE_DRAIN_SECONDS if action == "acquire" else 0
+        db.execute("UPDATE ComputeNodes SET update_drain_until=?,update_drain_lease=? WHERE id=?",
+                   (until, lease if until else "", node_id))
+    # No await between the durable write and fencing new reservations.
+    # The supported proxy has one coordinator event loop.
+    with _reservation_lock:
+        conn = _connections.get(node_id)
+        if conn:
+            conn.update_drain_until = until
+        drained = not _node_reserved(node_id)
+    return {"draining": bool(until), "drained": drained, "expires_at": until}
+
+
 @router.websocket("/compute/ws")
 async def compute_ws(ws: WebSocket):
     await ws.accept()
@@ -2514,6 +2578,7 @@ async def compute_ws(ws: WebSocket):
             await ws.close(code=1008)
             return
         conn = NodeConnection(ws=ws, node_id=node_id,
+                              update_drain_until=int(row.get("update_drain_until", 0)),
                               catalog_capable=(type(data.get("catalog_protocol")) is int
                                                and data["catalog_protocol"] == 1),
                               update_capable=(type(data.get("update_protocol")) is int

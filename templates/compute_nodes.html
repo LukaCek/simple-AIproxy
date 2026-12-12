@@ -117,6 +117,11 @@
         <p data-host-updater-history class="mt-1 text-slate-500"></p>
         <button type="button" data-repair-updater hidden class="mt-2 rounded-lg border px-3 py-2 text-xs" onclick="copyUpdaterRepair()">Copy updater repair command</button>
       </div>
+      <div class="mt-3 flex flex-wrap gap-2">
+        <button type="button" class="rounded-lg border px-3 py-2 text-xs" onclick="viewWorkerDiagnostics(this)">View diagnostics</button>
+        <button type="button" class="rounded-lg border px-3 py-2 text-xs" onclick="refreshWorkerStats(this)">Inference statistics (24h)</button>
+      </div>
+      <p data-worker-stats class="mt-2 text-xs text-slate-600" aria-live="polite"></p>
       <p data-node-busy class="mt-1 text-xs text-slate-500">
         Inference: {{ 'Busy' if node.models.get('busy') else 'Idle' }} ·
         {{ node.models.get('running_tasks', 0) }}/{{ node.models.get('concurrent_max', 1) }} active slots
@@ -435,6 +440,31 @@ document.getElementById("enroll").onclick = async () => {
     document.getElementById("token-panel").classList.remove("hidden");
   } catch(err) { show(err.message); }
 };
+function viewWorkerDiagnostics(button) {
+  const id=button.closest("[data-node-id]").dataset.nodeId;
+  const filter=document.getElementById("compute-event-node");
+  filter.value=id;
+  document.getElementById("compute-event-level").value="";
+  const panel=document.getElementById("compute-events").closest("details");
+  if(panel) { panel.open=true; panel.scrollIntoView({block:"start"}); }
+  refreshComputeEvents();
+}
+async function refreshWorkerStats(button) {
+  const card=button.closest("[data-node-id]");
+  const out=card.querySelector("[data-worker-stats]");
+  button.disabled=true; out.textContent="Loading…";
+  try {
+    const query=new URLSearchParams({node_id:card.dataset.nodeId,hours:"24"});
+    const res=await fetch("/admin/api/compute/inference-stats?"+query,{cache:"no-store"});
+    if(!res.ok) throw new Error("Statistics unavailable");
+    const data=await res.json(), c=data.counts;
+    out.textContent="24h attempts: "+c.succeeded+" succeeded · "+c.failed+" failed · "+c.cancelled+" cancelled · "+c.uncertain+" uncertain · "+c.running+" running. "+
+      "Generated tokens: "+(data.completion_tokens===null?"not measured":Number(data.completion_tokens).toLocaleString())+
+      " ("+data.completion_token_samples+"/"+c.succeeded+" successful attempts measured). Last retained success: "+
+      (data.last_success_at?new Date(data.last_success_at*1000).toLocaleString():"not recorded")+". Not billing data.";
+  } catch(err) { out.textContent="Statistics temporarily unavailable."; }
+  finally {button.disabled=false;}
+}
 function openWorkerSettings(button) {
   const panel=button.closest("[data-node-id]").querySelector(".compute-node-tools");
   if(panel) { panel.open=true; panel.scrollIntoView({block:"nearest"}); }
@@ -504,6 +534,12 @@ function refreshHostUpdater(node, card) {
   const state = node.models?.host_updater;
   const repair=card.querySelector("[data-repair-updater]");
   if(repair) repair.hidden=!!(state?.listener_active && state?.timer_enabled && state?.reported_at && node.online && Date.now()/1000-state.reported_at<=180);
+  if(!state && node.hardware?.installation_mode==="compose") {
+    if(repair) repair.hidden=true;
+    summary.textContent="External / platform-managed updates";
+    history.textContent="Update this Compose app on its host, keeping both persistent volumes.";
+    return;
+  }
   if(!state) {
     summary.textContent = "Not reported yet — host listener setup may be required.";
     history.textContent = node.online ?
@@ -597,7 +633,7 @@ function renderLiveWorkers(nodes) {
       "unloading":"Unloading model","command":"Running command","idle":"Idle","starting":"Starting",
       "connecting":"Connecting","disconnected":"Disconnected"};
     const warmModel=live ? live.loaded_model : m.active;
-    const state=n.revoked?"Revoked":!online(n)?"Offline":live ?
+    const state=n.revoked?"Revoked":!online(n)?"Offline":n.update_draining?"Draining for update":live ?
       (live.phase==="idle" ? (warmModel?"Ready / idle":errors?"Model errors":"Idle / not ready") : phases[live.phase]||"Active")
       :!fresh(n)?"Stale telemetry":testing.length?"Testing models":busy(n)?"Busy (basic telemetry)":m.ready?"Ready / idle":errors?"Model errors":"Not ready";
     let shell=cards.get(n.id);

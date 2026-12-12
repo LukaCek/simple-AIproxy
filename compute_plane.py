@@ -2834,7 +2834,16 @@ async def inference_stats(node_id: str = "", hours: int = Query(24, ge=1, le=168
             "SELECT id FROM ComputeInferenceAttempts WHERE started_at>=? "
             "AND (?='' OR node_id=?) AND outcome='running'",
             (cutoff, node_id, node_id)).fetchall()
-        earliest = db.execute("SELECT MIN(started_at) FROM ComputeInferenceAttempts").fetchone()[0]
+        earliest = db.execute("SELECT MIN(started_at) FROM ComputeInferenceAttempts WHERE (?='' OR node_id=?)", (node_id, node_id)).fetchone()[0]
+        last_success = db.execute(
+            "SELECT MAX(finished_at) FROM ComputeInferenceAttempts WHERE outcome='succeeded' AND (?='' OR node_id=?)",
+            (node_id, node_id)).fetchone()[0]
+        tokens = db.execute(
+            "SELECT SUM(tokens),COUNT(tokens) FROM ("
+            "SELECT CASE WHEN json_valid(phases_json) THEN json_extract(phases_json, '$.completion_tokens') END AS tokens "
+            "FROM ComputeInferenceAttempts WHERE outcome='succeeded' AND started_at>=? AND (?='' OR node_id=?)) "
+            "WHERE typeof(tokens)='integer' AND tokens BETWEEN 0 AND 10000000",
+            (cutoff, node_id, node_id)).fetchone()
     counts = {key: 0 for key in ("succeeded", "failed", "cancelled", "uncertain", "running")}
     metrics = {}
     for row in rows:
@@ -2850,7 +2859,8 @@ async def inference_stats(node_id: str = "", hours: int = Query(24, ge=1, le=168
     finished = sum(counts[k] for k in ("succeeded", "failed", "cancelled", "uncertain"))
     return {"counts": counts, "window_hours": hours, "total": finished + counts["running"],
             "success_rate": counts["succeeded"] / finished if finished else None,
-            "metrics": metrics, "collection_start": earliest,
+            "metrics": metrics, "collection_start": earliest, "last_success_at": last_success,
+            "completion_tokens": tokens[0], "completion_token_samples": tokens[1],
             "audit_write_failures_since_start": _audit_write_failures,
             "scope": "compute_attempts_started_in_window",
             "note": "Orphaned attempts are uncertain. First output is measured at proxy, not an exact token clock or client delivery receipt."}

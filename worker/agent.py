@@ -1447,9 +1447,9 @@ class Worker:
     @staticmethod
     def _inference_error_code(exc,stage):
         if isinstance(exc,httpx.TimeoutException):
-            return "backend_timeout"
+            return "backend_timeout" if stage=="backend" else "timeout"
         if isinstance(exc,httpx.TransportError):
-            return "backend_transport_error"
+            return "backend_transport_error" if stage=="backend" else "transport_error"
         code=error_code(exc)
         if code!="unknown_error":
             return code

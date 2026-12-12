@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fastapi.testclient import TestClient
+import pytest
 
 ADMIN = ("admin", "admin")
 
@@ -1860,8 +1861,9 @@ def test_reliability_protocol_heartbeat_and_worker_phase_audit(tmp_path,monkeypa
         identity=enroll_node(client)
         with client.websocket_connect("/compute/ws") as ws:
             ws.send_json({"type":"auth","protocol":1,"prefetch_protocol":1,
-                          "reliability_protocol":1,**identity})
-            assert ws.receive_json()["reliability_protocol"]==1
+                          "reliability_protocol":1,"prepared_protocol":1,**identity})
+            auth=ws.receive_json()
+            assert auth["reliability_protocol"]==1 and auth["prepared_protocol"]==1
             ws.send_json({"type":"telemetry","hardware":{},
                           "models":{"active":mid,"ready":True,
                                     "ram_admission":{mid:{"state":"warm","evictions":0,
@@ -1889,6 +1891,7 @@ def test_reliability_protocol_heartbeat_and_worker_phase_audit(tmp_path,monkeypa
                 assert response.content.endswith(frame+b"data: [DONE]\n\n")
             audit=client.get("/admin/api/compute/inference-attempts",auth=ADMIN).json()["attempts"][0]
             assert audit["outcome"]=="succeeded"
+            assert response.headers["X-Request-ID"]==audit["request_id"]
             assert audit["phases"]["load_ms"]==90
             assert audit["phases"]["backend_ms"]==20
             assert audit["phases"]["prompt_ms"]==12
@@ -1940,7 +1943,8 @@ def test_prepared_relocation_reserves_only_warm_idle_with_measured_gain(monkeypa
     asyncio.run(run())
 
 
-def test_forward_prepared_handoff_and_request_id(monkeypatch):
+@pytest.mark.parametrize("handoff",["retracted","denied","started","lost","timeout","cancelled"])
+def test_forward_prepared_handoff_and_request_id(monkeypatch,handoff):
     """Use actual reservations, forward_http and WSS message queues."""
     import asyncio
     import time
@@ -1977,7 +1981,23 @@ def test_forward_prepared_handoff_and_request_id(monkeypatch):
                 await q.put({"type":"accepted","queued":True})
                 cp._release("b",other)
             elif msg["type"]=="retract":
-                await q.put({"type":"retracted"})
+                if handoff=="retracted":
+                    await q.put({"type":"retracted"})
+                elif handoff in ("denied","started"):
+                    for kind in (("retract_denied","started") if handoff=="denied"
+                                 else ("started","retract_denied")):
+                        await q.put({"type":kind})
+                    await q.put({"type":"chunk","body":base64.b64encode(b'{"choices":[{"message":{"content":"OK"}}]}').decode()})
+                    await q.put({"type":"end","status":200})
+                elif handoff=="lost":
+                    a.closed=True
+                    await q.put(cp._TRANSPORT_LOST)
+                elif handoff=="cancelled":
+                    asyncio.current_task().cancel()
+                    await asyncio.sleep(0)
+                # timeout intentionally withholds the ACK.
+            elif msg["type"]=="cancel":
+                await q.put({"type":"cancelled"})
             else:
                 raise AssertionError(msg)
         async def send_b(msg):
@@ -1991,12 +2011,28 @@ def test_forward_prepared_handoff_and_request_id(monkeypatch):
         a.send=send_a
         b.send=send_b
         selected=[]
-        result=await cp.forward_http(ep("a"),payload,request_id="f"*32,candidates=[ep("a"),ep("b")],
-                                     queue_timeout=300,on_selected=lambda e:selected.append(e["node_id"]))
-        assert result.status_code==200 and result.headers["X-Request-ID"]=="f"*32
-        assert [(n,k) for n,k,_ in events]==[("a","run"),("a","retract"),("b","run")]
-        assert events[0][2]==events[1][2] and events[2][2]!=events[0][2]
-        assert selected==["a","b"]
+        async def call():
+            return await cp.forward_http(ep("a"),payload,request_id="f"*32,candidates=[ep("a"),ep("b")],
+                                         queue_timeout=300,on_selected=lambda e:selected.append(e["node_id"]))
+        if handoff in ("lost","timeout"):
+            with pytest.raises(cp.ComputeInferenceError) as err:
+                await call()
+            assert err.value.reason==("transport_lost" if handoff=="lost" else "prepared_retract_timeout")
+        elif handoff=="cancelled":
+            task=asyncio.create_task(call())
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            result=await call()
+            assert result.status_code==200 and result.headers["X-Request-ID"]=="f"*32
+        if handoff=="retracted":
+            assert [(n,k) for n,k,_ in events]==[("a","run"),("a","retract"),("b","run")]
+            assert events[0][2]==events[1][2] and events[2][2]!=events[0][2]
+            assert selected==["a","b"]
+        else:
+            assert all(n=="a" for n,k,_ in events)
+            assert [k for n,k,_ in events].count("run")==1
+            assert selected==["a"]
         assert cp._reservations=={"a":active} and not cp._prefetch_reservations
         cp._release("a",active)
         assert not cp._lease_predictions

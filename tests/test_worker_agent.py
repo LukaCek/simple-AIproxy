@@ -1070,8 +1070,10 @@ def test_parallel_worker_distinct_models_and_independent_cancellation(tmp_path, 
     monkeypatch.setattr(agent,"CATALOG",catalog)
     worker.policy=list(catalog)
     ready=set(catalog)
-    runtimes={m:SimpleNamespace(last_used=0,hits=0) for m in catalog}
-    worker._runtime=SimpleNamespace(get=lambda mid,*_:runtimes[mid],hits=0)
+    from worker.runtime_manager import RuntimeManager,Runtime
+    runtimes={m:Runtime(m,i,(),0,1) for i,m in enumerate(catalog)}
+    worker._runtime=RuntimeManager(4,10000,lambda:8*1024**3,lambda:8*1024**3,lambda:0,lambda:0)
+    worker._runtime.get=lambda mid,*_:runtimes[mid]
     monkeypatch.setattr(worker,"_runtime_fingerprint",lambda mid:mid)
     monkeypatch.setattr(worker,"_model_ready",lambda mid:mid in ready)
     monkeypatch.setattr(worker,"_sync_runtime",lambda *_:None)

@@ -957,7 +957,8 @@ async def chat_completions(
         request_id=request_id,
     )
     if queue_failed:
-        last_queue_error.headers={"X-Request-ID":request_id,"X-Compute-Error":last_queue_error.reason}
+        last_queue_error.headers={**(last_queue_error.headers or {}),"X-Request-ID":request_id,
+                                  "X-Compute-Error":last_queue_error.reason}
         raise last_queue_error
     raise HTTPException(
         status_code=status.HTTP_502_BAD_GATEWAY,

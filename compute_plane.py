@@ -32,7 +32,7 @@ from compute_catalog import (CATALOG, BUILTIN_CATALOG, MAX_CATALOG_MODELS,
 from compute_hf_catalog import lookup_gguf_models
 from compute_worker_diagnostics import describe as describe_worker_diagnostic, validate as validate_worker_diagnostic
 from compute_placement import models_for_node
-from compute_scheduler import auto_candidates as select_auto_candidates, service_estimate, workload_key, observed_remaining, estimate_tokens
+from compute_scheduler import auto_candidates as select_auto_candidates, service_estimate, workload_key, observed_remaining, estimate_tokens, measured_service, predicted_remaining
 from compute_setup import compose_text, env_text, validate_setup
 from worker.concurrency_calibration import evaluate as evaluate_concurrency, TTL as CALIBRATION_TTL, BUDGET as CALIBRATION_BUDGET, TOKENS as CALIBRATION_TOKENS, ROUNDS as CALIBRATION_ROUNDS
 
@@ -339,10 +339,7 @@ def _lease_remaining(node,conn,now,*,observed=False, include_prepared=False):
     age=max(0,now-item["started"])
     if observed:
         return observed_remaining(conn.service_history.get(item["key"],()),age,now)
-    seconds=item["estimate"]
-    if seconds is None or age>=seconds:
-        return None
-    return seconds-age
+    return predicted_remaining(getattr(conn,"service_history",{}).get(item["key"],()),age,now,item["estimate"])
 
 
 def _note_lease(node,token,conn,key,estimate,prefetched):
@@ -397,10 +394,14 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_pr
     def cost(e,c,now):
         warm=_warm_now(c,e,now)
         estimates=profiles[e["node_id"]]
+        key,baseline=estimates[warm]
+        actual=measured_service(getattr(c,"service_history",{}).get(key,()),now)
+        if actual is not None:
+            return actual
         measured=_ram_plan(c,e.get("model"),now).get("load_estimate_ms")
         if not warm and measured is not None and estimates[True][1] is not None:
             return estimates[True][1]+measured/1000
-        return estimates[warm][1]
+        return baseline
     with _reservation_lock:
         if len(_queue_waiters) >= _MAX_QUEUE:
             _queue_counts["full"] += 1
@@ -542,8 +543,8 @@ async def _reserve_pool(candidates, *, timeout=None, disconnected=None, allow_pr
                             _queue_counts["prefetched"]+=1
                         if inference and payload is not None:
                             resident=_warm_now(conn,e,now)
-                            key,seconds=profiles[node][resident]
-                            _note_lease(node,token,conn,key,seconds,prefetch)
+                            key,_=profiles[node][resident]
+                            _note_lease(node,token,conn,key,cost(e,conn,now),prefetch)
                             _lease_predictions[token]["global_queue_ms"]=(now-enqueued_at)*1000
                             _lease_predictions[token]["enqueued_at"]=enqueued_at
                             _queue_counts["warm_assigned" if resident else "cold_assigned"]+=1
@@ -640,7 +641,10 @@ def _reserve_relocation(pool, source_node, source_conn, source_token, payload,
             if (node in older or c is None or c.closed or _node_reserved(node)
                     or c.maintenance_busy or not _warm_now(c,e,now) or _worker_blocked(c,e,now)):
                 continue
-            seconds=service_estimate(e,payload,warm=True)
+            key=workload_key(e["model"],payload,True)
+            seconds=measured_service(c.service_history.get(key,()),now)
+            if seconds is None:
+                seconds=service_estimate(e,payload,warm=True)
             if seconds is not None and current-(seconds+2)>=max(5.,current*.20):
                 choices.append((seconds,node,e,c))
         if not choices:

@@ -39,3 +39,10 @@ eviction considers decaying demand across unload/reload, not just hits since
 last load. No RAM admission formula, reservation ledger, protected runtime
 or CPU limit is relaxed. Demand is bounded to 128 model records per worker;
 it is an in-memory heuristic, including maintenance use.
+
+Service estimates now prefer recent matching successful lease measurements
+when at least four exist, including conditional remaining duration for a
+still-running lease. Otherwise the bounded benchmark estimate is used.
+The existing stricter admission-shadow estimator remains separate.
+Regression coverage includes positive ACK, denial, promotion winning the
+race, lost transport, missing ACK and caller cancellation.

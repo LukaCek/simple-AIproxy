@@ -3200,7 +3200,8 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
     final_status = last_queue_error.status_code if queue_failed else 502
     insert_log(api_key_value, api_key_name, requested_model, requested_model, str(last_endpoint.get("name", "unknown")), str(last_endpoint.get("model", "unknown")), final_status, started_at, None, ended_at, first_ms, total_ms, prompt_text, None, last_error, request_id=request_id)
     if queue_failed:
-        last_queue_error.headers={"X-Request-ID":request_id,"X-Compute-Error":last_queue_error.reason}
+        last_queue_error.headers={**(last_queue_error.headers or {}),"X-Request-ID":request_id,
+                                  "X-Compute-Error":last_queue_error.reason}
         raise last_queue_error
     raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=last_error or "All provider endpoints failed")
 

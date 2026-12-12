@@ -2038,3 +2038,26 @@ def test_forward_prepared_handoff_and_request_id(monkeypatch,handoff):
         assert not cp._lease_predictions
         assert not a.pending and not b.pending
     asyncio.run(run())
+
+
+def test_rename_worker_preserves_identity_and_trust(tmp_path,monkeypatch):
+    from compute_plane import _record
+    with fixture_client(tmp_path,monkeypatch) as client:
+        identity=enroll_node(client)
+        node=identity["node_id"]
+        url=f"/admin/api/compute/nodes/{node}/rename"
+        before=_record(node)
+        assert client.post(url,auth=ADMIN,json={"name":"New"}).status_code==403
+        headers={"X-SimpleAI-Admin-Action":"1"}
+        for bad in ("", " "*3,"x"*81,"bad\nname",123):
+            assert client.post(url,auth=ADMIN,headers=headers,json={"name":bad}).status_code==400
+        result=client.post(url,auth=ADMIN,headers=headers,json={"name":"  Vidov računalnik  "})
+        assert result.status_code==200 and result.json()["name"]=="Vidov računalnik"
+        after=_record(node)
+        assert after["id"]==before["id"] and after["secret_hash"]==before["secret_hash"]
+        assert after["allow_private"]==before["allow_private"]
+        with client.websocket_connect("/compute/ws") as ws:
+            ws.send_json({"type":"auth","protocol":1,**identity})
+            assert ws.receive_json()["type"]=="auth_ok"
+        client.post(f"/admin/api/compute/nodes/{node}/revoke",auth=ADMIN,headers=headers)
+        assert client.post(url,auth=ADMIN,headers=headers,json={"name":"Revoked"}).status_code==404

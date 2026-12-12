@@ -12,8 +12,19 @@ if [[ ! "$origin" =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]]; then
 fi
 command -v docker >/dev/null && command -v curl >/dev/null ||
   { echo "Docker and curl are required." >&2; exit 1; }
-docker info >/dev/null 2>&1 ||
-  { echo "Docker is not accessible for this user. Re-login after group permission changes." >&2; exit 1; }
+if ! docker info >/dev/null 2>&1; then
+  # The account may already be authorized but this terminal has stale groups.
+  # Repair never adds the account to a root-equivalent group.
+  if [[ "${SIMPLEAI_REPAIR_GROUP_REENTRY:-}" != 1 && -z "${DOCKER_HOST:-}" &&
+        "$(stat -c %G /var/run/docker.sock 2>/dev/null || :)" == docker ]] &&
+     command -v sg >/dev/null &&
+     id -nG "$(id -un)" | tr ' ' '\n' | grep -qx docker; then
+    export SIMPLEAI_REPAIR_GROUP_REENTRY=1
+    exec sg docker -c "curl -fsSL '$origin/compute/enable-auto-updates.sh' | bash -o pipefail -s -- '$origin'"
+  fi
+  echo "Docker is not accessible for this user. Re-login after group permission changes." >&2
+  exit 1
+fi
 
 root="$HOME/.local/share/simpleai-compute"
 shopt -s nullglob

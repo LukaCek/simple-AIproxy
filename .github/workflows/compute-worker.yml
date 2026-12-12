@@ -88,7 +88,7 @@ jobs:
           python-version: "3.11"
       - name: Check Python syntax and test control plane
         run: |
-          python -m compileall -q compute_catalog.py compute_worker_diagnostics.py compute_hf_catalog.py compute_worker_storage.py compute_worker_release.py compute_plane.py compute_scheduler.py compute_placement.py compute_setup.py compute_worker_snapshot.py worker/agent.py worker/tui.py compute_staging_smoke.py compute_staging_auto_smoke.py compute_staging_dynamic_smoke.py
+          python -m compileall -q compute_catalog.py compute_worker_diagnostics.py compute_hf_catalog.py compute_worker_storage.py compute_worker_release.py compute_plane.py compute_scheduler.py compute_placement.py compute_setup.py compute_worker_snapshot.py worker/agent.py worker/tui.py worker/healthcheck.py compute_staging_smoke.py compute_staging_auto_smoke.py compute_staging_dynamic_smoke.py
           bash -n worker/install.sh
           bash -n worker/auto-update.sh
           bash -n worker/enable-auto-updates.sh
@@ -102,6 +102,8 @@ jobs:
           python -m worker.tui --once > /tmp/simpleai-tui-snapshot.txt
           grep -q 'Compute Worker' /tmp/simpleai-tui-snapshot.txt
           docker compose --env-file worker/.env.example -f worker/docker-compose.yml config --quiet
+          python -c 'from compute_setup import validate_setup,compose_text; print(compose_text(validate_setup({"name":"nas-test","proxy_url":"https://example.invalid"}), enrollment_token="a"*40))' > /tmp/worker-nas-compose.yml
+          docker compose -f /tmp/worker-nas-compose.yml config --quiet
           docker compose --env-file deploy/compute-staging.env.example -f deploy/compute-staging.compose.yml config --quiet
           docker compose -f deploy/oblak-test-proxy-worker/docker-compose.yml config --quiet
           docker compose -f deploy/home-compute-test.compose.yml config --quiet
@@ -135,8 +137,16 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: WORKER_BUILD_REVISION=${{ github.sha }}
           push: false
+          load: true
+          tags: simpleai-worker:ci
           cache-from: type=gha,scope=compute-worker-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=compute-worker-${{ matrix.arch }}
+
+      - name: Run native worker image sanity checks
+        run: |
+          docker run --rm --network none --entrypoint /usr/local/bin/llama-server simpleai-worker:ci --version
+          docker run --rm --network none --entrypoint python simpleai-worker:ci -c 'import time; from pathlib import Path; from compute_worker_snapshot import STATUS_FILE,write_snapshot; import healthcheck; p=Path("/data"); assert not healthcheck.healthy(p); write_snapshot(p/STATUS_FILE,{"schema":1,"updated_at":time.time()}); assert healthcheck.healthy(p); assert not healthcheck.healthy(p,now=time.time()+180)'
+          docker image inspect simpleai-worker:ci --format '{{json .Config.Healthcheck}}' | grep -q healthcheck.py
 
   build-worker:
     needs: verify

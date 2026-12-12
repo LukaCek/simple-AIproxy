@@ -140,29 +140,96 @@ jobs:
 
   build-worker:
     needs: verify
-    runs-on: ubuntu-latest
     if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    name: publish-worker (${{ matrix.arch }} native)
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
+      - name: Build and push architecture by digest
+        id: build
+        uses: docker/build-push-action@v6
         with:
           context: .
           file: worker/Dockerfile
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ matrix.platform }}
           build-args: WORKER_BUILD_REVISION=${{ github.sha }}
-          push: true
-          tags: |
-            ghcr.io/lukacek/simple-aiproxy-worker:latest
-            ghcr.io/lukacek/simple-aiproxy-worker:${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          outputs: type=image,name=ghcr.io/lukacek/simple-aiproxy-worker,push-by-digest=true,name-canonical=true,push=true
+          cache-from: |
+            type=gha,scope=compute-worker-${{ matrix.arch }}
+            type=gha
+          cache-to: type=gha,mode=max,scope=compute-worker-${{ matrix.arch }}
+      - name: Record published digest
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          mkdir -p /tmp/worker-digests
+          printf '%s\n' "$IMAGE_DIGEST" > /tmp/worker-digests/${{ matrix.arch }}.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: worker-digest-${{ matrix.arch }}
+          path: /tmp/worker-digests/${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-index:
+    needs: build-worker
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: worker-digest-*
+          path: /tmp/worker-digests
+          merge-multiple: true
+      - name: Publish complete multiarch revision and latest
+        env:
+          IMAGE: ghcr.io/lukacek/simple-aiproxy-worker
+          REVISION: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          amd64="$(cat /tmp/worker-digests/amd64.txt)"
+          arm64="$(cat /tmp/worker-digests/arm64.txt)"
+          [[ "$amd64" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$arm64" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$amd64" != "$arm64" ]]
+          docker buildx imagetools create --tag "$IMAGE:$REVISION" "$IMAGE@$amd64" "$IMAGE@$arm64"
+          docker buildx imagetools inspect --raw "$IMAGE:$REVISION" > /tmp/worker-index.json
+          python - <<'PY'
+          import json
+          with open("/tmp/worker-index.json") as f:
+              index = json.load(f)
+          platforms = sorted(m["platform"]["architecture"] for m in index["manifests"]
+                             if m.get("platform", {}).get("os") == "linux")
+          assert platforms == ["amd64", "arm64"], platforms
+          PY
+          # Never publish a partial architecture set to the updater channel.
+          docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE:$REVISION"

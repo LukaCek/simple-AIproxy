@@ -225,6 +225,18 @@ def memory_safety_margin() -> int:
 
 
 MODEL_ERROR_RETRY_SECONDS = 60 * 60
+MAX_MODEL_ERROR_RETRY_SECONDS = 24 * 60 * 60
+MAX_MODEL_FAILURE_COUNT = 8
+
+
+def model_retry_delay(previous):
+    """Bound repeated automatic failures; success or changed policy resets state."""
+    count = previous.get("failure_count", 1)
+    if type(count) is not int:
+        count = 1
+    count = max(1, min(MAX_MODEL_FAILURE_COUNT, count))
+    return min(MAX_MODEL_ERROR_RETRY_SECONDS,
+               MODEL_ERROR_RETRY_SECONDS * 2 ** (count - 1))
 
 
 def should_test_model(previous, *, force=False, now=None):
@@ -243,7 +255,7 @@ def should_test_model(previous, *, force=False, now=None):
         current = int(time.time()) if now is None else now
         last = previous.get("tested_at")
         return (type(last) is not int or last > current or
-                current - last >= MODEL_ERROR_RETRY_SECONDS)
+                current - last >= model_retry_delay(previous))
     return True
 
 
@@ -901,7 +913,19 @@ class Worker:
             pass
 
     def mark_model(self, mid, status, reason="", seconds=0, benchmark=None):
+        previous = self.capabilities.get(mid, {})
+        failures = previous.get("failure_count", 0)
+        if type(failures) is not int:
+            failures = 0
+        # The intermediate "testing" state must preserve the backoff history.
+        # Successful tests clear it. Unsupported models already have no retry.
+        failures = max(0, min(MAX_MODEL_FAILURE_COUNT, failures))
+        if status == "error":
+            failures = min(MAX_MODEL_FAILURE_COUNT, failures + 1)
+        elif status in ("supported", "unsupported"):
+            failures = 0
         self.capabilities[mid] = {
+            "failure_count": failures,
             "status": status, "reason": str(reason)[:240],
             "test_seconds": round(float(seconds), 2),
             "tested_at": int(time.time()),

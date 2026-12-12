@@ -1212,3 +1212,14 @@ def test_typed_backend_errors_are_sanitized():
     assert agent.Worker._inference_error_code(agent.httpx.RemoteProtocolError("private response"),"backend")=="backend_transport_error"
     assert agent.Worker._inference_error_code(RuntimeError("llama.cpp HTTP 503"),"backend")=="backend_http_server_error"
     assert agent.Worker._inference_error_code(RuntimeError("Prefetch deadline expired"),"prepare")=="prefetch_expired"
+
+
+def test_repeated_model_failures_back_off_with_cap():
+    now = 123456
+    for failures, hours in ((1, 1), (2, 2), (3, 4), (5, 16), (8, 24), (999, 24)):
+        previous = {"status": "error", "tested_at": now, "failure_count": failures}
+        assert agent.model_retry_delay(previous) == hours * 3600
+        assert not agent.should_test_model(previous, now=now + hours * 3600 - 1)
+        assert agent.should_test_model(previous, now=now + hours * 3600)
+        assert agent.should_test_model(previous, force=True, now=now)
+    assert agent.model_retry_delay({"failure_count": "invalid"}) == 3600

@@ -521,6 +521,9 @@ with open(os.environ["MOCK_ACTIONS"], "a") as f:
 ''')
     systemctl.chmod(0o700)
 
+    probe = commands / "systemd-run"
+    probe.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$MOCK_ACTIONS\"\nexit \"$PROBE_RESULT\"\n")
+    probe.chmod(0o700)
     loginctl = commands / "loginctl"
     loginctl.write_text("#!/bin/sh\nprintf 'yes\\n'\n")
     loginctl.chmod(0o700)
@@ -532,12 +535,20 @@ with open(os.environ["MOCK_ACTIONS"], "a") as f:
     env = {**os.environ,
            "HOME": str(home),
            "PATH": str(commands) + os.pathsep + os.environ.get("PATH", ""),
+           "PROBE_RESULT": "0",
            "MOCK_UPDATE_SOURCE": str(script),
            "MOCK_ACTIONS": str(actions)}
     completed = subprocess.run(
         ["bash", str(script), "--install", "demo", "https://proxy.example.com"],
         env=env, capture_output=True, text=True, timeout=25)
     assert completed.returncode == 0, completed.stderr
+    assert "--probe demo" in actions.read_text()
+    failed = subprocess.run(
+        ["bash", str(script), "--install", "demo", "https://proxy.example.com"],
+        env={**env, "PROBE_RESULT":"1"}, capture_output=True, text=True, timeout=25)
+    assert failed.returncode != 0
+    assert "Background Docker check failed" in failed.stderr
+    assert "Automatic updates enabled" not in failed.stdout
     assert "Automatic updates enabled" in completed.stdout
     assert (root / "models.marker").read_text() == "KEEP MODEL STATE"
     copied = root / "auto-update.sh"

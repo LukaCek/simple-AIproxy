@@ -429,13 +429,12 @@ PY
 docker compose up -d --no-build --force-recreate >/dev/null \
   || fail "Enrollment saved, but secure token-cleanup restart failed. Inspect Docker logs."
 
-info "Worker installed: $INSTALL_DIR"
+info "Worker enrolled: $INSTALL_DIR"
 info "Identity preserved in its own Docker volume; one-time setup code removed."
 if [[ "${SIMPLEAI_DOCKER_GROUP_REENTRY:-}" == 1 ]]; then
   info "IMPORTANT: the new Docker group is active inside this installer session."
   info "Log out and log back in (or reboot once) before using 'simpleai-tui' from"
-  info "your original terminal. A reboot is recommended so the persistent"
-  info "systemd user auto-update timer also inherits the new Docker group."
+  info "your original terminal. The updater verifies background Docker access separately."
 fi
 info "Check Compute Nodes in the proxy; public requests are allowed by default,"
 info "but PRIVATE access remains disabled until explicitly approved."
@@ -444,16 +443,19 @@ info "Inspect logs: cd '$INSTALL_DIR' && docker compose logs --tail=80 compute-w
 # Host-side updater: no Docker socket is mounted into the worker container.
 # A user systemd timer survives SSH logouts via one-time linger approval.
 # Skip auto updates for the isolated local-test image.
+UPDATER_READY=1
 if grep -Fq 'simpleai-home-test/worker:local' docker-compose.yml; then
   info "Local-test image: automatic production-image updates are disabled."
 else
   info "Configuring unattended updates (this may request one-time sudo for systemd linger)..."
   if curl -fsSL --connect-timeout 10 --max-time 30 "$PROXY_ORIGIN/compute/auto-update.sh" |
        bash -s -- --install "$(basename "$INSTALL_DIR")" "$PROXY_ORIGIN"; then
-    info "Automatic updates active: checks four times per day with rollback on failure."
+    info "Automatic updates active: verified background Docker access, release listener and backup timer."
   else
-    info "WARNING: automatic updates are NOT active. Worker still runs normally."
-    info "Review systemd setup above; automated updates must be enabled once."
+    UPDATER_READY=0
+    info "WARNING: enrollment succeeded, but unattended setup is INCOMPLETE."
+    info "Do not create a new worker or enrollment. Repair the existing installation:"
+    info "curl -fsSL $PROXY_ORIGIN/compute/enable-auto-updates.sh -o /tmp/simpleai-update.sh && bash /tmp/simpleai-update.sh $PROXY_ORIGIN"
   fi
 fi
 
@@ -559,7 +561,7 @@ SIMPLEAI_TUI_LAUNCHER
 if install_tui_shortcut; then
   info "TUI shortcut installed: simpleai-tui"
   info "Later, from any directory, run 'simpleai-tui' (or 'simpleai-tui <worker-name>')."
-  if [[ -r /dev/tty && -w /dev/tty ]]; then
+  if [[ "$UPDATER_READY" == 1 && -r /dev/tty && -w /dev/tty ]]; then
     info "Opening interactive TUI automatically. Press q to return to the shell."
     # The installer was piped to Bash. Reopen the real terminal: Compose and
     # the TUI both require stdin/stdout to be TTYs, not the curl input pipe.
@@ -573,3 +575,8 @@ else
   info "Warning: worker registered, but shortcut installation was skipped."
   info "TUI remains available: cd '$INSTALL_DIR' && docker compose exec compute-worker python tui.py"
 fi
+
+if [[ "$UPDATER_READY" != 1 ]]; then
+  fail "Worker enrolled; automatic management is incomplete. Use the repair command above (do not re-enroll)."
+fi
+info "Setup complete. Manage this worker from the proxy Workers page."

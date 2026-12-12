@@ -18,6 +18,21 @@ dir="$root/$name"
 [[ -d "$dir" && ! -L "$dir" && -f "$dir/docker-compose.yml" ]] ||
   die "No installed worker at $dir"
 
+# A user systemd manager started before usermod can have stale groups even
+# when the installing shell can access Docker. Re-enter ONLY an existing,
+# explicitly authorized local docker group. Never grant membership or sudo.
+ensure_background_docker() {
+  docker info >/dev/null 2>&1 && return 0
+  if [[ "${SIMPLEAI_UPDATER_GROUP_REENTRY:-}" != 1 && -z "${DOCKER_HOST:-}" &&
+        "$(stat -c %G /var/run/docker.sock 2>/dev/null || :)" == docker ]] &&
+     command -v sg >/dev/null &&
+     id -nG "$(id -un)" | tr ' ' '\n' | grep -qx docker; then
+    export SIMPLEAI_UPDATER_GROUP_REENTRY=1
+    exec sg docker -c 'exec bash "$HOME/.local/share/simpleai-compute/'"$name"'/auto-update.sh" '"$mode"' '"$name" </dev/null
+  fi
+  die "Background Docker access unavailable. Check daemon and account permissions; no privileges were changed."
+}
+
 # Keep host update status on the host even when the container is offline.
 # The listener mirrors this bounded, secret-free snapshot into the existing
 # /data volume. Neither side gets a Docker socket or arbitrary host commands.
@@ -293,6 +308,11 @@ UNIT
 
   systemctl --user daemon-reload ||
     die "Unable to connect to systemd user manager."
+  # Verify the actual background execution environment, not the current
+  # interactive shell (which can have a different effective docker group).
+  command -v systemd-run >/dev/null || die "systemd-run is required to verify unattended Docker access."
+  systemd-run --user --wait --collect --quiet /bin/bash "$dest" --probe "$name" ||
+    die "Background Docker check failed. If Docker membership was just granted and sg is unavailable, log out/in once or reboot, then run the repair command. Worker identity is preserved."
   systemctl --user enable --now "simpleai-compute-update@$name.timer" ||
     die "Timer could not be enabled. Check 'systemctl --user status simpleai-compute-update@$name.timer'."
   systemctl --user is-active --quiet "simpleai-compute-update@$name.timer" ||
@@ -512,8 +532,15 @@ case "$mode" in
       die "Unknown install option."
     install_timer "$3" "${4:-}"
     ;;
+  --probe)
+    [[ $# -eq 2 ]] || die "Usage: updater --probe WORKER_NAME"
+    ensure_background_docker
+    check_service_image
+    log "Background Docker access verified."
+    ;;
   --check)
     [[ $# -eq 2 ]] || die "Usage: updater --check WORKER_NAME"
+    ensure_background_docker
     check_update
     ;;
   --status)
@@ -523,6 +550,7 @@ case "$mode" in
     ;;
   --listen)
     [[ $# -eq 2 ]] || die "Usage: updater --listen WORKER_NAME"
+    ensure_background_docker
     listen_update_requests
     ;;
   *) die "Usage: updater --install WORKER_NAME https://YOUR_PROXY | --check WORKER_NAME | --status WORKER_NAME" ;;

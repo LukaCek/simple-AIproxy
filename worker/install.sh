@@ -266,8 +266,8 @@ trap cleanup EXIT
 # A random-token hash is only a local lookup key, never an auth credential.
 INSTALL_DIR="$(python3 - "$ENROLLMENT_CODE" "$PROXY_ORIGIN" <<'PY'
 import hashlib, pathlib, re, sys
-digest = hashlib.sha256(sys.argv[1].encode()).hexdigest()
 origin = sys.argv[2]
+digest = hashlib.sha256((sys.argv[1] + '\0' + origin).encode()).hexdigest()
 base = pathlib.Path.home() / '.local' / 'share' / 'simpleai-compute'
 matches = []
 if base.is_dir() and not base.is_symlink():
@@ -281,10 +281,10 @@ if base.is_dir() and not base.is_symlink():
                 continue
             if marker.read_text().strip() != digest:
                 continue
-            origins = [line.partition('=')[2] for line in env.read_text().splitlines()
-                       if line.startswith('SIMPLEAI_PROXY_URL=')]
-            if origins == [origin]:
-                matches.append(target)
+            # The installer origin and configured worker endpoint can differ
+            # in an isolated staging deployment or a multi-domain installation.
+            # The lookup hash binds the original trusted bootstrap origin.
+            matches.append(target)
         except (OSError, UnicodeError):
             continue
 if len(matches) > 1:
@@ -415,11 +415,7 @@ tokens = [line.partition('=')[2] for line in env.splitlines()
           if line.startswith('WORKER_ENROLLMENT_TOKEN=')]
 if len(tokens) != 1 or not re.fullmatch(r'[A-Za-z0-9_-]{32,128}', tokens[0]):
     raise SystemExit('Invalid bootstrap enrollment credential')
-origins = [line.partition('=')[2] for line in env.splitlines()
-           if line.startswith('SIMPLEAI_PROXY_URL=')]
-if origins != [origin]:
-    raise SystemExit('Bootstrap proxy does not match the requested origin')
-digest = hashlib.sha256(tokens[0].encode()).hexdigest()
+digest = hashlib.sha256((tokens[0] + '\0' + origin).encode()).hexdigest()
 # Publish the complete project atomically, never a half-written directory.
 temporary = pathlib.Path(tempfile.mkdtemp(prefix='.setup-', dir=base))
 try:
@@ -442,6 +438,10 @@ fi
 
 info "Worker configuration: $INSTALL_DIR"
 cd "$INSTALL_DIR"
+command -v flock >/dev/null 2>&1 || fail "flock is required for safe installer/update coordination."
+# Same lock used by the host updater, released before installing its services.
+exec 9>"$INSTALL_DIR/.update.lock"
+flock -n 9 || fail "Another installer or update is active for this worker; retry the same link later."
 
 if grep -q 'simpleai-home-test/worker:local' docker-compose.yml; then
   docker image inspect simpleai-home-test/worker:local >/dev/null 2>&1 \
@@ -496,6 +496,26 @@ if new != ''.join(lines):
         pathlib.Path(filename).unlink(missing_ok=True)
 PY
 
+# Identity alone does not establish a working WSS session.
+CONNECTED=0
+info "Verifying a fresh authenticated worker connection..."
+for _attempt in $(seq 1 30); do
+  if docker compose exec -T compute-worker python -c '
+import json, pathlib, time
+s = json.loads(pathlib.Path("/data/worker-runtime-status.json").read_text())
+assert s.get("connected") is True
+assert 0 <= time.time() - s["updated_at"] <= 30
+' >/dev/null 2>&1; then
+    CONNECTED=1
+    break
+  fi
+  sleep 2
+done
+if [[ "$CONNECTED" != 1 ]]; then
+  info "WARNING: local identity exists but connection is not verified. The worker will keep retrying."
+fi
+flock -u 9
+exec 9>&-
 info "Worker enrolled: $INSTALL_DIR"
 info "Identity preserved in its own Docker volume; consumed setup code removed from .env."
 if [[ "${SIMPLEAI_DOCKER_GROUP_REENTRY:-}" == 1 ]]; then
@@ -628,7 +648,7 @@ SIMPLEAI_TUI_LAUNCHER
 if install_tui_shortcut; then
   info "TUI shortcut installed: simpleai-tui"
   info "Later, from any directory, run 'simpleai-tui' (or 'simpleai-tui <worker-name>')."
-  if [[ "$UPDATER_READY" == 1 && -r /dev/tty && -w /dev/tty ]]; then
+  if [[ "$UPDATER_READY" == 1 && "$CONNECTED" == 1 && -r /dev/tty && -w /dev/tty ]]; then
     info "Opening interactive TUI automatically. Press q to return to the shell."
     # The installer was piped to Bash. Reopen the real terminal: Compose and
     # the TUI both require stdin/stdout to be TTYs, not the curl input pipe.
@@ -646,4 +666,7 @@ fi
 if [[ "$UPDATER_READY" != 1 ]]; then
   fail "Worker enrolled; automatic management is incomplete. Use the repair command above (do not re-enroll)."
 fi
-info "Setup complete. Manage this worker from the proxy Workers page."
+if [[ "$CONNECTED" != 1 ]]; then
+  fail "Worker enrolled; connection not verified. Retry the same installer link after the network recovers."
+fi
+info "Setup complete. Manage this worker from the proxy Workers page. Model self-tests may still be running."

@@ -961,8 +961,9 @@ def test_installer_retry_lookup_is_local_and_bound_to_origin(tmp_path):
     target.mkdir(parents=True)
     token = "A" * 43
     origin = "https://proxy.example.com"
-    (target / ".setup-token.sha256").write_text(hashlib.sha256(token.encode()).hexdigest())
-    (target / ".env").write_text("SIMPLEAI_PROXY_URL=" + origin + "\n")
+    (target / ".setup-token.sha256").write_text(
+        hashlib.sha256((token + "\0" + origin).encode()).hexdigest())
+    (target / ".env").write_text("SIMPLEAI_PROXY_URL=https://worker-gateway.example.com\n")
     (target / "docker-compose.yml").write_text("services:\n  compute-worker: {}\n")
     def lookup(code, url):
         return subprocess.check_output([sys.executable, "-c", embedded, code, url],

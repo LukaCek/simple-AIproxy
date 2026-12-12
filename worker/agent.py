@@ -325,6 +325,8 @@ class Worker:
         self.active = None
         self.last_load_seconds = None
         self.backend_log_task = None
+        self._last_backend_exit = {}
+        self._last_backend_error = {}
         self.runtime_setting = os.getenv("WORKER_MAX_LOADED_MODELS", "auto")
         if self.runtime_setting == "1" and os.getenv("WORKER_MAX_LOADED_MODELS_PINNED") != "true":
             self.runtime_setting = "auto"  # Old generated Compose stored the default as a literal 1.
@@ -818,6 +820,71 @@ class Worker:
         async with self.write_lock:
             await ws.send(json.dumps(msg, separators=(",", ":")))
 
+    def _pending_update_probe(self):
+        """Read a local host-updater request; never accept arbitrary commands."""
+        request = DATA / "update-probe-request.json"
+        result = DATA / "update-probe-result.json"
+        try:
+            if request.stat().st_size > 1024:
+                return None
+            value = json.loads(request.read_text())
+            if not isinstance(value, dict):
+                return None
+            ident, mid, expiry = value.get("id"), value.get("model"), value.get("expires_at")
+            now = int(time.time())
+            if (not isinstance(ident, str) or not re.fullmatch(r"[0-9a-f]{32}", ident)
+                    or not isinstance(mid, str) or mid not in CATALOG
+                    or type(expiry) is not int or not now <= expiry <= now + 900):
+                return None
+            if result.is_file() and result.stat().st_size <= 1024:
+                old = json.loads(result.read_text())
+                if isinstance(old, dict) and old.get("id") == ident:
+                    return None
+            return {"id": ident, "model": mid, "expires_at": expiry}
+        except (OSError, ValueError, TypeError):
+            return None
+
+    async def _run_update_probe(self, ws, probe):
+        """One real bounded model benchmark after host-managed image replacement.
+
+        A known-working model is supplied by the local host updater. A resource
+        or ambiguous failure must not be reported as a confirmed regression.
+        """
+        mid = probe["model"]
+        async with self.lock:
+            if self.tasks or self._prefetch_active is not None or self._parallel_busy():
+                return
+            status, reason = "inconclusive", "policy_rejected"
+            if mid in (self.policy or []) and model_file(mid).is_file():
+                self._last_backend_exit.pop(mid, None)
+                self._last_backend_error.pop(mid, None)
+                try:
+                    state = await self.test_model(mid)
+                    exit_code = self._last_backend_exit.get(mid)
+                    backend_code = self._last_backend_error.get(mid)
+                    if state.get("status") == "supported":
+                        status, reason = "passed", "test_supported"
+                    elif exit_code == "backend_cgroup_oom_kill_observed" or backend_code == "backend_out_of_memory":
+                        reason = "backend_out_of_memory"
+                    elif exit_code in {"backend_illegal_instruction", "backend_segmentation_fault"}:
+                        status, reason = "failed", exit_code
+                    elif backend_code in {"backend_unsupported", "backend_chat_template_error"}:
+                        status, reason = "failed", backend_code
+                    else:
+                        reason = error_code(state.get("reason", ""))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    reason = error_code(exc)
+                finally:
+                    self._activity("idle")
+            try:
+                write_snapshot(DATA / "update-probe-result.json",
+                               {"schema": 1, "id": probe["id"], "status": status, "reason": reason})
+            except (OSError, ValueError):
+                pass
+        await self.telemetry(ws)
+
     async def heartbeat(self, ws):
         """15-second network heartbeat, 1-second local diagnostics snapshot.
 
@@ -828,7 +895,10 @@ class Worker:
             if (self.policy is not None and not self.tasks and self._prefetch_active is None
                     and not self._parallel_busy()
                     and (self.reconcile_task is None or self.reconcile_task.done())):
-                if self._reconcile_pending or any(should_test_model(self.capabilities.get(mid)) for mid in self.policy):
+                probe = self._pending_update_probe()
+                if probe is not None:
+                    self.reconcile_task = asyncio.create_task(self._run_update_probe(ws, probe))
+                elif self._reconcile_pending or any(should_test_model(self.capabilities.get(mid)) for mid in self.policy):
                     self.reconcile_task = asyncio.create_task(self.reconcile(ws))
             for _ in range(15):
                 self._publish_snapshot()
@@ -1159,6 +1229,7 @@ class Worker:
         """Report startup failure evidence before process cleanup loses it."""
         code, metrics = backend_exit_diagnostic(
             returncode, oom_before, cgroup_oom_kills())
+        self._last_backend_exit[mid] = code
         metrics.update(cgroup_memory_metrics())
         metrics.update(self._resource_metrics(mid))
         self._diag("model", code, level="error", model=mid, metrics=metrics)
@@ -1178,6 +1249,10 @@ class Worker:
                 code = backend_error_code(line)
                 if code and code not in seen:
                     seen.add(code)
+                    # Preserve OOM evidence if subsequent backend cleanup
+                    # emits a more generic failure message.
+                    if self._last_backend_error.get(mid) != "backend_out_of_memory":
+                        self._last_backend_error[mid] = code
                     self._diag("model", code, level="error", model=mid)
         except (OSError, ValueError, asyncio.LimitOverrunError):
             # Capturing stderr is optional diagnostics, not a failure of the

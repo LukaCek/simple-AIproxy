@@ -229,6 +229,17 @@ an existing dotenv credential:
 }
 ```
 
+### Codex model catalog
+
+Each Codex OAuth account refreshes its own model catalog on startup and every
+five minutes by default. The proxy checks the official stable Codex CLI release
+every six hours so newer models are not hidden by a stale catalog client version.
+The last good release is cached if GitHub is unavailable; set
+`CODEX_CLIENT_VERSION` only if you intentionally want to pin that version.
+The Codex Usage dashboard shows the version used for each saved catalog. New
+model IDs are exposed by `/v1/models` and MCP without editing YAML. Routing
+still honors per-account access, cooldowns and explicit groups.
+
 ## OpenAI-compatible and Ollama providers
 
 Normal providers use:

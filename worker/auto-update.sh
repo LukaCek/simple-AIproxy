@@ -288,6 +288,25 @@ install_timer() {
   mv -f -- "$tmp" "$dest"
   trap - EXIT
 
+  local uninstall="$HOME/.local/bin/simpleai-uninstall" uninstall_tmp
+  mkdir -p -- "$HOME/.local/bin"
+  if [[ ! -e "$uninstall" && ! -L "$uninstall" ]] ||
+     { [[ -f "$uninstall" && ! -L "$uninstall" ]] && grep -Fxq '# SimpleAI managed worker uninstall v1' "$uninstall"; }; then
+    uninstall_tmp="$(mktemp "$HOME/.local/bin/.simpleai-uninstall.XXXXXXXX")"
+    if curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 45 --max-filesize 262144 \
+         "$origin/compute/uninstall.sh" -o "$uninstall_tmp" &&
+       head -n 5 "$uninstall_tmp" | grep -Fxq '# SimpleAI managed worker uninstall v1' &&
+       bash -n "$uninstall_tmp"; then
+      chmod 700 "$uninstall_tmp"
+      mv -f -- "$uninstall_tmp" "$uninstall"
+    else
+      rm -f -- "$uninstall_tmp"
+      die "Could not install the verified local uninstall helper."
+    fi
+  else
+    die "Existing unmanaged uninstall command will not be overwritten."
+  fi
+
   local units="$HOME/.config/systemd/user"
   mkdir -p -- "$units"
   if [[ -f "$units/simpleai-compute-update@.service" ]] &&
@@ -538,7 +557,7 @@ check_update() (
   report_host_update_status checking none "$(update_source)"
   local cid old new started rollback_tag status expected_identity='' lease='' reply=''
   local baseline_model='' probe_outcome='inconclusive' failure_reason='health_check_failed'
-  cid="$(docker compose ps -q compute-worker 2>/dev/null || :)"
+  cid="$(docker compose ps -a -q compute-worker 2>/dev/null || :)"
   old=''
   if [[ -n "$cid" ]]; then
     old="$(docker inspect --format '{{.Image}}' "$cid" 2>/dev/null || :)"
@@ -548,6 +567,13 @@ check_update() (
       report_host_update_status deferred none "$(update_source)"
       return 0
     fi
+  fi
+  if [[ -z "$cid" ]]; then
+    local project="simpleai-node-${name,,}" volume
+    for volume in worker-data worker-models; do
+      [[ "$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}/{{index .Labels "com.docker.compose.volume"}}' "${project}_$volume" 2>/dev/null || :)" == "$project/$volume" ]] ||
+        { report_host_update_status blocked config_invalid "$(update_source)"; die "Missing owned worker volume; refusing automatic recreation."; }
+    done
   fi
   [[ -n "$old" ]] || old="$(docker image inspect --format '{{.Id}}' "$image" 2>/dev/null || :)"
 
@@ -563,6 +589,26 @@ check_update() (
     die "Pulled release has no image ID."
   }
   if [[ "$new" == "$old" ]]; then
+    if [[ "${status:-}" != running ]]; then
+      # Never create a replacement enrollment or new model volume after
+      # accidental data deletion. Only recover this dedicated project.
+      if [[ -z "$cid" ]]; then
+        local project="simpleai-node-${name,,}" volume
+        for volume in worker-data worker-models; do
+          [[ "$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}/{{index .Labels "com.docker.compose.volume"}}' "${project}_$volume" 2>/dev/null || :)" == "$project/$volume" ]] ||
+            { report_host_update_status blocked config_invalid "$(update_source)"; die "Missing owned worker volume; refusing automatic recreation."; }
+        done
+      fi
+      started="$(date +%s)"
+      if timeout 90s docker compose up -d --no-build --no-deps --pull never compute-worker &&
+         wait_connected "$started"; then
+        log "Recovered stopped or missing worker with its existing volumes."
+        report_host_update_status updated_unverified inference_unverified "$(update_source)"
+        return 0
+      fi
+      report_host_update_status failed health_check_failed "$(update_source)"
+      die "Worker recovery failed; existing volumes retained."
+    fi
     log "Already current: $new"
     report_host_update_status up_to_date none "$(update_source)"
     return 0
@@ -702,7 +748,7 @@ listen_update_requests() {
   check_service_image
   cd "$dir"
   local target installed now previous_attempt='' attempted_at=0 last_report=0
-  local listener_started="$SECONDS"
+  local listener_started="$SECONDS" last_recovery=0
   log "Host listener started. Waiting for authenticated proxy release notices."
   while true; do
     # Refresh the executable only at a safe boundary, before entering any
@@ -729,6 +775,11 @@ listen_update_requests() {
     if [[ "${SIMPLEAI_UPDATER_SUPERVISED:-0}" == 1 && -f "$dir/.updater-pending" ]]; then
       sleep 20
       continue
+    fi
+    if [[ -z "$(worker_revision)" ]] && (( now - last_recovery >= 900 )); then
+      last_recovery="$now"
+      log "Worker not running or unreachable; checking safe recovery."
+      SIMPLEAI_UPDATE_FROM_LISTENER=1 bash "${BASH_SOURCE[0]}" --check "$name" || :
     fi
     target="$(read_update_notice)"
     if [[ "$target" =~ ^[0-9a-f]{40}$ ]]; then

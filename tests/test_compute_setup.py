@@ -174,6 +174,9 @@ def test_installer_is_public_but_bootstrap_requires_unused_matching_token(tmp_pa
         assert bootstrap.status_code == 200
         assert "# SimpleAI stable updater bootstrap v1" in bootstrap.text
         assert bootstrap.headers["cache-control"] == "no-store"
+        uninstaller = client.get("/compute/uninstall.sh")
+        assert uninstaller.status_code == 200
+        assert "# SimpleAI managed worker uninstall v1" in uninstaller.text
 
         assert client.post("/compute/bootstrap", json={"token": "not-valid"}).status_code == 401
         request = {**VALID, "name": "oblak-vps-1"}
@@ -549,6 +552,8 @@ args=sys.argv[1:]
 source = os.environ["MOCK_UPDATE_SOURCE"]
 if any(x.endswith("/compute/updater-bootstrap.sh") for x in args):
     source = os.path.join(os.path.dirname(source), "updater-bootstrap.sh")
+elif any(x.endswith("/compute/uninstall.sh") for x in args):
+    source = os.path.join(os.path.dirname(source), "uninstall.sh")
 shutil.copyfile(source, args[args.index("-o")+1])
 ''')
     curl.chmod(0o700)
@@ -605,6 +610,7 @@ with open(os.environ["MOCK_ACTIONS"], "a") as f:
     assert "ExecStart=%h/.local/share/simpleai-compute/%i/updater-bootstrap.sh --listen %i" in listener
     assert (root / ".updater-origin").read_text().strip() == "https://proxy.example.com"
     assert (root / "updater-bootstrap.sh").is_file()
+    assert (home / ".local/bin/simpleai-uninstall").is_file()
     assert "Restart=always" in listener
     assert "enable --now simpleai-compute-listener@demo.service" in actions.read_text()
     assert "restart simpleai-compute-listener@demo.service" in actions.read_text()

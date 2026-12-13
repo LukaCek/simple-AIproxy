@@ -108,3 +108,28 @@ def test_failed_teardown_preserves_metadata(host):
     assert target.exists() and other.exists()
     assert "Local files retained" in result.stderr
     assert "image rm" not in log.read_text()
+
+def test_explicit_offline_removal_after_proxy_revocation(host):
+    target, other, log, _ = host
+    result = run(host, "demo", "--purge", "--offline", "--yes", BUSY="1")
+    assert result.returncode == 0, result.stderr
+    assert "OFFLINE removal" in result.stdout
+    assert not target.exists() and other.exists()
+    assert "down --volumes" in log.read_text()
+    assert "exec -T" not in log.read_text()
+
+
+def test_offline_flag_cannot_bypass_project_validation(host):
+    target, other, log, _ = host
+    result = run(host, "demo", "--purge", "--offline", "--yes", EXTERNAL="1")
+    assert result.returncode != 0
+    assert target.exists() and other.exists()
+    assert "down --volumes" not in log.read_text()
+
+
+def test_offline_requires_explicit_purge_and_single_target(host):
+    target, other, log, _ = host
+    for args in (("demo", "--offline"), ("--all", "--purge", "--offline", "--yes")):
+        result = run(host, *args)
+        assert result.returncode != 0
+    assert target.exists() and other.exists() and not log.exists()

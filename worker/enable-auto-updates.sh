@@ -106,6 +106,9 @@ def completed_report():
             and 0 <= time.time() - report["reported_at"] <= 180)
 
 def recover():
+    if (directory.is_symlink() or not directory.is_dir()
+            or directory.stat().st_uid != os.getuid()):
+        return 2
     # Open without truncation and never follow a symlink.
     fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:

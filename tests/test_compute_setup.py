@@ -170,6 +170,10 @@ def test_installer_is_public_but_bootstrap_requires_unused_matching_token(tmp_pa
         assert updater.status_code == 200
         assert "# SimpleAI Managed Worker Updater v1" in updater.text
         assert updater.headers["cache-control"] == "no-store"
+        bootstrap = client.get("/compute/updater-bootstrap.sh")
+        assert bootstrap.status_code == 200
+        assert "# SimpleAI stable updater bootstrap v1" in bootstrap.text
+        assert bootstrap.headers["cache-control"] == "no-store"
 
         assert client.post("/compute/bootstrap", json={"token": "not-valid"}).status_code == 401
         request = {**VALID, "name": "oblak-vps-1"}

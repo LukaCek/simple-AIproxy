@@ -139,7 +139,7 @@ PY
 }
 
 update_source() {
-  if [[ "$mode" == "--listen" ]]; then printf 'proxy'; else printf 'scheduled_or_manual'; fi
+  if [[ "$mode" == "--listen" || "${SIMPLEAI_UPDATE_FROM_LISTENER:-0}" == 1 ]]; then printf 'proxy'; else printf 'scheduled_or_manual'; fi
 }
 
 check_service_image() {
@@ -263,7 +263,7 @@ install_timer() {
   fi
   tmp="$(mktemp "$dir/.auto-update.XXXXXXXX")"
   trap 'rm -f -- "$tmp"' EXIT
-  curl -fsSL --connect-timeout 10 --max-time 45 \
+  curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 45 --max-filesize 262144 \
     "$origin/compute/auto-update.sh" -o "$tmp" ||
     die "Unable to fetch the trusted HTTPS proxy's auto-update helper."
   head -n 5 "$tmp" | grep -Fq '# SimpleAI Managed Worker Updater v1' ||
@@ -274,7 +274,7 @@ install_timer() {
   bootstrap_tmp="$(mktemp "$dir/.updater-bootstrap.XXXXXXXX")"
   origin_tmp="$(mktemp "$dir/.updater-origin.XXXXXXXX")"
   trap 'rm -f -- "$tmp" "$bootstrap_tmp" "$origin_tmp"' EXIT
-  curl -fsS --proto '=https' --connect-timeout 10 --max-time 45 --max-filesize 262144 \
+  curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 45 --max-filesize 262144 \
     "$origin/compute/updater-bootstrap.sh" -o "$bootstrap_tmp" ||
     die "Unable to download the trusted updater bootstrap."
   head -n 5 "$bootstrap_tmp" | grep -Fxq '# SimpleAI stable updater bootstrap v1' ||
@@ -733,7 +733,7 @@ listen_update_requests() {
         if [[ "$target" != "$previous_attempt" ]] || (( now - attempted_at >= 120 )); then
           previous_attempt="$target"
           attempted_at="$now"
-          if ! check_update; then
+          if ! SIMPLEAI_UPDATE_FROM_LISTENER=1 bash "${BASH_SOURCE[0]}" --check "$name"; then
             log "Update check failed; backup timer and listener will retry."
           fi
           if [[ "$(worker_revision)" == "$target" ]]; then

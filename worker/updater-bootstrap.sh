@@ -5,8 +5,8 @@
 set -Eeuo pipefail
 set +x
 umask 077
-mode="$1"
-name="$2"
+mode="${1:-}"
+name="${2:-}"
 [[ $# -eq 2 && "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || exit 2
 dir="$HOME/.local/share/simpleai-compute/$name"
 core="$dir/auto-update.sh"
@@ -27,12 +27,12 @@ release() {
 status() {
   local tmp
   tmp="$(mktemp "$dir/.updater-status.XXXXXXXX")" || return 1
-  printf '%s\n' "$1" > "$tmp"
-  mv -f -- "$tmp" "$dir/.updater-self-status"
+  printf '%s\n' "$1" > "$tmp" || { rm -f -- "$tmp"; return 1; }
+  mv -f -- "$tmp" "$dir/.updater-self-status" || { rm -f -- "$tmp"; return 1; }
 }
 # The lock belongs to a short-lived subshell, not the long-lived listener.
 refresh() (
-  exec 9>"$dir/.update.lock"
+  exec 9>"$dir/.update.lock" || exit 1
   flock -n 9 || exit 0
   local now last current candidate digest temp
   now="$(date +%s)"
@@ -40,12 +40,12 @@ refresh() (
   if [[ "$last" =~ ^[0-9]{1,12}$ ]] && (( now >= last && now - last < 900 )); then
     exit 0
   fi
-  temp="$(mktemp "$dir/.updater-refresh.XXXXXXXX")"
+  temp="$(mktemp "$dir/.updater-refresh.XXXXXXXX")" || exit 1
   trap 'rm -f -- "$temp"' EXIT
-  printf '%s\n' "$now" > "$temp"
-  mv -f -- "$temp" "$dir/.updater-last-refresh"
-  temp="$(mktemp "$dir/.updater-download.XXXXXXXX")"
-  if ! curl -fsS --proto '=https' --connect-timeout 10 --max-time 45 --max-filesize 262144 \
+  printf '%s\n' "$now" > "$temp" || exit 1
+  mv -f -- "$temp" "$dir/.updater-last-refresh" || exit 1
+  temp="$(mktemp "$dir/.updater-download.XXXXXXXX")" || exit 1
+  if ! curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 45 --max-filesize 262144 \
       "$origin/compute/auto-update.sh" -o "$temp"; then
     status download_failed
     exit 0
@@ -74,20 +74,20 @@ refresh() (
     exit 0
   fi
   local backup
-  backup="$(mktemp "$dir/.updater-backup.XXXXXXXX")"
-  cp -- "$core" "$backup"
-  chmod 700 "$backup" "$temp"
-  mv -f -- "$backup" "$dir/.updater-previous.sh"
+  backup="$(mktemp "$dir/.updater-backup.XXXXXXXX")" || exit 1
+  cp -- "$core" "$backup" || { rm -f -- "$backup"; exit 1; }
+  chmod 700 "$backup" "$temp" || { rm -f -- "$backup"; exit 1; }
+  mv -f -- "$backup" "$dir/.updater-previous.sh" || { rm -f -- "$backup"; exit 1; }
   local marker
-  marker="$(mktemp "$dir/.updater-pending.XXXXXXXX")"
-  printf '%s\n' "$digest" > "$marker"
-  mv -f -- "$marker" "$dir/.updater-pending"
-  mv -f -- "$temp" "$core"
-  status installed
+  marker="$(mktemp "$dir/.updater-pending.XXXXXXXX")" || exit 1
+  printf '%s\n' "$digest" > "$marker" || { rm -f -- "$marker"; exit 1; }
+  mv -f -- "$marker" "$dir/.updater-pending" || { rm -f -- "$marker"; exit 1; }
+  mv -f -- "$temp" "$core" || { rm -f -- "$dir/.updater-pending"; exit 1; }
+  status installed || :
   printf 'SimpleAI bootstrap: activated updater release %s\n' "$candidate"
 )
 rollback_early_failure() (
-  exec 9>"$dir/.update.lock"
+  exec 9>"$dir/.update.lock" || exit 1
   flock -n 9 || exit 1
   local digest="$1" backup="$dir/.updater-previous.sh" tmp marker
   [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || exit 1
@@ -95,15 +95,15 @@ rollback_early_failure() (
   [[ "$digest" == "$(sha256sum "$core" | cut -d' ' -f1)" ]] || exit 1
   [[ -f "$backup" && ! -L "$backup" ]] || exit 1
   bash -n "$backup" || exit 1
-  tmp="$(mktemp "$dir/.updater-restore.XXXXXXXX")"
-  cp -- "$backup" "$tmp"
-  chmod 700 "$tmp"
-  marker="$(mktemp "$dir/.updater-rejected.XXXXXXXX")"
-  printf '%s\n' "$digest" > "$marker"
-  mv -f -- "$marker" "$dir/.updater-rejected-digest"
-  mv -f -- "$tmp" "$core"
-  rm -f -- "$dir/.updater-pending"
-  status rolled_back
+  tmp="$(mktemp "$dir/.updater-restore.XXXXXXXX")" || exit 1
+  cp -- "$backup" "$tmp" || { rm -f -- "$tmp"; exit 1; }
+  chmod 700 "$tmp" || { rm -f -- "$tmp"; exit 1; }
+  marker="$(mktemp "$dir/.updater-rejected.XXXXXXXX")" || { rm -f -- "$tmp"; exit 1; }
+  printf '%s\n' "$digest" > "$marker" || { rm -f -- "$marker" "$tmp"; exit 1; }
+  mv -f -- "$marker" "$dir/.updater-rejected-digest" || { rm -f -- "$marker" "$tmp"; exit 1; }
+  mv -f -- "$tmp" "$core" || { rm -f -- "$tmp"; exit 1; }
+  rm -f -- "$dir/.updater-pending" || :
+  status rolled_back || :
   printf 'SimpleAI bootstrap: restored last updater after early listener failure\n'
 )
 case "$mode" in

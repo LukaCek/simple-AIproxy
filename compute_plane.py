@@ -2404,8 +2404,9 @@ async def linux_auto_update_script():
 @router.get("/compute/updater-bootstrap.sh", response_class=PlainTextResponse)
 async def compute_updater_bootstrap():
     data = (Path(__file__).parent / "worker" / "updater-bootstrap.sh").read_text()
-    return PlainTextResponse(data, media_type="text/x-shellscript",
-                             headers={"Cache-Control": "no-store"})
+    return PlainTextResponse(data, headers={
+        "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+    })
 
 
 @router.get("/compute/enable-auto-updates.sh", response_class=PlainTextResponse)

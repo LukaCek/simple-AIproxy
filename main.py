@@ -405,6 +405,15 @@ def chat_to_responses_payload(
     if payload.get("temperature") is not None:
         converted["temperature"] = payload["temperature"]
 
+    # Chat Completions clients (including OpenCode) send reasoning_effort;
+    # Responses expects reasoning.effort. Prefer an explicit native value.
+    reasoning = payload.get("reasoning")
+    effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
+    if not isinstance(effort, str) or not effort.strip():
+        effort = payload.get("reasoning_effort")
+    if isinstance(effort, str) and effort.strip():
+        converted["reasoning"] = {"effort": effort.strip()}
+
     return converted
 
 

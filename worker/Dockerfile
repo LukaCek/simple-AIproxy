@@ -11,13 +11,31 @@ RUN git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /src/llama.cpp
     && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
        -DGGML_NATIVE=OFF -DGGML_CUDA=OFF -DLLAMA_CURL=ON \
        -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
-    && cmake --build build --target llama-server -j 2
+       -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_SSE42=ON \
+       -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON \
+       -DGGML_AVX512=OFF -DGGML_AVX_VNNI=OFF \
+    && cmake --build build --target llama-server -j 2 \
+    && mkdir -p /src/llama.cpp/baseline/bin \
+    && if [ "$(uname -m)" = x86_64 ]; then \
+       cmake -S . -B baseline -G Ninja -DCMAKE_BUILD_TYPE=Release \
+       -DCMAKE_C_FLAGS="-march=x86-64 -mtune=generic" \
+       -DCMAKE_CXX_FLAGS="-march=x86-64 -mtune=generic" \
+       -DGGML_NATIVE=OFF -DGGML_CUDA=OFF -DLLAMA_CURL=ON \
+       -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
+       -DGGML_SSE42=OFF -DGGML_AVX=OFF -DGGML_AVX2=OFF \
+       -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_BMI2=OFF \
+       -DGGML_AVX512=OFF -DGGML_AVX_VNNI=OFF \
+       && cmake --build baseline --target llama-server -j 2; \
+    fi
 
 FROM python:3.11-slim-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libcurl4 libgomp1 ca-certificates \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=llama-build /src/llama.cpp/build/bin/ /usr/local/bin/
+COPY --from=llama-build /src/llama.cpp/build/bin/ /opt/simpleai/optimized/
+COPY --from=llama-build /src/llama.cpp/baseline/bin/ /opt/simpleai/baseline/
+COPY worker/llama-server-launcher.py /usr/local/bin/llama-server
+RUN chmod 755 /usr/local/bin/llama-server
 ENV LD_LIBRARY_PATH=/usr/local/bin PYTHONUNBUFFERED=1 HOME=/data HF_HOME=/models/.hf-cache HF_XET_CACHE=/models/.hf-cache/xet
 WORKDIR /app
 COPY worker/requirements.txt /app/requirements.txt

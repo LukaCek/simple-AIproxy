@@ -94,6 +94,7 @@ jobs:
           bash -n worker/enable-auto-updates.sh
           python -m pip install -r requirements.txt -r worker/requirements.txt pytest pytest-asyncio
           pytest -q tests/test_zz_compute_plane.py tests/test_compute_worker_diagnostics.py tests/test_worker_agent.py tests/test_compute_worker_storage.py tests/test_oblak_compose.py tests/test_compute_scheduler.py tests/test_compute_placement.py tests/test_compute_setup.py tests/test_compute_worker_tui.py tests/test_compute_dynamic_catalog.py
+          pytest -q tests/test_worker_cpu_profile.py
           pytest -q tests/test_compute_playground.py tests/test_compute_smart_preload.py tests/test_inference_slots.py tests/test_parallel_reservations.py tests/test_concurrency_calibration.py
           # The production full_entrypoint installs a Codex-aware /v1/models
           # replacement; exercise it to prevent silently losing local models.
@@ -146,6 +147,10 @@ jobs:
         run: |
           docker run --rm --network none --entrypoint /usr/local/bin/llama-server simpleai-worker:ci --version
           docker run --rm --network none --entrypoint python simpleai-worker:ci -c 'import time; from pathlib import Path; from compute_worker_snapshot import STATUS_FILE,write_snapshot; import healthcheck; p=Path("/data"); assert not healthcheck.healthy(p); write_snapshot(p/STATUS_FILE,{"schema":1,"updated_at":time.time()}); assert healthcheck.healthy(p); assert not healthcheck.healthy(p,now=time.time()+180)'
+          if [ "${{ matrix.arch }}" = amd64 ]; then
+            docker run --rm --network none -e WORKER_CPU_PROFILE=baseline --entrypoint /usr/local/bin/llama-server simpleai-worker:ci --simpleai-cpu-profile | grep -qx baseline
+            docker run --rm --network none -e WORKER_CPU_PROFILE=baseline --entrypoint /usr/local/bin/llama-server simpleai-worker:ci --version
+          fi
           docker image inspect simpleai-worker:ci --format '{{json .Config.Healthcheck}}' | grep -q healthcheck.py
 
   isolated-inference:

@@ -385,7 +385,7 @@ def test_host_auto_updater_stays_outside_worker_and_is_syntax_valid(tmp_path):
     assert 'docker.sock:/var/run/docker.sock' not in installer
     assert 'docker.sock:/run/docker.sock' not in installer
     assert "/var/run/docker.sock" not in compose_text(validate_setup(VALID))
-    assert 'bash -s -- --install "$(basename "$INSTALL_DIR")" "$PROXY_ORIGIN"' in installer
+    assert 'bash "$TEMP_DIR/auto-update.sh" --install "$(basename "$INSTALL_DIR")" "$PROXY_ORIGIN" </dev/null' in installer
 
     # The updater cannot auto-pull arbitrary images or modify an unrelated
     # Compose project; docker compose config is validated.
@@ -1069,3 +1069,27 @@ def test_image_healthcheck_reports_fresh_local_snapshot_only(tmp_path):
     assert not healthy(tmp_path, now=900)
     write_snapshot(tmp_path / STATUS_FILE, {"schema": 1, "updated_at": True})
     assert not healthy(tmp_path, now=1000)
+
+
+def test_piped_installer_docker_cannot_consume_remaining_shell_code(tmp_path):
+    import os
+    import subprocess
+    from pathlib import Path
+    script = (Path(__file__).resolve().parents[1] / "worker/install.sh").read_text()
+    # Execute the actual installer Docker wrapper in a streamed Bash script.
+    wrapper = script.split("docker() {", 1)[1].split("}", 1)[0]
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "docker"
+    fake.write_text("#!/bin/sh\ncat > \"$CAPTURE\"\n")
+    fake.chmod(0o700)
+    captured = tmp_path / "stdin"
+    env = {**os.environ, "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
+           "CAPTURE": str(captured)}
+    result = subprocess.run(["bash"], input="docker() {" + wrapper + "}\n"
+                            "docker compose exec -T compute-worker test -s /data/identity.json\n"
+                            "printf 'INSTALL_CONTINUED\\n'\n",
+                            env=env, text=True, capture_output=True, timeout=5)
+    assert result.returncode == 0, result.stderr
+    assert "INSTALL_CONTINUED" in result.stdout
+    assert captured.read_text() == ""

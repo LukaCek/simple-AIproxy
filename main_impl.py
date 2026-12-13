@@ -1207,9 +1207,10 @@ def save_group(group_name: str, description: str, strategy: str, members: List[D
             provider = provider_map.get(provider_name)
             if provider is None:
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Provider '{provider_name}' does not exist")
-            models = [str(model) for model in provider.get("models", []) if model is not None]
-            if model_name not in models:
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Model '{model_name}' is not configured on provider '{provider_name}'")
+            # Codex overrides this lookup with the same account-scoped catalog
+            # used by the group picker, not the legacy models in config.yml.
+            if model_name not in get_models_for_provider(provider_name):
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Model '{model_name}' is not available on provider '{provider_name}'")
         if group_has_cycle(clean_name, members, groups):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Group '{clean_name}' cannot contain itself, directly or through another group")
         if original_name and original_name != clean_name:

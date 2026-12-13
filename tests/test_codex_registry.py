@@ -276,3 +276,86 @@ def test_existing_catalog_table_is_migrated_without_dropping_data(registry):
     with reg._conn() as db:
         row = db.execute("SELECT etag,client_version FROM CodexCatalogs WHERE provider='pro'").fetchone()
     assert dict(row) == {"etag": "old-tag", "client_version": None}
+
+
+def test_dynamic_codex_group_form_and_chat_request(tmp_path):
+    """Run the production entrypoint without changing the app in other tests."""
+    import subprocess
+    root = Path(__file__).resolve().parents[1]
+    script = """
+import json
+import sys
+import time
+from pathlib import Path
+
+import httpx
+import yaml
+from fastapi.testclient import TestClient
+
+import full_entrypoint
+import main_impl as impl
+import codex_registry as registry
+
+tmp = Path(sys.argv[1])
+impl.DB_PATH = tmp / "app.db"
+impl.CONFIG_PATH = tmp / "config.yml"
+astra = "gpt-6.3-astra"
+legacy = "gpt-5.6-sol"
+impl.config_data = {"providers": [
+    {"name": name, "oauth": True, "api_mode": "codex_responses",
+     "url": "https://chatgpt.com/backend-api/codex",
+     "access_token": "fixture-" + name, "models": [legacy]}
+    for name in ("entitled", "other")
+], "groups": {}}
+impl.init_database()
+registry.init_schema()
+with registry._conn() as db:
+    for name, slug in (("entitled", astra), ("other", "gpt-6-luna")):
+        now = time.time()
+        db.execute("INSERT INTO CodexCatalogs(provider,checked_at,updated_at) VALUES (?,?,?)",
+                   (name, now, now))
+        db.execute("INSERT INTO CodexModels(provider,slug,display_name,position,is_default) VALUES(?,?,?,?,?)",
+                   (name, slug, slug, 0, 1))
+
+calls = []
+def respond(request):
+    calls.append((request.headers["Authorization"], json.loads(request.content)["model"]))
+    return httpx.Response(200, headers={"content-type": "text/event-stream"},
+        text='event: response.output_text.delta\\ndata: {"type":"response.output_text.delta","delta":"OK"}\\n\\n'
+        'event: response.completed\\ndata: {"type":"response.completed","response":{"status":"completed"}}\\n\\n')
+
+# Skip lifespan tasks: only the simulated account catalog and upstream are used.
+impl.http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+client = TestClient(full_entrypoint.app)
+auth = (impl.ADMIN_USERNAME, impl.ADMIN_PASSWORD)
+key = impl.create_api_key("test")
+headers = {"Authorization": f"Bearer {key}"}
+
+page = client.get("/admin/groups", auth=auth)
+assert page.status_code == 200 and astra in page.text, page.text[:300]
+form = {"name": "astra-test", "member_provider": "entitled", "member_model": astra}
+created = client.post("/admin/groups", auth=auth, data=form, follow_redirects=False)
+assert created.status_code == 303, created.text
+saved = client.post("/admin/groups/astra-test/save", auth=auth,
+    data=dict(form, description="updated"), follow_redirects=False)
+assert saved.status_code == 303, saved.text
+for invalid in (dict(form, member_provider="other"), dict(form, member_model=legacy)):
+    rejected = client.post("/admin/groups/astra-test/save", auth=auth, data=invalid)
+    assert rejected.status_code == 400, rejected.text
+
+disk = yaml.safe_load(impl.CONFIG_PATH.read_text())
+assert disk["providers"][0]["models"] == [legacy]
+assert disk["groups"]["astra-test"]["members"] == [{"provider": "entitled", "model": astra}]
+assert disk["groups"]["astra-test"]["description"] == "updated"
+impl.reload_config()
+response = client.post("/v1/chat/completions", headers=headers,
+    json={"model": "astra-test", "messages": [{"role": "user", "content": "test"}]})
+assert response.status_code == 200, response.text
+assert response.json()["choices"][0]["message"]["content"] == "OK", response.text
+assert calls == [("Bearer fixture-entitled", astra)], calls
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        cwd=root, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr[-4000:]

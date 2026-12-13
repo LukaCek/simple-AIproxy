@@ -170,6 +170,13 @@ def test_installer_is_public_but_bootstrap_requires_unused_matching_token(tmp_pa
         assert updater.status_code == 200
         assert "# SimpleAI Managed Worker Updater v1" in updater.text
         assert updater.headers["cache-control"] == "no-store"
+        bootstrap = client.get("/compute/updater-bootstrap.sh")
+        assert bootstrap.status_code == 200
+        assert "# SimpleAI stable updater bootstrap v1" in bootstrap.text
+        assert bootstrap.headers["cache-control"] == "no-store"
+        uninstaller = client.get("/compute/uninstall.sh")
+        assert uninstaller.status_code == 200
+        assert "# SimpleAI managed worker uninstall v1" in uninstaller.text
 
         assert client.post("/compute/bootstrap", json={"token": "not-valid"}).status_code == 401
         request = {**VALID, "name": "oblak-vps-1"}
@@ -421,10 +428,15 @@ with open(os.environ["MOCK_DOCKER_LOG"], "a") as f:
 if a[:2] == ["compose", "config"]:
     print(json.dumps({"services": {"compute-worker": {
         "image": "ghcr.io/lukacek/simple-aiproxy-worker:latest"}}}))
-elif a[:3] == ["compose", "ps", "-q"]:
-    print("container-1")
+elif a[:3] == ["compose", "ps", "-q"] or a[:4] == ["compose", "ps", "-a", "-q"]:
+    if os.environ.get("MOCK_MISSING") != "1":
+        print("container-1")
 elif a[:2] == ["inspect", "--format"]:
-    print("running" if "State.Status" in a[2] else "sha256:old")
+    print(("exited" if os.environ.get("MOCK_STOPPED") == "1" else "running") if "State.Status" in a[2] else "sha256:old")
+elif a[:3] == ["volume", "inspect", "--format"]:
+    if os.environ.get("MOCK_VOLUME_MISSING") == "1":
+        sys.exit(1)
+    print("simpleai-node-compute-1/" + a[-1].split("_", 1)[1])
 elif a[:3] == ["compose", "exec", "-T"]:
     if os.environ.get("MOCK_BUSY") == "1":
         sys.exit(1)
@@ -462,6 +474,21 @@ elif a[:3] == ["image", "inspect", "--format"]:
     current = run(MOCK_RELEASE="old")
     assert current.returncode == 0, current.stderr
     assert "Already current" in current.stdout
+    assert "compose up " not in log.read_text()
+
+    stopped = run(MOCK_RELEASE="old", MOCK_STOPPED="1")
+    assert stopped.returncode == 0, stopped.stderr
+    assert "Recovered stopped or missing worker" in stopped.stdout
+    assert "compose up -d --no-build --no-deps --pull never" in log.read_text()
+    assert "--force-recreate" not in log.read_text()
+
+    missing = run(MOCK_RELEASE="old", MOCK_MISSING="1")
+    assert missing.returncode == 0, missing.stderr
+    assert "Recovered stopped or missing worker" in missing.stdout
+
+    lost = run(MOCK_RELEASE="old", MOCK_MISSING="1", MOCK_VOLUME_MISSING="1")
+    assert lost.returncode != 0
+    assert "Missing owned worker volume" in lost.stderr
     assert "compose up " not in log.read_text()
 
     busy = run(MOCK_RELEASE="new", MOCK_BUSY="1")
@@ -542,7 +569,14 @@ sys.exit(0)
     curl.write_text(r'''#!/usr/bin/env python3
 import os, shutil, sys
 args=sys.argv[1:]
-shutil.copyfile(os.environ["MOCK_UPDATE_SOURCE"], args[args.index("-o")+1])
+source = os.environ["MOCK_UPDATE_SOURCE"]
+if any(x.endswith("/compute/updater-bootstrap.sh") for x in args):
+    source = os.path.join(os.path.dirname(source), "updater-bootstrap.sh")
+elif any(x.endswith("/compute/updater-launcher.sh") for x in args):
+    source = os.path.join(os.path.dirname(source), "updater-launcher.sh")
+elif any(x.endswith("/compute/uninstall.sh") for x in args):
+    source = os.path.join(os.path.dirname(source), "uninstall.sh")
+shutil.copyfile(source, args[args.index("-o")+1])
 ''')
     curl.chmod(0o700)
 
@@ -590,12 +624,16 @@ with open(os.environ["MOCK_ACTIONS"], "a") as f:
     units = home / ".config/systemd/user"
     service = (units / "simpleai-compute-update@.service").read_text()
     timer = (units / "simpleai-compute-update@.timer").read_text()
-    assert "ExecStart=%h/.local/share/simpleai-compute/%i/auto-update.sh" in service
+    assert "ExecStart=%h/.local/share/simpleai-compute/%i/updater-launcher.sh" in service
     assert "Persistent=true" in timer
     assert "OnCalendar=" in timer
     assert "enable --now simpleai-compute-update@demo.timer" in actions.read_text()
     listener = (units / "simpleai-compute-listener@.service").read_text()
-    assert "ExecStart=%h/.local/share/simpleai-compute/%i/auto-update.sh --listen %i" in listener
+    assert "ExecStart=%h/.local/share/simpleai-compute/%i/updater-launcher.sh --listen %i" in listener
+    assert (root / ".updater-origin").read_text().strip() == "https://proxy.example.com"
+    assert (root / "updater-bootstrap.sh").is_file()
+    assert (root / "updater-launcher.sh").is_file()
+    assert (home / ".local/bin/simpleai-uninstall").is_file()
     assert "Restart=always" in listener
     assert "enable --now simpleai-compute-listener@demo.service" in actions.read_text()
     assert "restart simpleai-compute-listener@demo.service" in actions.read_text()
@@ -903,7 +941,7 @@ with log.open("a") as f:
 if a[:2] == ["compose", "config"]:
     print(json.dumps({"services": {"compute-worker": {
         "image": "ghcr.io/lukacek/simple-aiproxy-worker:latest"}}}))
-elif a[:3] == ["compose", "ps", "-q"]:
+elif a[:3] == ["compose", "ps", "-q"] or a[:4] == ["compose", "ps", "-a", "-q"]:
     print("demo-container")
 elif a[:2] == ["inspect", "--format"]:
     print("running" if "State.Status" in a[2] else "sha256:old")
@@ -926,7 +964,8 @@ elif a[:2] == ["compose", "up"]:
 ''')
     docker.chmod(0o700)
     sleeper = helpers / "sleep"
-    sleeper.write_text("#!/bin/sh\nexit 17\n")
+    # Prove the still-running listener no longer owns the update lock.
+    sleeper.write_text("#!/bin/sh\nflock -n \"$HOME/.local/share/simpleai-compute/demo/.update.lock\" true || exit 91\nexit 17\n")
     sleeper.chmod(0o700)
     env = {**os.environ, "HOME": str(home),
            "PATH": str(helpers) + os.pathsep + os.environ.get("PATH", ""),

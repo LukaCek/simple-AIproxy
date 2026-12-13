@@ -246,6 +246,14 @@ docker info >/dev/null 2>&1 ||
 info "SimpleAI Compute Worker — isolated Linux installation"
 info "Proxy: $PROXY_ORIGIN"
 info "Your existing proxy/worker containers will not be changed."
+if [[ "$PROXY_ORIGIN" == https://* ]]; then
+  for tool in systemctl systemd-run loginctl flock timeout sha256sum; do
+    command -v "$tool" >/dev/null 2>&1 ||
+      fail "Unattended Linux setup requires $tool (systemd, util-linux and coreutils). No enrollment claimed."
+  done
+  systemctl --user show-environment >/dev/null 2>&1 ||
+    fail "A working systemd user session is required for unattended updates. Log in normally or use standalone Compose."
+fi
 if [[ $# -eq 2 ]]; then
   ENROLLMENT_CODE="$2"
   # The code is never printed or recorded by the installer, but the initial

@@ -1044,8 +1044,12 @@ def _safe_host_updater(raw: object) -> dict[str, Any] | None:
             return None
         stamps[key] = value
     revision = raw.get("implementation_revision")
-    return {"schema": 1, "implementation_revision": revision if type(revision) is int and revision in (1, 2) else 1,
+    return {"schema": 1, "implementation_revision": revision if type(revision) is int and 1 <= revision <= 999999 else 1,
             **stamps,
+            "self_update_enabled": raw.get("self_update_enabled") is True,
+            "self_update_state": raw.get("self_update_state") if raw.get("self_update_state") in ("current", "installed", "download_failed", "rejected", "rolled_back", "deferred") else "not_configured",
+            "bootstrap_revision": raw.get("bootstrap_revision") if type(raw.get("bootstrap_revision")) is int and 0 <= raw["bootstrap_revision"] <= 999999 else 0,
+            "bootstrap_state": raw.get("bootstrap_state") if raw.get("bootstrap_state") in ("current", "installed", "rolled_back") else "unknown",
             "last_result": raw["last_result"],
             "last_error": raw["last_error"],
             "last_source": raw["last_source"],
@@ -2394,6 +2398,31 @@ async def linux_auto_update_script():
     # Installs a per-user systemd timer; the worker container itself remains
     # unprivileged and is never given /var/run/docker.sock.
     data = (Path(__file__).parent / "worker" / "auto-update.sh").read_text()
+    return PlainTextResponse(data, headers={
+        "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+    })
+
+
+@router.get("/compute/updater-bootstrap.sh", response_class=PlainTextResponse)
+async def compute_updater_bootstrap():
+    data = (Path(__file__).parent / "worker" / "updater-bootstrap.sh").read_text()
+    return PlainTextResponse(data, headers={
+        "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+    })
+
+
+@router.get("/compute/updater-launcher.sh", response_class=PlainTextResponse)
+async def linux_updater_launcher_script():
+    data = (Path(__file__).parent / "worker" / "updater-launcher.sh").read_text()
+    return PlainTextResponse(data, headers={
+        "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+    })
+
+
+@router.get("/compute/uninstall.sh", response_class=PlainTextResponse)
+async def linux_uninstall_script():
+    """Local operator-only uninstall helper; never executes on the proxy."""
+    data = (Path(__file__).parent / "worker" / "uninstall.sh").read_text()
     return PlainTextResponse(data, headers={
         "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
     })

@@ -1,10 +1,17 @@
 #!/usr/bin/env bash
 # SimpleAI Managed Worker Updater v1
+# SimpleAI updater release: 3
 # Runs as the same unprivileged Linux user that installed the Compose worker.
 # Docker socket is accessed ONLY by the host CLI, never mounted into a worker.
 set -Eeuo pipefail
 set +x
 umask 077
+UPDATER_RELEASE=3
+# Stable, side-effect-free contract used by the local bootstrap.
+if [[ "${1:-}" == "--self-check" && $# -eq 1 ]]; then
+  printf '%s\n' "$UPDATER_RELEASE"
+  exit 0
+fi
 
 die() { printf 'SimpleAI updater: %s\n' "$*" >&2; exit 1; }
 log() { printf 'SimpleAI updater: %s\n' "$*"; }
@@ -28,7 +35,10 @@ ensure_background_docker() {
      command -v sg >/dev/null &&
      id -nG "$(id -un)" | tr ' ' '\n' | grep -qx docker; then
     export SIMPLEAI_UPDATER_GROUP_REENTRY=1
-    exec sg docker -c 'exec bash "$HOME/.local/share/simpleai-compute/'"$name"'/auto-update.sh" '"$mode"' '"$name" </dev/null
+    local script_path command
+    script_path="$(realpath -- "${BASH_SOURCE[0]}")" || die "Cannot resolve updater path."
+    printf -v command 'exec bash %q %q %q' "$script_path" "$mode" "$name"
+    exec sg docker -c "$command" </dev/null
   fi
   die "Background Docker access unavailable. Check daemon and account permissions; no privileges were changed."
 }
@@ -60,7 +70,7 @@ report_host_update_status() {
   local listener=0 timer=0
   systemctl --user is-active --quiet "simpleai-compute-listener@$name.service" >/dev/null 2>&1 && listener=1 || :
   systemctl --user is-enabled --quiet "simpleai-compute-update@$name.timer" >/dev/null 2>&1 && timer=1 || :
-  python3 - "$dir/.host-updater-status.json" "$result" "$error" "$source" "$listener" "$timer" <<'PY' || :
+  python3 - "$dir/.host-updater-status.json" "$result" "$error" "$source" "$listener" "$timer" "$UPDATER_RELEASE" "${SIMPLEAI_UPDATER_SUPERVISED:-0}" "${SIMPLEAI_BOOTSTRAP_RELEASE:-0}" "${SIMPLEAI_BOOTSTRAP_SUPERVISED:-0}" <<'PY' || :
 import json, os, pathlib, sys, time
 path = pathlib.Path(sys.argv[1])
 result, error, source = sys.argv[2:5]
@@ -87,7 +97,11 @@ def known_choice(key, allowed, fallback):
     value = prior.get(key)
     return value if isinstance(value, str) and value in allowed else fallback
 state = {
-    "schema": 1, "implementation_revision": 2, "reported_at": now,
+    "schema": 1, "implementation_revision": int(sys.argv[7]), "reported_at": now,
+    "self_update_enabled": sys.argv[8] == "1" and sys.argv[10] == "1",
+    "bootstrap_revision": int(sys.argv[9]) if sys.argv[9].isdigit() and len(sys.argv[9])<=6 else 0,
+    "bootstrap_state": "current",
+    "self_update_state": "not_configured",
     "listener_active": sys.argv[5] == "1",
     "timer_enabled": sys.argv[6] == "1",
     "last_check_at": past_timestamp(prior.get("last_check_at")),
@@ -102,6 +116,22 @@ state = {
     "last_source": known_choice("last_source", {
         "proxy", "scheduled_or_manual", "host"}, "host"),
 }
+try:
+    p = path.with_name(".updater-self-status")
+    if p.stat().st_size <= 64:
+        value = p.read_text(encoding="ascii").strip()
+        if value in {"current", "installed", "download_failed", "rejected", "rolled_back", "deferred"}:
+            state["self_update_state"] = value
+except (OSError, UnicodeError):
+    pass
+try:
+    p = path.with_name(".bootstrap-self-status")
+    if p.stat().st_size <= 64:
+        value = p.read_text(encoding="ascii").strip()
+        if value in ("current", "installed", "rolled_back"):
+            state["bootstrap_state"] = value
+except (OSError, UnicodeError):
+    pass
 if result != "heartbeat":
     state.update(last_check_at=now, last_result=result,
                  last_error=error, last_source=source)
@@ -122,7 +152,7 @@ PY
 }
 
 update_source() {
-  if [[ "$mode" == "--listen" ]]; then printf 'proxy'; else printf 'scheduled_or_manual'; fi
+  if [[ "$mode" == "--listen" || "${SIMPLEAI_UPDATE_FROM_LISTENER:-0}" == 1 ]]; then printf 'proxy'; else printf 'scheduled_or_manual'; fi
 }
 
 check_service_image() {
@@ -226,22 +256,82 @@ install_timer() {
     migrate_auto_max
   fi
 
-  local dest="$dir/auto-update.sh" tmp
+  local dest="$dir/auto-update.sh" tmp bootstrap_tmp origin_tmp launcher_tmp
+  local bootstrap="$dir/updater-bootstrap.sh" origin_file="$dir/.updater-origin" launcher="$dir/updater-launcher.sh"
+  [[ -f "$dir/.env" && ! -L "$dir/.env" ]] || die "Missing local worker .env."
+  [[ "$(sed -n 's/^SIMPLEAI_PROXY_URL=//p' "$dir/.env")" == "$origin" ]] ||
+    die "Updater origin does not match the locally configured proxy."
+  [[ ! -L "$dest" && ! -L "$bootstrap" && ! -L "$origin_file" && ! -L "$launcher" ]] ||
+    die "Refusing symlinked updater files."
+  if [[ -e "$origin_file" && "$(cat "$origin_file")" != "$origin" ]]; then
+    die "Existing updater is pinned to a different origin."
+  fi
+  if [[ -e "$launcher" ]] && { [[ ! -f "$launcher" ]] ||
+       ! grep -Fxq '# SimpleAI stable host launcher v1' "$launcher"; }; then
+    die "Existing unmanaged launcher will not be overwritten."
+  fi
+  if [[ -e "$bootstrap" ]] && { [[ ! -f "$bootstrap" ]] ||
+       ! grep -Fxq '# SimpleAI stable updater bootstrap v1' "$bootstrap"; }; then
+    die "Existing unmanaged bootstrap will not be overwritten."
+  fi
   if [[ -e "$dest" && ! -f "$dest" ]] ||
       { [[ -f "$dest" ]] && ! grep -Fq '# SimpleAI Managed Worker Updater v1' "$dest"; }; then
     die "Existing unmanaged updater will not be overwritten: $dest"
   fi
   tmp="$(mktemp "$dir/.auto-update.XXXXXXXX")"
   trap 'rm -f -- "$tmp"' EXIT
-  curl -fsSL --connect-timeout 10 --max-time 45 \
+  curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 45 --max-filesize 262144 \
     "$origin/compute/auto-update.sh" -o "$tmp" ||
     die "Unable to fetch the trusted HTTPS proxy's auto-update helper."
   head -n 5 "$tmp" | grep -Fq '# SimpleAI Managed Worker Updater v1' ||
     die "Proxy returned an unexpected updater file."
   bash -n "$tmp" || die "Downloaded updater failed bash syntax validation."
-  chmod 700 "$tmp"
+  [[ "$(bash "$tmp" --self-check)" == "$UPDATER_RELEASE" ]] ||
+    die "Downloaded updater has an incompatible release contract."
+  bootstrap_tmp="$(mktemp "$dir/.updater-bootstrap.XXXXXXXX")"
+  origin_tmp="$(mktemp "$dir/.updater-origin.XXXXXXXX")"
+  launcher_tmp="$(mktemp "$dir/.updater-launcher.XXXXXXXX")"
+  trap 'rm -f -- "$tmp" "$bootstrap_tmp" "$origin_tmp" "$launcher_tmp"' EXIT
+  curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 45 --max-filesize 262144 \
+    "$origin/compute/updater-bootstrap.sh" -o "$bootstrap_tmp" ||
+    die "Unable to download the trusted updater bootstrap."
+  head -n 5 "$bootstrap_tmp" | grep -Fxq '# SimpleAI stable updater bootstrap v1' ||
+    die "Invalid bootstrap response."
+  bash -n "$bootstrap_tmp" || die "Invalid bootstrap syntax."
+  [[ "$(bash "$bootstrap_tmp" --self-check)" =~ ^[1-9][0-9]{0,5}$ ]] ||
+    die "Invalid bootstrap release contract."
+  curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 45 --max-filesize 262144 \
+    "$origin/compute/updater-launcher.sh" -o "$launcher_tmp" ||
+    die "Unable to download the trusted updater launcher."
+  head -n 5 "$launcher_tmp" | grep -Fxq '# SimpleAI stable host launcher v1' &&
+    bash -n "$launcher_tmp" || die "Invalid launcher response."
+  printf '%s\n' "$origin" > "$origin_tmp"
+  chmod 700 "$tmp" "$bootstrap_tmp" "$launcher_tmp"
+  chmod 600 "$origin_tmp"
+  mv -f -- "$origin_tmp" "$origin_file"
+  mv -f -- "$bootstrap_tmp" "$bootstrap"
+  mv -f -- "$launcher_tmp" "$launcher"
   mv -f -- "$tmp" "$dest"
   trap - EXIT
+
+  local uninstall="$HOME/.local/bin/simpleai-uninstall" uninstall_tmp
+  mkdir -p -- "$HOME/.local/bin"
+  if [[ ! -e "$uninstall" && ! -L "$uninstall" ]] ||
+     { [[ -f "$uninstall" && ! -L "$uninstall" ]] && grep -Fxq '# SimpleAI managed worker uninstall v1' "$uninstall"; }; then
+    uninstall_tmp="$(mktemp "$HOME/.local/bin/.simpleai-uninstall.XXXXXXXX")"
+    if curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 45 --max-filesize 262144 \
+         "$origin/compute/uninstall.sh" -o "$uninstall_tmp" &&
+       head -n 5 "$uninstall_tmp" | grep -Fxq '# SimpleAI managed worker uninstall v1' &&
+       bash -n "$uninstall_tmp"; then
+      chmod 700 "$uninstall_tmp"
+      mv -f -- "$uninstall_tmp" "$uninstall"
+    else
+      rm -f -- "$uninstall_tmp"
+      die "Could not install the verified local uninstall helper."
+    fi
+  else
+    die "Existing unmanaged uninstall command will not be overwritten."
+  fi
 
   local units="$HOME/.config/systemd/user"
   mkdir -p -- "$units"
@@ -263,7 +353,7 @@ install_timer() {
 Description=SimpleAI Compute Worker %i: update from GHCR if safe
 [Service]
 Type=oneshot
-ExecStart=%h/.local/share/simpleai-compute/%i/auto-update.sh --check %i
+ExecStart=%h/.local/share/simpleai-compute/%i/updater-launcher.sh --check %i
 TimeoutStartSec=30min
 Nice=10
 IOSchedulingClass=idle
@@ -285,7 +375,7 @@ UNIT
 Description=SimpleAI Compute Worker %i: listen for proxy release notices
 [Service]
 Type=simple
-ExecStart=%h/.local/share/simpleai-compute/%i/auto-update.sh --listen %i
+ExecStart=%h/.local/share/simpleai-compute/%i/updater-launcher.sh --listen %i
 Restart=always
 RestartSec=20
 Nice=10
@@ -315,7 +405,7 @@ UNIT
   # Verify the actual background execution environment, not the current
   # interactive shell (which can have a different effective docker group).
   command -v systemd-run >/dev/null || die "systemd-run is required to verify unattended Docker access."
-  systemd-run --user --wait --collect --quiet /bin/bash "$dest" --probe "$name" ||
+  systemd-run --user --wait --collect --quiet /bin/bash "$launcher" --probe "$name" ||
     die "Background Docker check failed. If Docker membership was just granted and sg is unavailable, log out/in once or reboot, then run the repair command. Worker identity is preserved."
   systemctl --user enable --now "simpleai-compute-update@$name.timer" ||
     die "Timer could not be enabled. Check 'systemctl --user status simpleai-compute-update@$name.timer'."
@@ -480,7 +570,9 @@ run_worker_probe() {
   case "$outcome" in passed|failed) printf '%s' "$outcome";; *) printf 'inconclusive';; esac
 }
 
-check_update() {
+# A subshell releases the descriptor on every return/error, including
+# no-op, busy, rollback and listener-triggered checks.
+check_update() (
   [[ $# -eq 0 ]] || die "Usage: updater --check WORKER_NAME"
   command -v flock >/dev/null || die "flock missing."
   command -v timeout >/dev/null || die "timeout missing."
@@ -488,10 +580,12 @@ check_update() {
   cd "$dir"
   exec 9>"$dir/.update.lock"
   flock -n 9 || { log "Another check is running; skipped."; return 0; }
+  [[ -f "$dir/docker-compose.yml" && ! -L "$dir/docker-compose.yml" ]] || die "Worker installation removed."
   report_host_update_status checking none "$(update_source)"
   local cid old new started rollback_tag status expected_identity='' lease='' reply=''
   local baseline_model='' probe_outcome='inconclusive' failure_reason='health_check_failed'
-  cid="$(docker compose ps -q compute-worker 2>/dev/null || :)"
+  cid="$(docker compose ps -a -q compute-worker)" ||
+    { report_host_update_status failed config_invalid "$(update_source)"; die "Cannot inspect local worker."; }
   old=''
   if [[ -n "$cid" ]]; then
     old="$(docker inspect --format '{{.Image}}' "$cid" 2>/dev/null || :)"
@@ -501,6 +595,13 @@ check_update() {
       report_host_update_status deferred none "$(update_source)"
       return 0
     fi
+  fi
+  if [[ -z "$cid" ]]; then
+    local project="simpleai-node-${name,,}" volume
+    for volume in worker-data worker-models; do
+      [[ "$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}/{{index .Labels "com.docker.compose.volume"}}' "${project}_$volume" 2>/dev/null || :)" == "$project/$volume" ]] ||
+        { report_host_update_status blocked config_invalid "$(update_source)"; die "Missing owned worker volume; refusing automatic recreation."; }
+    done
   fi
   [[ -n "$old" ]] || old="$(docker image inspect --format '{{.Id}}' "$image" 2>/dev/null || :)"
 
@@ -516,6 +617,19 @@ check_update() {
     die "Pulled release has no image ID."
   }
   if [[ "$new" == "$old" ]]; then
+    if [[ "${status:-}" != running ]]; then
+      # Never create a replacement enrollment or new model volume after
+      # accidental data deletion. Only recover this dedicated project.
+      started="$(date +%s)"
+      if timeout 90s docker compose up -d --no-build --no-deps --pull never compute-worker &&
+         wait_connected "$started"; then
+        log "Recovered stopped or missing worker with its existing volumes."
+        report_host_update_status updated_unverified inference_unverified "$(update_source)"
+        return 0
+      fi
+      report_host_update_status failed health_check_failed "$(update_source)"
+      die "Worker recovery failed; existing volumes retained."
+    fi
     log "Already current: $new"
     report_host_update_status up_to_date none "$(update_source)"
     return 0
@@ -611,7 +725,7 @@ check_update() {
     report_host_update_status failed "$failure_reason" "$(update_source)"
     die "First release failed; no previous image available for rollback."
   fi
-}
+)
 
 # The host listener only consumes a fixed SHA marker from the authenticated
 # worker WSS session. It never executes proxy-supplied commands, scripts or
@@ -655,12 +769,50 @@ listen_update_requests() {
   check_service_image
   cd "$dir"
   local target installed now previous_attempt='' attempted_at=0 last_report=0
+  local listener_started="$SECONDS" last_recovery=0
   log "Host listener started. Waiting for authenticated proxy release notices."
   while true; do
+    # Refresh the executable only at a safe boundary, before entering any
+    # image update. The stable parent supervises the new implementation.
+    if [[ "${SIMPLEAI_UPDATER_SUPERVISED:-0}" == 1 ]]; then
+      bash "$dir/updater-bootstrap.sh" --refresh "$name" || :
+      if [[ "${SIMPLEAI_BOOTSTRAP_SUPERVISED:-0}" == 1 ]]; then
+        local boot_release
+        boot_release="$(sed -n 's/^# SimpleAI bootstrap release: \([0-9][0-9]*\)$/\1/p' "$dir/updater-bootstrap.sh" | head -n 1)"
+        if [[ "$boot_release" =~ ^[1-9][0-9]{0,5}$ && "$boot_release" != "${SIMPLEAI_BOOTSTRAP_RELEASE:-}" ]]; then
+          log "Bootstrap changed; safe supervisor handoff."
+          return 76
+        fi
+        if (( SECONDS - listener_started >= 120 )) && [[ -f "$dir/.bootstrap-pending" ]]; then
+          bash "$dir/updater-bootstrap.sh" --confirm-bootstrap "$name" "$SIMPLEAI_BOOTSTRAP_RELEASE" || :
+        fi
+      fi
+      local installed_release
+      installed_release="$(sed -n 's/^# SimpleAI updater release: \([0-9][0-9]*\)$/\1/p' "$dir/auto-update.sh" | head -n 1)"
+      if [[ "$installed_release" =~ ^[0-9]{1,6}$ && "$installed_release" != "$UPDATER_RELEASE" ]]; then
+        log "Host updater release changed; restarting only the updater."
+        return 75
+      fi
+      # Accept a candidate only after surviving the listener startup interval.
+      if (( SECONDS - listener_started >= 120 )) && [[ -f "$dir/.updater-pending" ]]; then
+        bash "$dir/updater-bootstrap.sh" --confirm "$name" "$UPDATER_RELEASE" || :
+      fi
+    fi
     now="$(date +%s)"
     if (( now - last_report >= 60 )); then
       report_host_update_status heartbeat none host
       last_report="$now"
+    fi
+    # Do not let an unconfirmed candidate recreate a Docker container.
+    if [[ "${SIMPLEAI_UPDATER_SUPERVISED:-0}" == 1 &&
+          ( -f "$dir/.updater-pending" || -f "$dir/.bootstrap-pending" ) ]]; then
+      sleep 20
+      continue
+    fi
+    if [[ -z "$(worker_revision)" ]] && (( now - last_recovery >= 900 )); then
+      last_recovery="$now"
+      log "Worker not running or unreachable; checking safe recovery."
+      SIMPLEAI_UPDATE_FROM_LISTENER=1 bash "${BASH_SOURCE[0]}" --check "$name" || :
     fi
     target="$(read_update_notice)"
     if [[ "$target" =~ ^[0-9a-f]{40}$ ]]; then
@@ -675,7 +827,7 @@ listen_update_requests() {
         if [[ "$target" != "$previous_attempt" ]] || (( now - attempted_at >= 120 )); then
           previous_attempt="$target"
           attempted_at="$now"
-          if ! check_update; then
+          if ! SIMPLEAI_UPDATE_FROM_LISTENER=1 bash "${BASH_SOURCE[0]}" --check "$name"; then
             log "Update check failed; backup timer and listener will retry."
           fi
           if [[ "$(worker_revision)" == "$target" ]]; then

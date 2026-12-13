@@ -24,13 +24,17 @@ def cpu_profile(arch, cpuinfo, force_baseline=False):
             and all(REQUIRED <= flags for flags in sets) else "baseline")
 
 
-def main():
+def local_cpu_profile():
     try:
         info = Path("/proc/cpuinfo").read_text()
     except OSError:
         info = ""
-    profile = cpu_profile(platform.machine(), info,
-                          os.getenv("WORKER_CPU_PROFILE") == "baseline")
+    return cpu_profile(platform.machine(), info,
+                       os.getenv("WORKER_CPU_PROFILE") == "baseline")
+
+
+def main():
+    profile = local_cpu_profile()
     root = Path("/opt/simpleai") / profile
     if sys.argv[1:] == ["--simpleai-cpu-profile"]:
         print(profile)

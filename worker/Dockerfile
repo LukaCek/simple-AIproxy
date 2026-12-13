@@ -34,14 +34,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=llama-build /src/llama.cpp/build/bin/ /opt/simpleai/optimized/
 COPY --from=llama-build /src/llama.cpp/baseline/bin/ /opt/simpleai/baseline/
-COPY worker/llama-server-launcher.py /usr/local/bin/llama-server
+COPY worker/cpu_profile.py /usr/local/bin/llama-server
 RUN chmod 755 /usr/local/bin/llama-server
 ENV LD_LIBRARY_PATH=/usr/local/bin PYTHONUNBUFFERED=1 HOME=/data HF_HOME=/models/.hf-cache HF_XET_CACHE=/models/.hf-cache/xet
 WORKDIR /app
 COPY worker/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 COPY compute_catalog.py compute_worker_diagnostics.py compute_worker_storage.py compute_worker_snapshot.py worker/agent.py worker/tui.py worker/healthcheck.py /app/
-COPY worker/runtime_manager.py worker/inference_slots.py worker/concurrency_calibration.py /app/worker/
+COPY worker/runtime_manager.py worker/inference_slots.py worker/concurrency_calibration.py worker/cpu_profile.py /app/worker/
 RUN mkdir /data /models && chown -R 10001:10001 /data /models
 # Build revision is informational only: remote WSS cannot modify host Docker.
 ARG WORKER_BUILD_REVISION=local-dev

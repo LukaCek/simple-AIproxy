@@ -1096,6 +1096,8 @@ def _public_node(row: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(models, dict):
         models = {}
     hardware = dict(hardware)
+    if hardware.get("cpu_profile") not in ("optimized", "baseline"):
+        hardware["cpu_profile"] = "unknown"
     if hardware.get("installation_mode") not in ("compose", "managed_linux"):
         hardware["installation_mode"] = "unknown"
     for key in ("cpus", "memory_limit_bytes", "memory_available_bytes", "disk_free_bytes", "disk_total_bytes"):

@@ -150,6 +150,8 @@ def websocket_close_code(exc: BaseException) -> str:
 def error_code(reason: object) -> str:
     """Map *untrusted* exception text to a fixed safe code, not a substring."""
     s = str(reason).lower()[:4096]
+    if s == "backend_illegal_instruction":
+        return s
     # WebSocket standard closing codes: clean shutdown and service restart
     # are not failed inference or evidence of broken network connectivity.
     if "1012" in s and ("service restart" in s or "received 1012" in s):

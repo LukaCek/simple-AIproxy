@@ -26,6 +26,7 @@ from compute_worker_snapshot import (STATUS_FILE, write_snapshot, cgroup_cpu_usa
                                      active_slot_counter, token_rate)
 from compute_worker_storage import (disk_limit_bytes, used_bytes, install_model, remove_model, verify_model, target_path, prune_to_limit)
 from worker.runtime_manager import RuntimeManager, parse_limit
+from worker.cpu_profile import local_cpu_profile
 from worker.inference_slots import Run, SlotManager
 from worker.concurrency_calibration import TOKENS, TTL, BUDGET, evaluate, measure
 
@@ -44,6 +45,8 @@ if REASONING_MODE not in {"on", "off", "auto"}:
 DISK_LIMIT_BYTES = disk_limit_bytes(os.getenv("WORKER_DISK_LIMIT_GB", "8"))
 
 UPDATE_SIGNAL_FILE = "host-update-request.json"
+CPU_PROFILE = local_cpu_profile()
+BACKEND_REVISION = os.getenv("WORKER_BUILD_REVISION", "local-dev")[:64] + ":" + CPU_PROFILE
 
 
 def queue_host_update_notice(revision: object) -> bool:
@@ -239,24 +242,47 @@ def model_retry_delay(previous):
                MODEL_ERROR_RETRY_SECONDS * 2 ** (count - 1))
 
 
-def should_test_model(previous, *, force=False, now=None):
+def should_test_model(previous, *, force=False, now=None, available=None,
+                      required=None, backend_revision=None):
     """Retry transient failures, but never rebenchmark verified models on every heartbeat.
 
     Failed/interrupted tests are eligible for a bounded hourly retry.
     Unsupported resource-limit decisions remain stable until policy/catalog
     change or an administrator explicitly requests a new test.
     """
-    if force or not isinstance(previous, dict):
+    if not isinstance(previous, dict):
         return True
     status = previous.get("status")
+    failure = previous.get("failure_reason_code")
+    if status == "error" and failure == "backend_illegal_instruction" and backend_revision is not None:
+        # Automated policy re-save is not a reason to crash the same backend again.
+        return previous.get("failure_revision") != backend_revision
+    if force:
+        return True
     if status in ("supported", "unsupported"):
         return False
     if status == "error":
         current = int(time.time()) if now is None else now
         last = previous.get("tested_at")
-        return (type(last) is not int or last > current or
-                current - last >= model_retry_delay(previous))
+        if type(last) is not int or last > current:
+            return True
+        elapsed = current - last
+        if failure == "ram_available" and type(available) is int and type(required) is int:
+            if available < required:
+                return False
+            failed_available = previous.get("failed_available_bytes")
+            # Early retry only after meaningful improvement; keep backoff when
+            # the same memory estimate was already wrong. Never count swap.
+            if (elapsed >= 120 and type(failed_available) is int
+                    and available >= failed_available + 256 * 1024**2):
+                return True
+        return elapsed >= model_retry_delay(previous)
     return True
+
+
+def model_batch_args(limit):
+    """Reduce scratch buffers on small workers without changing advertised context."""
+    return ["-b", "128", "-ub", "64"] if limit <= 3 * 1024**3 else []
 
 
 def cpu_count():
@@ -275,6 +301,7 @@ def hardware():
     installation = os.getenv("WORKER_INSTALLATION_MODE", "unknown")
     return {
         "installation_mode": installation if installation in ("compose", "managed_linux") else "unknown",
+        "cpu_profile": CPU_PROFILE,
         "arch": platform.machine(), "os": platform.system(),
         "cpus": cpu_count(), "memory_limit_bytes": memory_limit(),
         "memory_available_bytes": memory_available(),
@@ -900,7 +927,7 @@ class Worker:
                 probe = self._pending_update_probe()
                 if probe is not None:
                     self.reconcile_task = asyncio.create_task(self._run_update_probe(ws, probe))
-                elif self._reconcile_pending or any(should_test_model(self.capabilities.get(mid)) for mid in self.policy):
+                elif self._reconcile_pending or any(self._should_test(mid) for mid in self.policy):
                     self.reconcile_task = asyncio.create_task(self.reconcile(ws))
             for _ in range(15):
                 self._publish_snapshot()
@@ -984,6 +1011,18 @@ class Worker:
             # Reconciliation is also able to finish when WSS reconnects.
             pass
 
+    def _should_test(self, mid, *, force=False):
+        previous = self.capabilities.get(mid)
+        # Reclaimable memory from existing runtimes is deliberately not
+        # assumed here: a retry must not churn healthy resident models.
+        # Avoid repeated /proc reads for healthy models or permanent failures.
+        available = required = None
+        if isinstance(previous, dict) and previous.get("failure_reason_code") == "ram_available":
+            available = memory_available()
+            required = model_ram_requirement(int(CATALOG[mid]["size"])) + memory_safety_margin()
+        return should_test_model(previous, force=force, available=available,
+                                 required=required, backend_revision=BACKEND_REVISION)
+
     def mark_model(self, mid, status, reason="", seconds=0, benchmark=None):
         previous = self.capabilities.get(mid, {})
         failures = previous.get("failure_count", 0)
@@ -996,12 +1035,23 @@ class Worker:
             failures = min(MAX_MODEL_FAILURE_COUNT, failures + 1)
         elif status in ("supported", "unsupported"):
             failures = 0
+        failure_code = error_code(reason)
+        if status == "error" and failure_code == "llama_crashed":
+            observed = self._last_backend_exit.get(mid)
+            if observed == "backend_illegal_instruction":
+                failure_code = observed
+                reason = "backend_illegal_instruction"
         self.capabilities[mid] = {
             "failure_count": failures,
             "status": status, "reason": str(reason)[:240],
             "test_seconds": round(float(seconds), 2),
             "tested_at": int(time.time()),
         }
+        if status == "error":
+            self.capabilities[mid]["failure_reason_code"] = failure_code
+            self.capabilities[mid]["failure_revision"] = BACKEND_REVISION
+            if failure_code == "ram_available":
+                self.capabilities[mid]["failed_available_bytes"] = memory_available()
         if isinstance(benchmark, dict):
             self.capabilities[mid]["benchmark"] = benchmark
         self._save_state()
@@ -1015,7 +1065,7 @@ class Worker:
             if code == "unknown_error":
                 code = "test_unsupported"
         else:
-            code, level = error_code(reason), "error"
+            code, level = failure_code, "error"
             if code == "unknown_error":
                 code = "test_failed"
         self._diag("model_test", code, level=level, model=mid,
@@ -1126,6 +1176,8 @@ class Worker:
         if mid not in CATALOG:
             raise ValueError("Model not in approved catalog")
         started = time.monotonic()
+        self._last_backend_exit.pop(mid, None)
+        self._last_backend_error.pop(mid, None)
         self.mark_model(mid, "testing")
         model = CATALOG[mid]
         max_file = max(model["size"] + 16 * 1024**2, int(model["size"] * 1.15))
@@ -1188,8 +1240,7 @@ class Worker:
             for mid in reversed(selected):
                 if version != self.policy_revision or generation != self.policy_generation:
                     break
-                previous = self.capabilities.get(mid, {})
-                if not should_test_model(previous, force=retest):
+                if not self._should_test(mid, force=retest):
                     continue
                 async with self.lock:
                     if self._runtime is not None and (self.tasks or self._prefetch_active is not None or self._parallel_busy()):
@@ -1302,12 +1353,15 @@ class Worker:
         async def spawn(port):
             nonlocal oom_before
             oom_before = cgroup_oom_kills()
+            self._last_backend_exit.pop(mid, None)
+            self._last_backend_error.pop(mid, None)
             return await asyncio.create_subprocess_exec(
                 "/usr/local/bin/llama-server","-m",str(path),"--alias",mid,
                 "--host","127.0.0.1","--port",str(port),
                 "-t",str(self._inference_threads),
                 "-tb",str(self._inference_threads),
                 "-c",str(CATALOG[mid]["ctx"]),"-np","1","-ngl","0",
+                *model_batch_args(memory_limit()),
                 "--no-webui","--no-mmproj","--jinja","--reasoning",REASONING_MODE,
                 stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.PIPE)
 
@@ -1352,7 +1406,7 @@ class Worker:
         # Page cache from SHA256/model download is reclaimable. Do not include
         # it as resident used memory when considering model startup.
         available = memory_available()
-        if required > available:
+        if required + memory_safety_margin() > available:
             raise RuntimeError(
                 f"Insufficient *reclaimable-adjusted* available memory: "
                 f"need {required // 1024**2} MiB, have {available // 1024**2} MiB"
@@ -1361,11 +1415,14 @@ class Worker:
         self._activity("loading into RAM", mid)
         started_loading = time.monotonic()
         oom_before = cgroup_oom_kills()
+        self._last_backend_exit.pop(mid, None)
+        self._last_backend_error.pop(mid, None)
         self.process = await asyncio.create_subprocess_exec(
             "/usr/local/bin/llama-server", "-m", str(path), "--alias", mid,
             "--host", "127.0.0.1", "--port", str(PORT),
             "-t", str(min(int(os.getenv("WORKER_THREADS", "4")), cpu_count())),
             "-c", str(CATALOG[mid]["ctx"]), "-np", "1", "-ngl", "0",
+            *model_batch_args(memory_limit()),
             "--no-webui", "--no-mmproj", "--jinja", "--reasoning", REASONING_MODE,
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
         )

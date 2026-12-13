@@ -3,7 +3,7 @@ import runpy
 from pathlib import Path
 
 select = runpy.run_path(str(Path(__file__).resolve().parents[1] /
-                           "worker/llama-server-launcher.py"))["cpu_profile"]
+                           "worker/cpu_profile.py"))["cpu_profile"]
 MODERN = "flags : sse4_2 avx avx2 fma f16c bmi2\n"
 
 

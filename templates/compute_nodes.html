@@ -116,6 +116,7 @@
         <p data-host-updater-summary class="mt-1">Checking reported listener and backup timer status…</p>
         <p data-host-updater-history class="mt-1 text-slate-500"></p>
         <button type="button" data-repair-updater hidden class="mt-2 rounded-lg border px-3 py-2 text-xs" onclick="copyUpdaterRepair()">Copy updater repair command</button>
+        <button type="button" data-uninstall-worker hidden class="mt-2 rounded-lg border px-3 py-2 text-xs" onclick="copyLocalUninstall()">Copy local uninstall preview</button>
       </div>
       <div class="mt-3 flex flex-wrap gap-2">
         <button type="button" class="rounded-lg border px-3 py-2 text-xs" onclick="viewWorkerDiagnostics(this)">View diagnostics</button>
@@ -490,6 +491,12 @@ async function copyUpdaterRepair() {
   try { await navigator.clipboard.writeText(command); show("Run the copied command on the worker host, as its installing user. Do not re-enroll."); }
   catch (_) { window.prompt("Copy and run on the worker host:",command); }
 }
+async function copyLocalUninstall() {
+  const origin=location.origin;
+  const command="curl -fsS "+origin+"/compute/uninstall.sh -o /tmp/simpleai-uninstall.sh && bash /tmp/simpleai-uninstall.sh";
+  try { await navigator.clipboard.writeText(command); show("Run on the installing Linux user account. Preview only; --purge requires confirmation."); }
+  catch (_) { window.prompt("Copy and run on the worker host:",command); }
+}
 async function setTrust(id, enabled) {
   if(enabled && !confirm("The remote computer operator can read your private prompts. Approve this node?")) return;
   try {
@@ -533,8 +540,10 @@ function refreshHostUpdater(node, card) {
   if(!summary || !history) return;
   const state = node.models?.host_updater;
   const repair=card.querySelector("[data-repair-updater]");
+  const uninstall=card.querySelector("[data-uninstall-worker]");
+  if(uninstall) uninstall.hidden=!(state || node.hardware?.installation_mode==="managed_linux");
   const modern = state?.implementation_revision >= 2;
-  const selfUpdating = state?.implementation_revision >= 3 && state?.self_update_enabled === true;
+  const selfUpdating = state?.implementation_revision >= 3 && state?.self_update_enabled === true && state?.bootstrap_revision >= 1;
   if(repair) repair.hidden=!!(selfUpdating && state?.listener_active && state?.timer_enabled && state?.reported_at && node.online && Date.now()/1000-state.reported_at<=180);
   if(!state && node.hardware?.installation_mode==="compose") {
     if(repair) repair.hidden=true;
@@ -555,7 +564,7 @@ function refreshHostUpdater(node, card) {
   summary.textContent = "Listener: " + listener + " · Backup timer: " + timer +
     (stale ? " · Last report is stale" : " · Reporting") +
     (modern ? " · Drain + probe capable" : " · Host updater upgrade required") +
-    (selfUpdating ? " · Self-updating (" + String(state.self_update_state || "not_configured").replaceAll("_", " ") + ")" : " · Self-update adoption required");
+    (selfUpdating ? " · Self-updating (" + String(state.self_update_state || "not_configured").replaceAll("_", " ") + ") · Bootstrap v" + state.bootstrap_revision + " (" + String(state.bootstrap_state || "unknown").replaceAll("_", " ") + ")" : " · Self-update adoption required");
   const outcome = String(state.last_result || "unknown").replaceAll("_", " ");
   history.textContent = "Last check: " + displayUpdateTime(state.last_check_at) +
     " (" + outcome + ", " + String(state.last_source || "host").replaceAll("_", " ") + ")" +

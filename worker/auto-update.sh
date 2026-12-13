@@ -70,7 +70,7 @@ report_host_update_status() {
   local listener=0 timer=0
   systemctl --user is-active --quiet "simpleai-compute-listener@$name.service" >/dev/null 2>&1 && listener=1 || :
   systemctl --user is-enabled --quiet "simpleai-compute-update@$name.timer" >/dev/null 2>&1 && timer=1 || :
-  python3 - "$dir/.host-updater-status.json" "$result" "$error" "$source" "$listener" "$timer" "$UPDATER_RELEASE" "${SIMPLEAI_UPDATER_SUPERVISED:-0}" <<'PY' || :
+  python3 - "$dir/.host-updater-status.json" "$result" "$error" "$source" "$listener" "$timer" "$UPDATER_RELEASE" "${SIMPLEAI_UPDATER_SUPERVISED:-0}" "${SIMPLEAI_BOOTSTRAP_RELEASE:-0}" "${SIMPLEAI_BOOTSTRAP_SUPERVISED:-0}" <<'PY' || :
 import json, os, pathlib, sys, time
 path = pathlib.Path(sys.argv[1])
 result, error, source = sys.argv[2:5]
@@ -98,7 +98,9 @@ def known_choice(key, allowed, fallback):
     return value if isinstance(value, str) and value in allowed else fallback
 state = {
     "schema": 1, "implementation_revision": int(sys.argv[7]), "reported_at": now,
-    "self_update_enabled": sys.argv[8] == "1",
+    "self_update_enabled": sys.argv[8] == "1" and sys.argv[10] == "1",
+    "bootstrap_revision": int(sys.argv[9]) if sys.argv[9].isdigit() and len(sys.argv[9])<=6 else 0,
+    "bootstrap_state": "current",
     "self_update_state": "not_configured",
     "listener_active": sys.argv[5] == "1",
     "timer_enabled": sys.argv[6] == "1",
@@ -120,6 +122,14 @@ try:
         value = p.read_text(encoding="ascii").strip()
         if value in {"current", "installed", "download_failed", "rejected", "rolled_back", "deferred"}:
             state["self_update_state"] = value
+except (OSError, UnicodeError):
+    pass
+try:
+    p = path.with_name(".bootstrap-self-status")
+    if p.stat().st_size <= 64:
+        value = p.read_text(encoding="ascii").strip()
+        if value in ("current", "installed", "rolled_back"):
+            state["bootstrap_state"] = value
 except (OSError, UnicodeError):
     pass
 if result != "heartbeat":

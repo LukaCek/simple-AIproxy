@@ -1048,6 +1048,8 @@ def _safe_host_updater(raw: object) -> dict[str, Any] | None:
             **stamps,
             "self_update_enabled": raw.get("self_update_enabled") is True,
             "self_update_state": raw.get("self_update_state") if raw.get("self_update_state") in ("current", "installed", "download_failed", "rejected", "rolled_back", "deferred") else "not_configured",
+            "bootstrap_revision": raw.get("bootstrap_revision") if type(raw.get("bootstrap_revision")) is int and 0 <= raw["bootstrap_revision"] <= 999999 else 0,
+            "bootstrap_state": raw.get("bootstrap_state") if raw.get("bootstrap_state") in ("current", "installed", "rolled_back") else "unknown",
             "last_result": raw["last_result"],
             "last_error": raw["last_error"],
             "last_source": raw["last_source"],

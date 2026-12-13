@@ -29,7 +29,6 @@ rollback() (
 case "$mode" in
   --probe) exec bash "$boot" --probe "$name" ;;
   --check)
-    [[ ! -f "$dir/.bootstrap-pending" ]] || exit 0
     exec bash "$boot" --check "$name"
     ;;
   --listen)
@@ -37,9 +36,7 @@ case "$mode" in
       digest="$(sha256sum "$boot" | cut -d' ' -f1)"
       rc=0
       bash "$boot" --listen "$name" || rc=$?
-      if (( rc == 76 )); then
-        # A handoff is allowed only if the file really changed.
-        [[ "$digest" != "$(sha256sum "$boot" | cut -d' ' -f1)" ]] || exit 1
+      if (( rc == 76 )) && [[ "$digest" != "$(sha256sum "$boot" | cut -d' ' -f1)" ]]; then
         continue
       fi
       if rollback "$digest"; then continue; fi

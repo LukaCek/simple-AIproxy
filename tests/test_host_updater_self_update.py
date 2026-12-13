@@ -47,8 +47,11 @@ import os, shutil, sys
 args = sys.argv[1:]
 assert "-L" not in args and "-fsSL" not in args
 assert args[0] == "-q"
-assert "https://proxy.example.test/compute/auto-update.sh" in args
-shutil.copyfile(os.environ["MOCK_REMOTE"], args[args.index("-o") + 1])
+paths = {"https://proxy.example.test/compute/auto-update.sh": "MOCK_REMOTE",
+         "https://proxy.example.test/compute/updater-bootstrap.sh": "MOCK_BOOTSTRAP",
+         "https://proxy.example.test/compute/uninstall.sh": "MOCK_UNINSTALL"}
+key=next(k for url,k in paths.items() if url in args)
+shutil.copyfile(os.environ[key], args[args.index("-o") + 1])
 """)
     curl.chmod(0o700)
     env = {**os.environ, "HOME": str(home), "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
@@ -194,3 +197,58 @@ else:
         if child.poll() is None:
             os.killpg(child.pid, signal.SIGKILL)
             child.wait(timeout=3)
+
+
+def test_interrupted_pending_write_does_not_block_recovery(local):
+    directory, source, _ = local
+    (directory / ".updater-pending").write_text("f"*64)
+    source.write_text(fake_core(4))
+    assert run(local).returncode == 0
+    assert (directory / "auto-update.sh").read_text() == fake_core(4)
+
+
+def test_bootstrap_release_rollback_via_stable_launcher(local, tmp_path):
+    directory, source, env = local
+    boot = directory / "updater-bootstrap.sh"
+    boot.write_bytes(BOOT.read_bytes())
+    original = boot.read_bytes()
+    remote = tmp_path / "bootstrap-new.sh"
+    remote.write_text("""#!/usr/bin/env bash
+# SimpleAI stable updater bootstrap v1
+# SimpleAI bootstrap release: 2
+if [[ "$1" == "--self-check" ]]; then echo 2; exit 0; fi
+exit 9
+""")
+    source.write_text(fake_core(3))
+    env = {**env, "MOCK_BOOTSTRAP": str(remote), "SIMPLEAI_BOOTSTRAP_SUPERVISED": "1"}
+    staged = run((directory, source, env))
+    assert staged.returncode == 0, staged.stderr
+    assert boot.read_bytes() == remote.read_bytes()
+    assert (directory / ".bootstrap-pending").exists()
+    launcher = ROOT / "worker/updater-launcher.sh"
+    restored = subprocess.run(["bash", str(launcher), "--listen", "demo"], env=env,
+                              capture_output=True, text=True, timeout=15)
+    assert restored.returncode == 0, restored.stderr
+    assert "restored last working bootstrap" in restored.stdout
+    assert boot.read_bytes() == original
+    assert not (directory / ".bootstrap-pending").exists()
+    assert (directory / ".bootstrap-rejected-digest").read_text().strip() == hashlib.sha256(remote.read_bytes()).hexdigest()
+
+
+def test_uninstall_helper_updates_without_executing_it(local, tmp_path):
+    directory, source, env = local
+    boot = directory / "updater-bootstrap.sh"
+    boot.write_bytes(BOOT.read_bytes())
+    remote = tmp_path / "bootstrap-same.sh"
+    remote.write_bytes(BOOT.read_bytes())
+    target = Path(env["HOME"]) / ".local/bin/simpleai-uninstall"
+    target.parent.mkdir(parents=True)
+    target.write_text("#!/bin/bash\n# SimpleAI managed worker uninstall v1\n# SimpleAI uninstaller release: 1\nexit 1\n")
+    next_helper = tmp_path / "uninstaller-new.sh"
+    next_helper.write_text(target.read_text().replace("release: 1","release: 2"))
+    source.write_text(fake_core(3))
+    env={**env, "MOCK_BOOTSTRAP":str(remote), "MOCK_UNINSTALL":str(next_helper), "SIMPLEAI_BOOTSTRAP_SUPERVISED":"1"}
+    result=run((directory,source,env))
+    assert result.returncode == 0, result.stderr
+    assert target.read_bytes() == next_helper.read_bytes()
+    assert (directory/"models.marker").read_text()=="unchanged"

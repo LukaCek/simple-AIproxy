@@ -91,17 +91,41 @@ confirm_bootstrap() (
   rm -f -- "$dir/.bootstrap-pending" || exit 1
   printf '%s\n' current > "$dir/.bootstrap-self-status" || :
 )
+
+refresh_uninstaller_locked() (
+  [[ "${SIMPLEAI_BOOTSTRAP_SUPERVISED:-0}" == 1 ]] || exit 0
+  local target="$HOME/.local/bin/simpleai-uninstall" temp current candidate
+  [[ -f "$target" && ! -L "$target" ]] &&
+    grep -Fxq '# SimpleAI managed worker uninstall v1' "$target" || exit 0
+  current="$(sed -n 's/^# SimpleAI uninstaller release: \([0-9][0-9]*\)$/\1/p' "$target" | head -n 1)"
+  [[ "$current" =~ ^[1-9][0-9]{0,5}$ ]] || exit 0
+  temp="$(mktemp "$HOME/.local/bin/.simpleai-uninstall.XXXXXXXX")" || exit 1
+  trap 'rm -f -- "$temp"' EXIT
+  if ! curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 45 --max-filesize 262144 \
+      "$origin/compute/uninstall.sh" -o "$temp"; then exit 0; fi
+  candidate="$(sed -n 's/^# SimpleAI uninstaller release: \([0-9][0-9]*\)$/\1/p' "$temp" | head -n 1)"
+  [[ "$candidate" =~ ^[1-9][0-9]{0,5}$ ]] &&
+    (( candidate > current )) &&
+    head -n 5 "$temp" | grep -Fxq '# SimpleAI managed worker uninstall v1' &&
+    bash -n "$temp" && [[ "$(wc -c < "$temp")" -le 262144 ]] || exit 0
+  chmod 700 "$temp" && mv -f -- "$temp" "$target" || exit 1
+)
 # The lock belongs to a short-lived subshell, not the long-lived listener.
 refresh() (
   exec 9>"$dir/.update.lock" || exit 1
   flock -n 9 || exit 0
   local now last current candidate digest temp
-  # Do not stage a second host component until the first is confirmed.
-  [[ ! -f "$dir/.bootstrap-pending" ]] || exit 0
-  # Do not replace the only fallback with an unconfirmed candidate.
+  # A crash between writing a pending marker and renaming the candidate
+  # must not permanently block future upgrades.
+  if [[ -f "$dir/.bootstrap-pending" ]]; then
+    digest="$(sha256sum "$dir/updater-bootstrap.sh" | cut -d' ' -f1)" || exit 1
+    [[ "$digest" != "$(cat "$dir/.bootstrap-pending")" ]] || exit 0
+    rm -f -- "$dir/.bootstrap-pending" || exit 1
+  fi
   digest="$(sha256sum "$core" | cut -d' ' -f1)" || exit 1
-  if [[ "$digest" == "$(cat "$dir/.updater-pending" 2>/dev/null || :)" ]]; then
-    exit 0
+  if [[ -f "$dir/.updater-pending" ]]; then
+    [[ "$digest" != "$(cat "$dir/.updater-pending")" ]] || exit 0
+    rm -f -- "$dir/.updater-pending" || exit 1
   fi
   now="$(date +%s)"
   last="$(cat "$dir/.updater-last-refresh" 2>/dev/null || :)"
@@ -114,6 +138,7 @@ refresh() (
   mv -f -- "$temp" "$dir/.updater-last-refresh" || exit 1
   refresh_bootstrap_locked || :
   [[ ! -f "$dir/.bootstrap-pending" ]] || exit 0
+  refresh_uninstaller_locked || :
   temp="$(mktemp "$dir/.updater-download.XXXXXXXX")" || exit 1
   if ! curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 45 --max-filesize 262144 \
       "$origin/compute/auto-update.sh" -o "$temp"; then
@@ -208,7 +233,7 @@ case "$mode" in
       rc=0
       bash "$core" --listen "$name" || rc=$?
       # A clean handoff at an idle boundary is not a failure.
-      if (( rc == 75 )); then continue; fi
+      if (( rc == 75 )) && [[ "$digest" != "$(sha256sum "$core" | cut -d' ' -f1)" ]]; then continue; fi
       if (( rc == 76 )); then exit 76; fi
       # Only a still-unconfirmed exact candidate can be rolled back.
       # Never terminate a running worker, nor restore over an active update.

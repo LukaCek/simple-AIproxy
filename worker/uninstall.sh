@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SimpleAI managed worker uninstall v1
+# SimpleAI uninstaller release: 1
 # Operates only on this user's dedicated, generated worker project.
 set -Eeuo pipefail
 set +x

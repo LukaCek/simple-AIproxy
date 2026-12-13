@@ -407,6 +407,7 @@
         detail + '</div></div>';
     }).join('');
     const checked = catalog.checked_at ? formatReset(catalog.checked_at) : 'Pending';
+    const catalogVersion = catalog.client_version ? ' · Codex CLI ' + catalog.client_version : '';
     const pricingMeta = data.pricing_meta || {};
     const pricingNote = pricingMeta.fallback_snapshot_at
       ? 'Published rate snapshot (' + pricingMeta.fallback_snapshot_at + '); live verification pending.'
@@ -417,7 +418,7 @@
     const modelsHtml = '<section class="mt-5 border-t border-slate-200 pt-4">' +
       '<div class="flex justify-between gap-2"><b class="text-slate-900">Supported Models (' +
       models.length + ')</b><span class="text-xs text-slate-500">Checked: ' +
-      escapeHtml(checked) + '</span></div><p class="mt-1 text-xs text-slate-500">' +
+      escapeHtml(checked + catalogVersion) + '</span></div><p class="mt-1 text-xs text-slate-500">' +
       escapeHtml(pricingNote) + '</p>' + catalogWarning +
       (modelRows || '<p class="mt-2 text-xs text-slate-500">No verified catalog available.</p>') +
       '</section>';

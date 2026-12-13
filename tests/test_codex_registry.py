@@ -194,3 +194,85 @@ assert "listed_models" in routes[0].endpoint.__code__.co_names
         cwd=root, capture_output=True, text=True, timeout=30,
     )
     assert result.returncode == 0, result.stderr[-2000:]
+
+
+@pytest.mark.asyncio
+async def test_stable_release_refresh_updates_account_catalogs_and_drops_old_etag(registry, monkeypatch):
+    from simpleai_mcp_tools import _providers
+
+    class Client:
+        def __init__(self):
+            self.release_available = False
+            self.calls = []
+
+        async def get(self, url, *, headers, timeout, params=None):
+            self.calls.append((url, dict(headers), params))
+            request = httpx.Request("GET", url)
+            if url == reg.RELEASE_URL:
+                assert "Authorization" not in headers and "ChatGPT-Account-Id" not in headers
+                body = {"tag_name": "rust-v1.2.3", "prerelease": False, "draft": False}
+                return httpx.Response(200 if self.release_available else 503, request=request, json=body)
+            is_latest = params["client_version"] == "1.2.3"
+            model = "new-model" if is_latest and headers["Authorization"] == "Bearer test-pro" else "existing-model"
+            return httpx.Response(200, request=request, json={"models": [{"slug": model}]},
+                                  headers={"ETag": '"new"' if is_latest else '"old"'})
+
+    monkeypatch.setattr(reg, "CLIENT_VERSION_OVERRIDE", "")
+    monkeypatch.setattr(reg, "_release_retry_at", 0.0)
+    monkeypatch.setattr(main, "get_models_for_provider", lambda n: [m["slug"] for m in reg.catalog_models(n)])
+    client = Client()
+    monkeypatch.setattr(main, "http_client", client)
+    await reg.refresh_catalogs(["pro", "basic"])
+    assert reg.active_client_version() == reg.CLIENT_VERSION
+    assert {p["name"]: p["models"] for p in _providers(main)} == {
+        "pro": ["existing-model"], "basic": ["existing-model"],
+    }
+
+    monkeypatch.setattr(reg, "_release_retry_at", 0.0)
+    client.release_available = True
+    client.calls.clear()
+    await reg.refresh_catalogs(["pro", "basic"])
+    assert reg.active_client_version() == "1.2.3"
+    account_calls = [c for c in client.calls if c[0] != reg.RELEASE_URL]
+    assert len(account_calls) == 2
+    assert all(c[2] == {"client_version": "1.2.3"} and "If-None-Match" not in c[1] for c in account_calls)
+    assert {p["name"]: p["models"] for p in _providers(main)} == {
+        "pro": ["new-model"], "basic": ["existing-model"],
+    }
+    assert {p["name"] for p in reg.resolve_requested_model("new-model")} == {"pro"}
+    assert "new-model" in {m["id"] for m in (await reg.listed_models())["data"]}
+    assert reg.account_view("pro")["catalog"]["client_version"] == "1.2.3"
+    assert (await reg.refresh_client_release()) == "1.2.3"
+    assert len([c for c in client.calls if c[0] == reg.RELEASE_URL]) == 1
+
+    with reg._conn() as db:
+        db.execute("UPDATE CodexClientRelease SET checked_at=1")
+    monkeypatch.setattr(reg, "_release_retry_at", 0.0)
+    client.release_available = False
+    assert (await reg.refresh_client_release()) == "1.2.3"
+    assert reg.active_client_version() == "1.2.3"
+
+
+@pytest.mark.asyncio
+async def test_explicit_version_pin_does_not_query_releases(registry, monkeypatch):
+    monkeypatch.setattr(reg, "CLIENT_VERSION_OVERRIDE", "0.171.0")
+
+    class Client:
+        async def get(self, *args, **kwargs):
+            pytest.fail("A pinned version should not fetch latest releases")
+
+    monkeypatch.setattr(main, "http_client", Client())
+    assert (await reg.refresh_client_release()) == "0.171.0"
+    assert reg.active_client_version() == "0.171.0"
+
+
+def test_existing_catalog_table_is_migrated_without_dropping_data(registry):
+    with reg._conn() as db:
+        db.execute("DROP TABLE CodexCatalogs")
+        db.execute("CREATE TABLE CodexCatalogs (provider TEXT PRIMARY KEY, etag TEXT, checked_at REAL, updated_at REAL, error TEXT)")
+        db.execute("INSERT INTO CodexCatalogs(provider,etag) VALUES ('pro','old-tag')")
+    reg.init_schema()
+    reg.init_schema()
+    with reg._conn() as db:
+        row = db.execute("SELECT etag,client_version FROM CodexCatalogs WHERE provider='pro'").fetchone()
+    assert dict(row) == {"etag": "old-tag", "client_version": None}

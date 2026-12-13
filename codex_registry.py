@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -33,7 +34,12 @@ _original_shutdown: Any = None
 
 MODEL_REFRESH_SECONDS = max(60, int(os.getenv("CODEX_MODEL_REFRESH_SECONDS", "300")))
 USAGE_REFRESH_SECONDS = max(60, int(os.getenv("CODEX_USAGE_REFRESH_SECONDS", "180")))
-CLIENT_VERSION = os.getenv("CODEX_CLIENT_VERSION", "0.162.1")
+CLIENT_VERSION = "0.177.4"  # Known stable fallback; not a model entitlement.
+CLIENT_VERSION_OVERRIDE = os.getenv("CODEX_CLIENT_VERSION", "").strip()
+RELEASE_URL = "https://api.github.com/repos/openai/codex/releases/latest"
+RELEASE_REFRESH_SECONDS = 6 * 60 * 60
+RELEASE_RETRY_SECONDS = 15 * 60
+_release_retry_at = 0.0
 CATALOG_STALE_SECONDS = max(300, int(os.getenv("CODEX_CATALOG_MAX_AGE_SECONDS", "86400")))
 REJECTED_MODEL_SECONDS = max(60, int(os.getenv("CODEX_REJECTED_MODEL_SECONDS", "1800")))
 
@@ -48,7 +54,11 @@ def init_schema() -> None:
             CREATE TABLE IF NOT EXISTS CodexCatalogs (
                 provider TEXT PRIMARY KEY,
                 etag TEXT, checked_at REAL, updated_at REAL,
-                error TEXT
+                error TEXT, client_version TEXT
+            );
+            CREATE TABLE IF NOT EXISTS CodexClientRelease (
+                singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+                version TEXT NOT NULL, checked_at REAL NOT NULL
             );
             CREATE TABLE IF NOT EXISTS CodexModels (
                 provider TEXT NOT NULL, slug TEXT NOT NULL,
@@ -66,6 +76,51 @@ def init_schema() -> None:
                 PRIMARY KEY (provider, slug)
             );
         """)
+        if "client_version" not in {row["name"] for row in db.execute("PRAGMA table_info(CodexCatalogs)")}:
+            db.execute("ALTER TABLE CodexCatalogs ADD COLUMN client_version TEXT")
+
+
+def _release_cache() -> tuple[str, float]:
+    with _conn() as db:
+        row = db.execute("SELECT version,checked_at FROM CodexClientRelease WHERE singleton=1").fetchone()
+    return (row["version"], row["checked_at"]) if row else (CLIENT_VERSION, 0.0)
+
+
+def active_client_version() -> str:
+    return CLIENT_VERSION_OVERRIDE or _release_cache()[0]
+
+
+async def refresh_client_release() -> str:
+    """Get the official stable release tag, independently of any OAuth account."""
+    global _release_retry_at
+    if CLIENT_VERSION_OVERRIDE:
+        return CLIENT_VERSION_OVERRIDE
+    version, checked = _release_cache()
+    now = time.time()
+    if not _impl.http_client or now < _release_retry_at or (checked and now - checked < RELEASE_REFRESH_SECONDS):
+        return version
+    # Gate concurrent callers and bound retries if GitHub is temporarily unavailable.
+    _release_retry_at = now + RELEASE_RETRY_SECONDS
+    try:
+        response = await _impl.http_client.get(
+            RELEASE_URL, headers={"Accept": "application/vnd.github+json"}, timeout=5.0
+        )
+        response.raise_for_status()
+        release = response.json()
+        match = re.fullmatch(r"rust-v([0-9]+\.[0-9]+\.[0-9]+)", str(release.get("tag_name", "")))
+        if not match or release.get("draft") is not False or release.get("prerelease") is not False:
+            return version
+        version = match.group(1)
+        with _conn() as db:
+            db.execute(
+                "INSERT INTO CodexClientRelease VALUES (1,?,?) "
+                "ON CONFLICT(singleton) DO UPDATE SET version=excluded.version,checked_at=excluded.checked_at",
+                (version, now),
+            )
+    except Exception:
+        # Keep the last successfully resolved release across restarts.
+        return _release_cache()[0]
+    return version
 
 
 def parse_models(data: Any) -> list[dict[str, Any]]:
@@ -292,10 +347,11 @@ async def refresh_catalog(provider_name: str) -> None:
     if not p or p.get("api_mode") != "codex_responses" or _impl.http_client is None:
         return
     checked = time.time()
+    client_version = active_client_version()
     etag = ""
     with _conn() as db:
-        old = db.execute("SELECT etag FROM CodexCatalogs WHERE provider=?", (provider_name,)).fetchone()
-        if old:
+        old = db.execute("SELECT etag,client_version FROM CodexCatalogs WHERE provider=?", (provider_name,)).fetchone()
+        if old and old["client_version"] == client_version:
             etag = str(old["etag"] or "")
     try:
         endpoint = _impl.provider_to_endpoint(p)
@@ -308,13 +364,15 @@ async def refresh_catalog(provider_name: str) -> None:
         parsed = urlparse(base)
         url = urlunparse(parsed._replace(path=parsed.path.rstrip("/") + "/models", query=""))
         response = await _impl.http_client.get(
-            url, headers=headers, params={"client_version": CLIENT_VERSION}, timeout=20.0
+            url, headers=headers, params={"client_version": client_version}, timeout=20.0
         )
         if response.status_code == 304:
+            if not etag:
+                raise ValueError("Unexpected not-modified response without a matching catalog")
             with _conn() as db:
                 db.execute(
-                    "UPDATE CodexCatalogs SET checked_at=?, updated_at=?, error=NULL WHERE provider=?",
-                    (checked, checked, provider_name),
+                    "UPDATE CodexCatalogs SET checked_at=?, updated_at=?, error=NULL WHERE provider=? AND client_version=? AND etag=?",
+                    (checked, checked, provider_name, client_version, etag),
                 )
             return
         response.raise_for_status()
@@ -322,11 +380,11 @@ async def refresh_catalog(provider_name: str) -> None:
         next_etag = response.headers.get("ETag") or ""
         with _conn() as db:
             db.execute(
-                "INSERT INTO CodexCatalogs(provider,etag,checked_at,updated_at,error) "
-                "VALUES (?,?,?,?,NULL) ON CONFLICT(provider) DO UPDATE SET "
-                "etag=excluded.etag,checked_at=excluded.checked_at,"
-                "updated_at=excluded.updated_at,error=NULL",
-                (provider_name, next_etag, checked, checked),
+                "INSERT INTO CodexCatalogs(provider,etag,checked_at,updated_at,error,client_version) "
+                "VALUES (?,?,?,?,NULL,?) ON CONFLICT(provider) DO UPDATE SET "
+                "etag=excluded.etag,checked_at=excluded.checked_at,updated_at=excluded.updated_at,"
+                "error=NULL,client_version=excluded.client_version",
+                (provider_name, next_etag, checked, checked, client_version),
             )
             db.execute("DELETE FROM CodexModels WHERE provider=?", (provider_name,))
             db.executemany(
@@ -392,12 +450,13 @@ def account_view(provider_name: str) -> dict[str, Any]:
     result = usage_payload(provider_name)
     with _conn() as db:
         row = db.execute(
-            "SELECT checked_at, updated_at, error FROM CodexCatalogs WHERE provider=?", (provider_name,)
+            "SELECT checked_at, updated_at, error, client_version FROM CodexCatalogs WHERE provider=?", (provider_name,)
         ).fetchone()
     result["catalog"] = {
         "checked_at": row["checked_at"] if row else None,
         "updated_at": row["updated_at"] if row else None,
         "error": row["error"] if row else "Discovery pending",
+        "client_version": row["client_version"] if row else None,
     }
     with _conn() as db:
         active_blocks = {
@@ -428,10 +487,15 @@ async def cached_usage(provider_name: str) -> dict[str, Any]:
     return account_view(provider_name)
 
 
+async def refresh_catalogs(names: list[str]) -> None:
+    if names:
+        await refresh_client_release()
+        await asyncio.gather(*(refresh_catalog(n) for n in names), return_exceptions=True)
+
+
 async def _model_loop() -> None:
     while True:
-        names = list(all_codex_models())
-        await asyncio.gather(*(refresh_catalog(n) for n in names), return_exceptions=True)
+        await refresh_catalogs(list(all_codex_models()))
         await asyncio.sleep(MODEL_REFRESH_SECONDS)
 
 
@@ -588,6 +652,6 @@ def install(impl: Any) -> None:
     @app.post("/admin/codex-usage/refresh", dependencies=[Depends(impl.verify_admin)])
     async def refresh_now() -> JSONResponse:
         names = list(all_codex_models())
-        await asyncio.gather(*(refresh_catalog(n) for n in names), return_exceptions=True)
+        await refresh_catalogs(names)
         await asyncio.gather(*(refresh_usage(n) for n in names), return_exceptions=True)
         return JSONResponse({"ok": True, "profiles": len(names)})

@@ -222,6 +222,8 @@ def _public_worker(node: dict) -> dict:
             "memory_available_bytes": hardware.get("memory_available_bytes"),
             "disk_free_bytes": hardware.get("disk_free_bytes"),
             "backend": _read_safe(hardware.get("backend"), 50),
+            "cpu_profile": hardware.get("cpu_profile") if hardware.get("cpu_profile") in ("optimized", "baseline") else "unknown",
+            "installation_mode": hardware.get("installation_mode") if hardware.get("installation_mode") in ("compose", "managed_linux") else "unknown",
             "catalog_protocol": hardware.get("catalog_protocol")
                 if type(hardware.get("catalog_protocol")) is int else None,
             "build_revision": _read_safe(hardware.get("build_revision"), 64),

@@ -87,7 +87,7 @@ def known_choice(key, allowed, fallback):
     value = prior.get(key)
     return value if isinstance(value, str) and value in allowed else fallback
 state = {
-    "schema": 1, "reported_at": now,
+    "schema": 1, "implementation_revision": 2, "reported_at": now,
     "listener_active": sys.argv[5] == "1",
     "timer_enabled": sys.argv[6] == "1",
     "last_check_at": past_timestamp(prior.get("last_check_at")),
@@ -218,6 +218,10 @@ install_timer() {
     die "Automatic updates require Docker, flock, Python 3 and curl."
   docker info >/dev/null 2>&1 || die "Cannot contact the host Docker daemon."
   check_service_image
+  # The old listener may be replacing a container. Do not stop it mid-update.
+  # The installer has already released its own installation lock here.
+  exec 8>"$dir/.update.lock"
+  flock -n 8 || die "An update is active; retry updater repair after it finishes."
   if [[ "${2:-}" == "--recalculate-auto-max" ]]; then
     migrate_auto_max
   fi
@@ -329,6 +333,8 @@ UNIT
   log "Status: systemctl --user status simpleai-compute-listener@$name.service"
   log "Backup: systemctl --user status simpleai-compute-update@$name.timer"
   report_host_update_status heartbeat none host
+  flock -u 8
+  exec 8>&-
 }
 
 worker_idle() {

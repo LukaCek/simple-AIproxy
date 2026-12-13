@@ -1043,7 +1043,9 @@ def _safe_host_updater(raw: object) -> dict[str, Any] | None:
         if type(value) is not int or not 0 <= value <= now:
             return None
         stamps[key] = value
-    return {"schema": 1, **stamps,
+    revision = raw.get("implementation_revision")
+    return {"schema": 1, "implementation_revision": revision if type(revision) is int and revision in (1, 2) else 1,
+            **stamps,
             "last_result": raw["last_result"],
             "last_error": raw["last_error"],
             "last_source": raw["last_source"],
@@ -1096,6 +1098,8 @@ def _public_node(row: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(models, dict):
         models = {}
     hardware = dict(hardware)
+    if hardware.get("cpu_profile") not in ("optimized", "baseline"):
+        hardware["cpu_profile"] = "unknown"
     if hardware.get("installation_mode") not in ("compose", "managed_linux"):
         hardware["installation_mode"] = "unknown"
     for key in ("cpus", "memory_limit_bytes", "memory_available_bytes", "disk_free_bytes", "disk_total_bytes"):

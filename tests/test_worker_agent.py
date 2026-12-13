@@ -1259,3 +1259,28 @@ def test_local_update_probe_only_rejects_clear_backend_regressions(
     assert outcome["status"] == expected
     assert outcome["id"] == probe["id"]
     assert worker._pending_update_probe() is None
+
+def test_sigill_quarantine_until_backend_revision_changes():
+    failed = {"status": "error", "tested_at": 100,
+              "failure_reason_code": "backend_illegal_instruction",
+              "failure_revision": "a:baseline"}
+    assert not agent.should_test_model(failed, now=999999, backend_revision="a:baseline")
+    assert not agent.should_test_model(failed, force=True, backend_revision="a:baseline")
+    assert agent.should_test_model(failed, now=101, backend_revision="b:baseline")
+
+
+def test_ram_retry_requires_recovery_and_debounce():
+    mib = 1024**2
+    failed = {"status": "error", "tested_at": 100, "failure_count": 1,
+              "failure_reason_code": "ram_available", "failed_available_bytes": 1000*mib}
+    assert not agent.should_test_model(failed, now=10000, available=1100*mib, required=1500*mib)
+    assert not agent.should_test_model(failed, now=219, available=1800*mib, required=1500*mib)
+    assert agent.should_test_model(failed, now=220, available=1800*mib, required=1500*mib)
+    failed["failed_available_bytes"] = 1700*mib
+    assert not agent.should_test_model(failed, now=220, available=1800*mib, required=1500*mib)
+    assert agent.should_test_model(failed, now=3700, available=1800*mib, required=1500*mib)
+
+
+def test_small_worker_batch_keeps_catalog_context_unchanged():
+    assert agent.model_batch_args(2*1024**3) == ["-b", "128", "-ub", "64"]
+    assert agent.model_batch_args(8*1024**3) == []

@@ -165,6 +165,15 @@ members, still respecting each account's access and quota. To configure this
 in YAML, set `groups.codex.codex_use_configured_members: true`; remove the
 flag or set it to `false` to restore automatic routing.
 
+**OpenCode reasoning effort:** the OpenAI-compatible chat endpoint translates
+`"reasoning_effort": "high"` (or `"xhigh"`) to Codex's
+`"reasoning": {"effort": "..."}`. Omitting effort keeps the upstream default.
+The model/account must support the requested level; the proxy does not silently
+lower it. OpenCode's menu comes from its own model catalog. If the custom
+provider or the `codex` alias does not show **Extra High**, define a model variant
+with `"id": "xhigh", "body": {"reasoning_effort": "xhigh"}` in the
+[OpenCode model config](https://opencode.ai/docs/models/#variants).
+
 Important: Codex is not a normal `/v1/chat/completions` backend. The proxy exposes
 `/v1/chat/completions` to clients and translates requests to the Responses
 backend. The production adapter supports normal text, multimodal chat content

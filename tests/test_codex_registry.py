@@ -323,8 +323,11 @@ with registry._conn() as db:
                        [(name, slug, slug, i, int(i == 0)) for i, slug in enumerate(slugs)])
 
 calls = []
+wire_reasoning = []
 def respond(request):
-    calls.append((request.headers["Authorization"], json.loads(request.content)["model"]))
+    payload = json.loads(request.content)
+    calls.append((request.headers["Authorization"], payload["model"]))
+    wire_reasoning.append((payload.get("reasoning"), "reasoning_effort" in payload))
     return httpx.Response(200, headers={"content-type": "text/event-stream"},
         text='event: response.output_text.delta\\ndata: {"type":"response.output_text.delta","delta":"OK"}\\n\\n'
         'event: response.completed\\ndata: {"type":"response.completed","response":{"status":"completed"}}\\n\\n')
@@ -358,6 +361,20 @@ response = client.post("/v1/chat/completions", headers=headers,
 assert response.status_code == 200, response.text
 assert response.json()["choices"][0]["message"]["content"] == "OK", response.text
 assert calls == [("Bearer fixture-codexLuka", astra)], calls
+assert wire_reasoning == [(None, False)]
+for stream in (False, True):
+    for options, effort in (
+        ({"reasoning_effort": "high"}, "high"),
+        ({"reasoning_effort": "xhigh"}, "xhigh"),
+        ({"reasoning": {"effort": "low"}, "reasoning_effort": "high"}, "low"),
+    ):
+        response = client.post("/v1/chat/completions", headers=headers, json={
+            "model": "astra-test", "messages": [{"role": "user", "content": "test"}],
+            "stream": stream, **options,
+        })
+        assert response.status_code == 200 and "OK" in response.text, response.text
+        assert calls[-1] == ("Bearer fixture-codexLuka", astra)
+        assert wire_reasoning[-1] == ({"effort": effort}, False), wire_reasoning
 
 # The exact legacy built-in group in the reported screenshot behaved differently
 # from a new group. Unedited legacy installs keep their automatic defaults.

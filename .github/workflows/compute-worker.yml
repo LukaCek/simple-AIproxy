@@ -86,6 +86,23 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Require monotonic host updater release
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          git show "$BASE_SHA:worker/auto-update.sh" > /tmp/previous-updater.sh
+          python - <<'PY'
+          import pathlib, re
+          old = pathlib.Path("/tmp/previous-updater.sh").read_text()
+          new = pathlib.Path("worker/auto-update.sh").read_text()
+          def version(text):
+              match = re.search(r"^# SimpleAI updater release: ([1-9][0-9]{0,5})$", text, re.M)
+              return int(match.group(1)) if match else 2
+          if old != new:
+              assert version(new) > version(old), "Bump the updater release on any script change"
+          PY
       - name: Check Python syntax and test control plane
         run: |
           python -m compileall -q compute_catalog.py compute_worker_diagnostics.py compute_hf_catalog.py compute_worker_storage.py compute_worker_release.py compute_plane.py compute_scheduler.py compute_placement.py compute_setup.py compute_worker_snapshot.py worker/agent.py worker/cpu_profile.py worker/tui.py worker/healthcheck.py compute_staging_smoke.py compute_staging_auto_smoke.py compute_staging_dynamic_smoke.py
@@ -95,7 +112,7 @@ jobs:
           bash -n worker/enable-auto-updates.sh
           python -m pip install -r requirements.txt -r worker/requirements.txt pytest pytest-asyncio
           pytest -q tests/test_zz_compute_plane.py tests/test_compute_worker_diagnostics.py tests/test_worker_agent.py tests/test_compute_worker_storage.py tests/test_oblak_compose.py tests/test_compute_scheduler.py tests/test_compute_placement.py tests/test_compute_setup.py tests/test_compute_worker_tui.py tests/test_compute_dynamic_catalog.py
-          pytest -q tests/test_worker_cpu_profile.py
+          pytest -q tests/test_worker_cpu_profile.py tests/test_host_updater_self_update.py
           pytest -q tests/test_compute_playground.py tests/test_compute_smart_preload.py tests/test_inference_slots.py tests/test_parallel_reservations.py tests/test_concurrency_calibration.py
           # The production full_entrypoint installs a Codex-aware /v1/models
           # replacement; exercise it to prevent silently losing local models.

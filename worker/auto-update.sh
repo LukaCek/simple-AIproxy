@@ -702,6 +702,7 @@ listen_update_requests() {
   check_service_image
   cd "$dir"
   local target installed now previous_attempt='' attempted_at=0 last_report=0
+  local listener_started="$SECONDS"
   log "Host listener started. Waiting for authenticated proxy release notices."
   while true; do
     # Refresh the executable only at a safe boundary, before entering any
@@ -713,6 +714,10 @@ listen_update_requests() {
       if [[ "$installed_release" =~ ^[0-9]{1,6}$ && "$installed_release" != "$UPDATER_RELEASE" ]]; then
         log "Host updater release changed; restarting only the updater."
         return 75
+      fi
+      # Accept a candidate only after surviving the listener startup interval.
+      if (( SECONDS - listener_started >= 120 )) && [[ -f "$dir/.updater-pending" ]]; then
+        bash "$dir/updater-bootstrap.sh" --confirm "$name" || :
       fi
     fi
     now="$(date +%s)"

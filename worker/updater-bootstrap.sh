@@ -35,6 +35,11 @@ refresh() (
   exec 9>"$dir/.update.lock" || exit 1
   flock -n 9 || exit 0
   local now last current candidate digest temp
+  # Do not replace the only fallback with an unconfirmed candidate.
+  digest="$(sha256sum "$core" | cut -d' ' -f1)" || exit 1
+  if [[ "$digest" == "$(cat "$dir/.updater-pending" 2>/dev/null || :)" ]]; then
+    exit 0
+  fi
   now="$(date +%s)"
   last="$(cat "$dir/.updater-last-refresh" 2>/dev/null || :)"
   if [[ "$last" =~ ^[0-9]{1,12}$ ]] && (( now >= last && now - last < 900 )); then
@@ -106,8 +111,19 @@ rollback_early_failure() (
   status rolled_back || :
   printf 'SimpleAI bootstrap: restored last updater after early listener failure\n'
 )
+confirm_running_release() (
+  exec 9>"$dir/.update.lock" || exit 1
+  flock -n 9 || exit 1
+  local pending
+  pending="$(cat "$dir/.updater-pending" 2>/dev/null || :)"
+  if [[ "$pending" =~ ^[a-f0-9]{64}$ && "$pending" == "$(sha256sum "$core" | cut -d' ' -f1)" ]]; then
+    rm -f -- "$dir/.updater-pending" || exit 1
+    status current || :
+  fi
+)
 case "$mode" in
   --refresh) refresh ;;
+  --confirm) confirm_running_release ;;
   --check)
     refresh || :
     exec bash "$core" --check "$name"
@@ -116,14 +132,13 @@ case "$mode" in
     while :; do
       refresh || :
       digest="$(sha256sum "$core" | cut -d' ' -f1)"
-      started="$(date +%s)"
       rc=0
       bash "$core" --listen "$name" || rc=$?
       # A clean handoff at an idle boundary is not a failure.
       if (( rc == 75 )); then continue; fi
-      # Automatic rollback only for an early exit from the exact candidate.
+      # Only a still-unconfirmed exact candidate can be rolled back.
       # Never terminate a running worker, nor restore over an active update.
-      if (( $(date +%s) - started < 120 )) && rollback_early_failure "$digest"; then
+      if rollback_early_failure "$digest"; then
         continue
       fi
       exit "$rc"

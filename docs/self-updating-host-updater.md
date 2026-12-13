@@ -21,7 +21,9 @@ WSS-provided URLs. Release numbers must increase on every core script change.
 Before activation it checks a bounded download, marker, monotonic release,
 bash syntax, a side-effect-free version contract and a local Docker probe.
 It installs atomically under the same lock as Docker updates, keeps a previous
-copy, and can roll back an early listener exit from the exact candidate digest.
+copy, and can roll back an unconfirmed listener exit from the exact candidate digest.
+A candidate must survive the 120-second startup interval before it can become
+the fallback for a subsequent release.
 The listener hands off only at an idle boundary between image checks.
 Self-update failures retain the working script. Release 3+ status explicitly
 reports the self-update supervisor and its last known refresh state.

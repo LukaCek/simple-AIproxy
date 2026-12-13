@@ -554,10 +554,12 @@ check_update() (
   cd "$dir"
   exec 9>"$dir/.update.lock"
   flock -n 9 || { log "Another check is running; skipped."; return 0; }
+  [[ -f "$dir/docker-compose.yml" && ! -L "$dir/docker-compose.yml" ]] || die "Worker installation removed."
   report_host_update_status checking none "$(update_source)"
   local cid old new started rollback_tag status expected_identity='' lease='' reply=''
   local baseline_model='' probe_outcome='inconclusive' failure_reason='health_check_failed'
-  cid="$(docker compose ps -a -q compute-worker 2>/dev/null || :)"
+  cid="$(docker compose ps -a -q compute-worker)" ||
+    { report_host_update_status failed config_invalid "$(update_source)"; die "Cannot inspect local worker."; }
   old=''
   if [[ -n "$cid" ]]; then
     old="$(docker inspect --format '{{.Image}}' "$cid" 2>/dev/null || :)"
@@ -592,13 +594,6 @@ check_update() (
     if [[ "${status:-}" != running ]]; then
       # Never create a replacement enrollment or new model volume after
       # accidental data deletion. Only recover this dedicated project.
-      if [[ -z "$cid" ]]; then
-        local project="simpleai-node-${name,,}" volume
-        for volume in worker-data worker-models; do
-          [[ "$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}/{{index .Labels "com.docker.compose.volume"}}' "${project}_$volume" 2>/dev/null || :)" == "$project/$volume" ]] ||
-            { report_host_update_status blocked config_invalid "$(update_source)"; die "Missing owned worker volume; refusing automatic recreation."; }
-        done
-      fi
       started="$(date +%s)"
       if timeout 90s docker compose up -d --no-build --no-deps --pull never compute-worker &&
          wait_connected "$started"; then

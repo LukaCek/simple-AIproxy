@@ -428,10 +428,15 @@ with open(os.environ["MOCK_DOCKER_LOG"], "a") as f:
 if a[:2] == ["compose", "config"]:
     print(json.dumps({"services": {"compute-worker": {
         "image": "ghcr.io/lukacek/simple-aiproxy-worker:latest"}}}))
-elif a[:3] == ["compose", "ps", "-q"]:
-    print("container-1")
+elif a[:3] == ["compose", "ps", "-q"] or a[:4] == ["compose", "ps", "-a", "-q"]:
+    if os.environ.get("MOCK_MISSING") != "1":
+        print("container-1")
 elif a[:2] == ["inspect", "--format"]:
-    print("running" if "State.Status" in a[2] else "sha256:old")
+    print(("exited" if os.environ.get("MOCK_STOPPED") == "1" else "running") if "State.Status" in a[2] else "sha256:old")
+elif a[:3] == ["volume", "inspect", "--format"]:
+    if os.environ.get("MOCK_VOLUME_MISSING") == "1":
+        sys.exit(1)
+    print("simpleai-node-compute-1/" + a[-1].split("_", 1)[1])
 elif a[:3] == ["compose", "exec", "-T"]:
     if os.environ.get("MOCK_BUSY") == "1":
         sys.exit(1)
@@ -469,6 +474,21 @@ elif a[:3] == ["image", "inspect", "--format"]:
     current = run(MOCK_RELEASE="old")
     assert current.returncode == 0, current.stderr
     assert "Already current" in current.stdout
+    assert "compose up " not in log.read_text()
+
+    stopped = run(MOCK_RELEASE="old", MOCK_STOPPED="1")
+    assert stopped.returncode == 0, stopped.stderr
+    assert "Recovered stopped or missing worker" in stopped.stdout
+    assert "compose up -d --no-build --no-deps --pull never" in log.read_text()
+    assert "--force-recreate" not in log.read_text()
+
+    missing = run(MOCK_RELEASE="old", MOCK_MISSING="1")
+    assert missing.returncode == 0, missing.stderr
+    assert "Recovered stopped or missing worker" in missing.stdout
+
+    lost = run(MOCK_RELEASE="old", MOCK_MISSING="1", MOCK_VOLUME_MISSING="1")
+    assert lost.returncode != 0
+    assert "Missing owned worker volume" in lost.stderr
     assert "compose up " not in log.read_text()
 
     busy = run(MOCK_RELEASE="new", MOCK_BUSY="1")
@@ -918,7 +938,7 @@ with log.open("a") as f:
 if a[:2] == ["compose", "config"]:
     print(json.dumps({"services": {"compute-worker": {
         "image": "ghcr.io/lukacek/simple-aiproxy-worker:latest"}}}))
-elif a[:3] == ["compose", "ps", "-q"]:
+elif a[:3] == ["compose", "ps", "-q"] or a[:4] == ["compose", "ps", "-a", "-q"]:
     print("demo-container")
 elif a[:2] == ["inspect", "--format"]:
     print("running" if "State.Status" in a[2] else "sha256:old")

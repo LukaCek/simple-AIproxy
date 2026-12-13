@@ -272,11 +272,14 @@ def _workers(core, compute) -> list[dict]:
 
 def _groups(core) -> list[dict]:
     from routing_preferences import describe
+    from main_impl import codex_group_has_explicit_members
     with core.config_lock:
         entries = core.config_data.get("groups", {})
         return [{"name": _read_safe(name), "description": _read_safe(group.get("description"), 240),
                  "strategy": _read_safe(group.get("strategy"), 40),
                  "routing_preferences": describe(core.config_data, name),
+                 **({"codex_member_mode": "configured" if codex_group_has_explicit_members(name, group)
+                     else "automatic"} if name == "codex" else {}),
                  "members": [{k: _read_safe(v) for k,v in member.items()
                               if k in ("group", "provider", "model")}
                              for member in group.get("members", []) if isinstance(member, dict)]}

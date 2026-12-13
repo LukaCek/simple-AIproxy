@@ -293,9 +293,9 @@ def resolve_requested_model(name: str) -> list[dict[str, Any]]:
     def group(key: str, seen: set[str]) -> list[dict[str, Any]]:
         if key in seen:
             raise HTTPException(status_code=400, detail=f"Group cycle at {key}")
-        if key == "codex":
-            return codex_default()
         setting = groups.get(key)
+        if key == "codex" and not _impl.codex_group_has_explicit_members(key, setting):
+            return codex_default()
         if not isinstance(setting, dict):
             # Dynamic discovered models can be used even before they appear
             # in config.yml, while legacy Codex lists cannot grant access.

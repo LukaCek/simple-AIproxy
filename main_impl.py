@@ -1797,6 +1797,9 @@ async def test_provider_model(provider_name: str, model_name: str, prompt: str, 
         message = f"Provider '{provider_name}' not found"
         finish_log(404, model_name or "unknown", error=message)
         return {"success": False, "provider": provider_name, "status_code": 404, "response": message, "assistant_text": message}
+    if provider.get("api_mode") == "openai_audio_transcriptions":
+        message = "Speech-to-text providers must be tested with an audio file at /v1/audio/transcriptions."
+        return {"success": False, "provider": provider_name, "status_code": 400, "response": message, "assistant_text": message}
     if not model_name or model_name not in get_models_for_provider(provider_name):
         message = f"Model '{model_name}' is not configured for provider '{provider_name}'"
         finish_log(400, model_name or "unknown", error=message)
@@ -2015,6 +2018,8 @@ async def test_all_provider_models(prompt: str = "Reply with OK.") -> Dict[str, 
     coroutines = []
     results: List[Dict[str, Any]] = []
     for provider in get_providers():
+        if provider.get("api_mode") == "openai_audio_transcriptions":
+            continue  # These checks send chat prompts, not audio.
         provider_name = str(provider.get("name") or "")
         models = provider.get("models") or []
         model_name = str(models[0]) if models else ""
@@ -3486,6 +3491,48 @@ async def admin_providers_add(
         discovered = [name.strip()]
     add_provider(name=name.strip(), base_url=base_url.strip(), api_key=api_key.strip(), description=description.strip(), models=discovered)
     return RedirectResponse(url="/admin/providers", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@app.post("/admin/providers/audio-transcriptions", dependencies=[Depends(verify_admin)])
+async def admin_providers_add_audio_transcriptions(
+    name: str = Form(...),
+    base_url: str = Form(...),
+    models: str = Form(...),
+    api_key: str = Form(""),
+    description: str = Form(""),
+) -> RedirectResponse:
+    name = name.strip()
+    base_url = base_url.strip().rstrip("/")
+    if not name:
+        raise HTTPException(status_code=400, detail="A provider name is required")
+    try:
+        url = urlparse(base_url)
+        if (
+            url.scheme not in {"http", "https"} or not url.hostname
+            or url.username is not None or url.password is not None
+            or url.params or url.query or url.fragment or any(char.isspace() for char in base_url)
+        ):
+            raise ValueError
+        _ = url.port
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="Enter an HTTP(S) transcription URL without credentials, a query, or a fragment",
+        ) from None
+    if url.path.rstrip("/").endswith(("/chat/completions", "/responses", "/audio/speech")):
+        raise HTTPException(status_code=400, detail="Enter a transcription endpoint, not a chat or speech synthesis endpoint")
+    add_provider(
+        name=name,
+        base_url=base_url,
+        api_key=api_key.strip(),
+        description=description.strip(),
+        models=parse_models_text(models),
+        extra={"api_mode": "openai_audio_transcriptions"},
+    )
+    return RedirectResponse(
+        url=f"/admin/providers?message=Added+speech-to-text+provider:+{quote(name, safe='')}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
 
 
 @app.post("/admin/providers/ollama", dependencies=[Depends(verify_admin)])

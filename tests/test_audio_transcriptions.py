@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -183,3 +184,93 @@ def test_oversized_audio_is_413(tmp_path, monkeypatch):
             data={"model": "whisper-large-v3-turbo"},
         )
     assert response.status_code == 413
+
+
+def test_admin_adds_audio_provider_and_transcribes_without_changing_chat(tmp_path, monkeypatch):
+    setup_key_db(tmp_path, monkeypatch)
+    config_path = tmp_path / "config.yml"
+    config_path.write_text(
+        "providers:\n"
+        "  - name: chat\n"
+        "    url: https://chat.example/v1\n"
+        "    models: [chat-model]\n"
+        "groups: {}\n"
+    )
+    monkeypatch.setattr(impl, "CONFIG_PATH", config_path)
+    fake = FakeAudioClient()
+    admin = (impl.ADMIN_USERNAME, impl.ADMIN_PASSWORD)
+    form = {
+        "name": "groq-whisper",
+        "base_url": "https://api.groq.com/openai/v1/audio/transcriptions",
+        "api_key": "test-provider-key",
+        "models": "whisper-large-v3-turbo",
+    }
+    admin_path = "/admin/providers/audio-transcriptions"
+    with TestClient(impl.app) as client:
+        monkeypatch.setattr(impl, "http_client", fake)
+        assert client.post(admin_path, data=form).status_code == 401
+        html = client.get("/admin/providers", auth=admin)
+        assert html.status_code == 200
+        assert f'action="{admin_path}"' in html.text
+        added = client.post(admin_path, auth=admin, data=form, follow_redirects=False)
+        assert added.status_code == 303
+        assert "test-provider-key" not in added.headers["location"]
+        assert client.post(admin_path, auth=admin, data=form).status_code == 400
+        assert not fake.requests
+        assert "test-provider-key" not in client.get("/admin/providers", auth=admin).text
+        saved = impl.load_config()
+        assert saved["providers"][0]["name"] == "chat"
+        assert saved["providers"][0]["models"] == ["chat-model"]
+        assert saved["groups"] == {}
+        assert saved["providers"][1]["api_mode"] == "openai_audio_transcriptions"
+        response = client.post(
+            "/v1/audio/transcriptions",
+            headers={"Authorization": "Bearer proxy-key"},
+            files={"file": ("sample.m4a", b"fixture", "audio/mp4")},
+            data={"model": "whisper-large-v3-turbo", "language": "it"},
+        )
+        assert response.status_code == 200
+        assert response.json() == {"text": "Ciao Luka"}
+    assert len(fake.requests) == 1
+    assert fake.requests[0]["url"] == form["base_url"]
+    assert fake.requests[0]["headers"]["Authorization"] == "Bearer test-provider-key"
+
+
+def test_audio_provider_form_rejects_chat_or_secret_in_url(tmp_path, monkeypatch):
+    setup_key_db(tmp_path, monkeypatch)
+    config_path = tmp_path / "config.yml"
+    config_path.write_text("providers: []\ngroups: {}\n")
+    monkeypatch.setattr(impl, "CONFIG_PATH", config_path)
+    admin = (impl.ADMIN_USERNAME, impl.ADMIN_PASSWORD)
+    with TestClient(impl.app) as client:
+        for url in [
+            "https://example.test/v1/chat/completions",
+            "https://key:secret@example.test/v1",
+            "file:///tmp/audio",
+        ]:
+            result = client.post(
+                "/admin/providers/audio-transcriptions",
+                auth=admin,
+                data={"name": "speech", "base_url": url, "models": "whisper"},
+            )
+            assert result.status_code == 400
+            assert "key:secret" not in result.text
+    assert impl.load_config()["providers"] == []
+
+
+@pytest.mark.asyncio
+async def test_chat_health_checks_skip_audio_providers(monkeypatch):
+    monkeypatch.setattr(impl, "get_providers", lambda: [
+        {"name": "speech", "models": ["whisper"], "api_mode": "openai_audio_transcriptions"},
+        {"name": "chat", "models": ["text"], "api_mode": "openai_chat_completions"},
+    ])
+    calls = []
+
+    async def probe(name, model, prompt):
+        calls.append((name, model))
+        return {"success": True}
+
+    monkeypatch.setattr(impl, "test_provider_model", probe)
+    result = await impl.test_all_provider_models()
+    assert result["summary"] == {"total": 1, "passed": 1, "failed": 0}
+    assert calls == [("chat", "text")]

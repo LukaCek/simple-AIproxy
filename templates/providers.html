@@ -46,7 +46,7 @@
     </div>
     <div class="flex flex-wrap gap-2">
       <a href="#provider-setup" class="inline-flex items-center rounded-xl bg-slate-900 px-3 py-2 text-sm font-semibold text-white">Add provider</a>
-      <button type="button" id="test-all-providers" class="inline-flex items-center rounded-xl border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-800 hover:bg-slate-100">Test all providers</button>
+      <button type="button" id="test-all-providers" title="Tests chat providers only" class="inline-flex items-center rounded-xl border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-800 hover:bg-slate-100">Test all providers</button>
     </div>
   </header>
   <div id="all-providers-test-result" class="mt-4 hidden rounded-2xl border p-4 text-sm"></div>
@@ -58,7 +58,7 @@
     <details class="provider-fold">
       <summary class="provider-summary">
         <span class="provider-row">
-          <strong>{{ provider.name }}</strong>
+          <strong>{{ provider.name }}{% if provider.api_mode == "openai_audio_transcriptions" %}<small>Speech-to-text</small>{% endif %}</strong>
           <span class="provider-row-status" aria-label="Connection">
             {% if provider.oauth and provider.oauth_connected %}<span class="font-semibold text-emerald-800">Connected</span>
             {% elif provider.oauth %}<span class="font-semibold text-amber-800">Not connected</span>
@@ -199,6 +199,37 @@
     </form>
   </div>
 </details>
+<details class="provider-fold provider-panel rounded-3xl border border-slate-200 bg-white">
+  <summary class="provider-summary"><span><strong>Speech-to-text</strong><small>Add an OpenAI-compatible transcription provider</small></span></summary>
+  <div class="provider-fold-body">
+    <form action="/admin/providers/audio-transcriptions" method="post" class="space-y-4">
+      <div>
+        <label class="mb-2 block text-sm font-medium" for="stt-name">Name</label>
+        <input id="stt-name" name="name" required class="w-full" placeholder="groq-whisper" />
+      </div>
+      <div>
+        <label class="mb-2 block text-sm font-medium" for="stt-url">Transcription URL</label>
+        <input id="stt-url" type="url" name="base_url" required class="w-full" placeholder="https://api.groq.com/openai/v1/audio/transcriptions" />
+      </div>
+      <div>
+        <label class="mb-2 block text-sm font-medium" for="stt-models">Models</label>
+        <textarea id="stt-models" name="models" rows="2" required class="w-full" placeholder="whisper-large-v3-turbo"></textarea>
+        <p class="mt-1 text-xs text-slate-500">Enter exact model IDs, one per line or separated by commas.</p>
+      </div>
+      <div>
+        <label class="mb-2 block text-sm font-medium" for="stt-key">API Key (if required)</label>
+        <input id="stt-key" name="api_key" type="password" autocomplete="new-password" class="w-full" />
+      </div>
+      <div>
+        <label class="mb-2 block text-sm font-medium" for="stt-description">Comment (optional)</label>
+        <input id="stt-description" name="description" class="w-full" />
+      </div>
+      <p class="text-sm text-slate-500">Use a configured model at <code>/v1/audio/transcriptions</code>. No group or chat configuration is changed.</p>
+      <button type="submit" class="inline-flex items-center rounded-2xl bg-slate-900 px-4 py-3 text-sm font-semibold text-white">Add transcription provider</button>
+    </form>
+  </div>
+</details>
+
 <details class="provider-fold provider-panel rounded-3xl border border-slate-200 bg-white">
   <summary class="provider-summary"><span><strong>Ollama</strong><small>Connect a local or remote server</small></span></summary>
   <div class="provider-fold-body">

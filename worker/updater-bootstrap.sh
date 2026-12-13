@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# SimpleAI stable updater bootstrap v1
+# Installed once by the operator. Fetches ONLY the fixed updater endpoint
+# from the locally authorized HTTPS origin, never from a worker/WSS message.
+set -Eeuo pipefail
+set +x
+umask 077
+mode="$1"
+name="$2"
+[[ $# -eq 2 && "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || exit 2
+dir="$HOME/.local/share/simpleai-compute/$name"
+core="$dir/auto-update.sh"
+[[ -d "$dir" && ! -L "$dir" && -f "$core" && ! -L "$core" ]] || exit 2
+[[ -f "$dir/.updater-origin" && ! -L "$dir/.updater-origin" ]] || exit 2
+origin="$(cat "$dir/.updater-origin")"
+[[ "$origin" =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]] || exit 2
+[[ -f "$dir/.env" && ! -L "$dir/.env" ]] || exit 2
+[[ "$(sed -n 's/^SIMPLEAI_PROXY_URL=//p' "$dir/.env")" == "$origin" ]] || exit 2
+export SIMPLEAI_UPDATER_SUPERVISED=1
+
+release() {
+  local v
+  v="$(sed -n 's/^# SimpleAI updater release: \([0-9][0-9]*\)$/\1/p' "$1" | head -n 1)"
+  [[ "$v" =~ ^[1-9][0-9]{0,5}$ ]] || return 1
+  printf '%s\n' "$v"
+}
+status() {
+  local tmp
+  tmp="$(mktemp "$dir/.updater-status.XXXXXXXX")" || return 1
+  printf '%s\n' "$1" > "$tmp"
+  mv -f -- "$tmp" "$dir/.updater-self-status"
+}
+# The lock belongs to a short-lived subshell, not the long-lived listener.
+refresh() (
+  exec 9>"$dir/.update.lock"
+  flock -n 9 || exit 0
+  local now last current candidate digest temp
+  now="$(date +%s)"
+  last="$(cat "$dir/.updater-last-refresh" 2>/dev/null || :)"
+  if [[ "$last" =~ ^[0-9]{1,12}$ ]] && (( now >= last && now - last < 900 )); then
+    exit 0
+  fi
+  temp="$(mktemp "$dir/.updater-refresh.XXXXXXXX")"
+  trap 'rm -f -- "$temp"' EXIT
+  printf '%s\n' "$now" > "$temp"
+  mv -f -- "$temp" "$dir/.updater-last-refresh"
+  temp="$(mktemp "$dir/.updater-download.XXXXXXXX")"
+  if ! curl -fsS --proto '=https' --connect-timeout 10 --max-time 45 --max-filesize 262144 \
+      "$origin/compute/auto-update.sh" -o "$temp"; then
+    status download_failed
+    exit 0
+  fi
+  current="$(release "$core")" || exit 2
+  if ! candidate="$(release "$temp")" || ! head -n 5 "$temp" | grep -Fxq '# SimpleAI Managed Worker Updater v1' ||
+     ! bash -n "$temp" || [[ "$(wc -c < "$temp")" -gt 262144 ]]; then
+    status rejected
+    exit 0
+  fi
+  # Version increases are mandatory; no remote downgrade or same-version swap.
+  if (( candidate <= current )); then
+    status current
+    exit 0
+  fi
+  digest="$(sha256sum "$temp" | cut -d' ' -f1)"
+  if [[ "$digest" == "$(cat "$dir/.updater-rejected-digest" 2>/dev/null || :)" ]]; then
+    status rejected
+    exit 0
+  fi
+  # Trusted same-origin code; test its local contract and Docker access
+  # before activation. Never use an arbitrary URL or command from telemetry.
+  if [[ "$(timeout 10s bash "$temp" --self-check)" != "$candidate" ]] ||
+     ! timeout 30s bash "$temp" --probe "$name" >/dev/null 2>&1; then
+    status rejected
+    exit 0
+  fi
+  local backup
+  backup="$(mktemp "$dir/.updater-backup.XXXXXXXX")"
+  cp -- "$core" "$backup"
+  chmod 700 "$backup" "$temp"
+  mv -f -- "$backup" "$dir/.updater-previous.sh"
+  local marker
+  marker="$(mktemp "$dir/.updater-pending.XXXXXXXX")"
+  printf '%s\n' "$digest" > "$marker"
+  mv -f -- "$marker" "$dir/.updater-pending"
+  mv -f -- "$temp" "$core"
+  status installed
+  printf 'SimpleAI bootstrap: activated updater release %s\n' "$candidate"
+)
+rollback_early_failure() (
+  exec 9>"$dir/.update.lock"
+  flock -n 9 || exit 1
+  local digest="$1" backup="$dir/.updater-previous.sh" tmp marker
+  [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || exit 1
+  [[ "$digest" == "$(cat "$dir/.updater-pending" 2>/dev/null || :)" ]] || exit 1
+  [[ "$digest" == "$(sha256sum "$core" | cut -d' ' -f1)" ]] || exit 1
+  [[ -f "$backup" && ! -L "$backup" ]] || exit 1
+  bash -n "$backup" || exit 1
+  tmp="$(mktemp "$dir/.updater-restore.XXXXXXXX")"
+  cp -- "$backup" "$tmp"
+  chmod 700 "$tmp"
+  marker="$(mktemp "$dir/.updater-rejected.XXXXXXXX")"
+  printf '%s\n' "$digest" > "$marker"
+  mv -f -- "$marker" "$dir/.updater-rejected-digest"
+  mv -f -- "$tmp" "$core"
+  rm -f -- "$dir/.updater-pending"
+  status rolled_back
+  printf 'SimpleAI bootstrap: restored last updater after early listener failure\n'
+)
+case "$mode" in
+  --refresh) refresh ;;
+  --check)
+    refresh || :
+    exec bash "$core" --check "$name"
+    ;;
+  --listen)
+    while :; do
+      refresh || :
+      digest="$(sha256sum "$core" | cut -d' ' -f1)"
+      started="$(date +%s)"
+      rc=0
+      bash "$core" --listen "$name" || rc=$?
+      # A clean handoff at an idle boundary is not a failure.
+      if (( rc == 75 )); then continue; fi
+      # Automatic rollback only for an early exit from the exact candidate.
+      # Never terminate a running worker, nor restore over an active update.
+      if (( $(date +%s) - started < 120 )) && rollback_early_failure "$digest"; then
+        continue
+      fi
+      exit "$rc"
+    done
+    ;;
+  *) exit 2 ;;
+esac

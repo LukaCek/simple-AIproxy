@@ -70,7 +70,7 @@ assert cfg["services"]["compute-worker"]["image"]=="ghcr.io/lukacek/simple-aipro
   if bash "$tmp" --install "$name" "$origin"; then
     success=$((success+1))
     echo "Checking for an available release immediately (busy workers defer safely)..."
-    if ! bash "$tmp" --check "$name"; then
+    if ! bash "$dir/updater-bootstrap.sh" --check "$name"; then
       echo "Immediate check failed for $name; timer will retry automatically." >&2
     fi
   else

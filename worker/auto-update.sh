@@ -1,10 +1,17 @@
 #!/usr/bin/env bash
 # SimpleAI Managed Worker Updater v1
+# SimpleAI updater release: 3
 # Runs as the same unprivileged Linux user that installed the Compose worker.
 # Docker socket is accessed ONLY by the host CLI, never mounted into a worker.
 set -Eeuo pipefail
 set +x
 umask 077
+UPDATER_RELEASE=3
+# Stable, side-effect-free contract used by the local bootstrap.
+if [[ "${1:-}" == "--self-check" && $# -eq 1 ]]; then
+  printf '%s\n' "$UPDATER_RELEASE"
+  exit 0
+fi
 
 die() { printf 'SimpleAI updater: %s\n' "$*" >&2; exit 1; }
 log() { printf 'SimpleAI updater: %s\n' "$*"; }
@@ -60,7 +67,7 @@ report_host_update_status() {
   local listener=0 timer=0
   systemctl --user is-active --quiet "simpleai-compute-listener@$name.service" >/dev/null 2>&1 && listener=1 || :
   systemctl --user is-enabled --quiet "simpleai-compute-update@$name.timer" >/dev/null 2>&1 && timer=1 || :
-  python3 - "$dir/.host-updater-status.json" "$result" "$error" "$source" "$listener" "$timer" <<'PY' || :
+  python3 - "$dir/.host-updater-status.json" "$result" "$error" "$source" "$listener" "$timer" "$UPDATER_RELEASE" "${SIMPLEAI_UPDATER_SUPERVISED:-0}" <<'PY' || :
 import json, os, pathlib, sys, time
 path = pathlib.Path(sys.argv[1])
 result, error, source = sys.argv[2:5]
@@ -87,7 +94,9 @@ def known_choice(key, allowed, fallback):
     value = prior.get(key)
     return value if isinstance(value, str) and value in allowed else fallback
 state = {
-    "schema": 1, "implementation_revision": 2, "reported_at": now,
+    "schema": 1, "implementation_revision": int(sys.argv[7]), "reported_at": now,
+    "self_update_enabled": sys.argv[8] == "1",
+    "self_update_state": "not_configured",
     "listener_active": sys.argv[5] == "1",
     "timer_enabled": sys.argv[6] == "1",
     "last_check_at": past_timestamp(prior.get("last_check_at")),
@@ -102,6 +111,14 @@ state = {
     "last_source": known_choice("last_source", {
         "proxy", "scheduled_or_manual", "host"}, "host"),
 }
+try:
+    p = path.with_name(".updater-self-status")
+    if p.stat().st_size <= 64:
+        value = p.read_text(encoding="ascii").strip()
+        if value in {"current", "installed", "download_failed", "rejected", "rolled_back", "deferred"}:
+            state["self_update_state"] = value
+except (OSError, UnicodeError):
+    pass
 if result != "heartbeat":
     state.update(last_check_at=now, last_result=result,
                  last_error=error, last_source=source)
@@ -226,7 +243,20 @@ install_timer() {
     migrate_auto_max
   fi
 
-  local dest="$dir/auto-update.sh" tmp
+  local dest="$dir/auto-update.sh" tmp bootstrap_tmp origin_tmp
+  local bootstrap="$dir/updater-bootstrap.sh" origin_file="$dir/.updater-origin"
+  [[ -f "$dir/.env" && ! -L "$dir/.env" ]] || die "Missing local worker .env."
+  [[ "$(sed -n 's/^SIMPLEAI_PROXY_URL=//p' "$dir/.env")" == "$origin" ]] ||
+    die "Updater origin does not match the locally configured proxy."
+  [[ ! -L "$dest" && ! -L "$bootstrap" && ! -L "$origin_file" ]] ||
+    die "Refusing symlinked updater files."
+  if [[ -e "$origin_file" && "$(cat "$origin_file")" != "$origin" ]]; then
+    die "Existing updater is pinned to a different origin."
+  fi
+  if [[ -e "$bootstrap" ]] && { [[ ! -f "$bootstrap" ]] ||
+       ! grep -Fxq '# SimpleAI stable updater bootstrap v1' "$bootstrap"; }; then
+    die "Existing unmanaged bootstrap will not be overwritten."
+  fi
   if [[ -e "$dest" && ! -f "$dest" ]] ||
       { [[ -f "$dest" ]] && ! grep -Fq '# SimpleAI Managed Worker Updater v1' "$dest"; }; then
     die "Existing unmanaged updater will not be overwritten: $dest"
@@ -239,7 +269,22 @@ install_timer() {
   head -n 5 "$tmp" | grep -Fq '# SimpleAI Managed Worker Updater v1' ||
     die "Proxy returned an unexpected updater file."
   bash -n "$tmp" || die "Downloaded updater failed bash syntax validation."
-  chmod 700 "$tmp"
+  [[ "$(bash "$tmp" --self-check)" == "$UPDATER_RELEASE" ]] ||
+    die "Downloaded updater has an incompatible release contract."
+  bootstrap_tmp="$(mktemp "$dir/.updater-bootstrap.XXXXXXXX")"
+  origin_tmp="$(mktemp "$dir/.updater-origin.XXXXXXXX")"
+  trap 'rm -f -- "$tmp" "$bootstrap_tmp" "$origin_tmp"' EXIT
+  curl -fsS --proto '=https' --connect-timeout 10 --max-time 45 --max-filesize 262144 \
+    "$origin/compute/updater-bootstrap.sh" -o "$bootstrap_tmp" ||
+    die "Unable to download the trusted updater bootstrap."
+  head -n 5 "$bootstrap_tmp" | grep -Fxq '# SimpleAI stable updater bootstrap v1' ||
+    die "Invalid bootstrap response."
+  bash -n "$bootstrap_tmp" || die "Invalid bootstrap syntax."
+  printf '%s\n' "$origin" > "$origin_tmp"
+  chmod 700 "$tmp" "$bootstrap_tmp"
+  chmod 600 "$origin_tmp"
+  mv -f -- "$origin_tmp" "$origin_file"
+  mv -f -- "$bootstrap_tmp" "$bootstrap"
   mv -f -- "$tmp" "$dest"
   trap - EXIT
 
@@ -263,7 +308,7 @@ install_timer() {
 Description=SimpleAI Compute Worker %i: update from GHCR if safe
 [Service]
 Type=oneshot
-ExecStart=%h/.local/share/simpleai-compute/%i/auto-update.sh --check %i
+ExecStart=%h/.local/share/simpleai-compute/%i/updater-bootstrap.sh --check %i
 TimeoutStartSec=30min
 Nice=10
 IOSchedulingClass=idle
@@ -285,7 +330,7 @@ UNIT
 Description=SimpleAI Compute Worker %i: listen for proxy release notices
 [Service]
 Type=simple
-ExecStart=%h/.local/share/simpleai-compute/%i/auto-update.sh --listen %i
+ExecStart=%h/.local/share/simpleai-compute/%i/updater-bootstrap.sh --listen %i
 Restart=always
 RestartSec=20
 Nice=10
@@ -480,7 +525,9 @@ run_worker_probe() {
   case "$outcome" in passed|failed) printf '%s' "$outcome";; *) printf 'inconclusive';; esac
 }
 
-check_update() {
+# A subshell releases the descriptor on every return/error, including
+# no-op, busy, rollback and listener-triggered checks.
+check_update() (
   [[ $# -eq 0 ]] || die "Usage: updater --check WORKER_NAME"
   command -v flock >/dev/null || die "flock missing."
   command -v timeout >/dev/null || die "timeout missing."
@@ -611,7 +658,7 @@ check_update() {
     report_host_update_status failed "$failure_reason" "$(update_source)"
     die "First release failed; no previous image available for rollback."
   fi
-}
+)
 
 # The host listener only consumes a fixed SHA marker from the authenticated
 # worker WSS session. It never executes proxy-supplied commands, scripts or
@@ -657,6 +704,17 @@ listen_update_requests() {
   local target installed now previous_attempt='' attempted_at=0 last_report=0
   log "Host listener started. Waiting for authenticated proxy release notices."
   while true; do
+    # Refresh the executable only at a safe boundary, before entering any
+    # image update. The stable parent supervises the new implementation.
+    if [[ "${SIMPLEAI_UPDATER_SUPERVISED:-0}" == 1 ]]; then
+      bash "$dir/updater-bootstrap.sh" --refresh "$name" || :
+      local installed_release
+      installed_release="$(sed -n 's/^# SimpleAI updater release: \([0-9][0-9]*\)$/\1/p' "$dir/auto-update.sh" | head -n 1)"
+      if [[ "$installed_release" =~ ^[0-9]{1,6}$ && "$installed_release" != "$UPDATER_RELEASE" ]]; then
+        log "Host updater release changed; restarting only the updater."
+        return 75
+      fi
+    fi
     now="$(date +%s)"
     if (( now - last_report >= 60 )); then
       report_host_update_status heartbeat none host

@@ -123,8 +123,10 @@ def read_host_updater_status():
                 return None
             times[key] = value
         revision = report.get("implementation_revision")
-        return {"schema": 1, "implementation_revision": revision if type(revision) is int and revision in (1, 2) else 1,
-                **times, "last_result": result,
+        return {"schema": 1, "implementation_revision": revision if type(revision) is int and 1 <= revision <= 999999 else 1,
+                **times, "self_update_enabled": report.get("self_update_enabled") is True,
+                "self_update_state": report.get("self_update_state") if report.get("self_update_state") in ("current", "installed", "download_failed", "rejected", "rolled_back", "deferred") else "not_configured",
+                "last_result": result,
                 "last_error": error, "last_source": source,
                 "listener_active": report["listener_active"],
                 "timer_enabled": report["timer_enabled"]}

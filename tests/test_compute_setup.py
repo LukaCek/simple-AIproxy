@@ -542,7 +542,10 @@ sys.exit(0)
     curl.write_text(r'''#!/usr/bin/env python3
 import os, shutil, sys
 args=sys.argv[1:]
-shutil.copyfile(os.environ["MOCK_UPDATE_SOURCE"], args[args.index("-o")+1])
+source = os.environ["MOCK_UPDATE_SOURCE"]
+if any(x.endswith("/compute/updater-bootstrap.sh") for x in args):
+    source = os.path.join(os.path.dirname(source), "updater-bootstrap.sh")
+shutil.copyfile(source, args[args.index("-o")+1])
 ''')
     curl.chmod(0o700)
 
@@ -590,12 +593,14 @@ with open(os.environ["MOCK_ACTIONS"], "a") as f:
     units = home / ".config/systemd/user"
     service = (units / "simpleai-compute-update@.service").read_text()
     timer = (units / "simpleai-compute-update@.timer").read_text()
-    assert "ExecStart=%h/.local/share/simpleai-compute/%i/auto-update.sh" in service
+    assert "ExecStart=%h/.local/share/simpleai-compute/%i/updater-bootstrap.sh" in service
     assert "Persistent=true" in timer
     assert "OnCalendar=" in timer
     assert "enable --now simpleai-compute-update@demo.timer" in actions.read_text()
     listener = (units / "simpleai-compute-listener@.service").read_text()
-    assert "ExecStart=%h/.local/share/simpleai-compute/%i/auto-update.sh --listen %i" in listener
+    assert "ExecStart=%h/.local/share/simpleai-compute/%i/updater-bootstrap.sh --listen %i" in listener
+    assert (root / ".updater-origin").read_text().strip() == "https://proxy.example.com"
+    assert (root / "updater-bootstrap.sh").is_file()
     assert "Restart=always" in listener
     assert "enable --now simpleai-compute-listener@demo.service" in actions.read_text()
     assert "restart simpleai-compute-listener@demo.service" in actions.read_text()

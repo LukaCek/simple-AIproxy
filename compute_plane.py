@@ -1044,8 +1044,10 @@ def _safe_host_updater(raw: object) -> dict[str, Any] | None:
             return None
         stamps[key] = value
     revision = raw.get("implementation_revision")
-    return {"schema": 1, "implementation_revision": revision if type(revision) is int and revision in (1, 2) else 1,
+    return {"schema": 1, "implementation_revision": revision if type(revision) is int and 1 <= revision <= 999999 else 1,
             **stamps,
+            "self_update_enabled": raw.get("self_update_enabled") is True,
+            "self_update_state": raw.get("self_update_state") if raw.get("self_update_state") in ("current", "installed", "download_failed", "rejected", "rolled_back", "deferred") else "not_configured",
             "last_result": raw["last_result"],
             "last_error": raw["last_error"],
             "last_source": raw["last_source"],
@@ -2397,6 +2399,13 @@ async def linux_auto_update_script():
     return PlainTextResponse(data, headers={
         "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
     })
+
+
+@router.get("/compute/updater-bootstrap.sh", response_class=PlainTextResponse)
+async def compute_updater_bootstrap():
+    data = (Path(__file__).parent / "worker" / "updater-bootstrap.sh").read_text()
+    return PlainTextResponse(data, media_type="text/x-shellscript",
+                             headers={"Cache-Control": "no-store"})
 
 
 @router.get("/compute/enable-auto-updates.sh", response_class=PlainTextResponse)

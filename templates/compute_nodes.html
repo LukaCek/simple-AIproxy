@@ -533,8 +533,9 @@ function refreshHostUpdater(node, card) {
   if(!summary || !history) return;
   const state = node.models?.host_updater;
   const repair=card.querySelector("[data-repair-updater]");
-  const modern = state?.implementation_revision === 2;
-  if(repair) repair.hidden=!!(modern && state?.listener_active && state?.timer_enabled && state?.reported_at && node.online && Date.now()/1000-state.reported_at<=180);
+  const modern = state?.implementation_revision >= 2;
+  const selfUpdating = state?.implementation_revision >= 3 && state?.self_update_enabled === true;
+  if(repair) repair.hidden=!!(selfUpdating && state?.listener_active && state?.timer_enabled && state?.reported_at && node.online && Date.now()/1000-state.reported_at<=180);
   if(!state && node.hardware?.installation_mode==="compose") {
     if(repair) repair.hidden=true;
     summary.textContent="External / platform-managed updates";
@@ -553,7 +554,8 @@ function refreshHostUpdater(node, card) {
   const timer = state.timer_enabled ? "enabled" : "not enabled";
   summary.textContent = "Listener: " + listener + " · Backup timer: " + timer +
     (stale ? " · Last report is stale" : " · Reporting") +
-    (modern ? " · Drain + probe capable" : " · Host updater upgrade required");
+    (modern ? " · Drain + probe capable" : " · Host updater upgrade required") +
+    (selfUpdating ? " · Self-updating (" + String(state.self_update_state || "not_configured").replaceAll("_", " ") + ")" : " · Self-update adoption required");
   const outcome = String(state.last_result || "unknown").replaceAll("_", " ");
   history.textContent = "Last check: " + displayUpdateTime(state.last_check_at) +
     " (" + outcome + ", " + String(state.last_source || "host").replaceAll("_", " ") + ")" +

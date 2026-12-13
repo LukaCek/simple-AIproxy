@@ -1,31 +1,35 @@
 #!/usr/bin/env bash
 # SimpleAI managed worker uninstall v1
-# SimpleAI uninstaller release: 1
+# SimpleAI uninstaller release: 2
 # Operates only on this user's dedicated, generated worker project.
 set -Eeuo pipefail
 set +x
 umask 077
 die() { printf 'SimpleAI uninstall: %s\n' "$*" >&2; exit 1; }
 usage() {
-  printf '%s\n' 'Usage: simpleai-uninstall [WORKER_NAME|--all] [--purge] [--yes]' \
+  printf '%s\n' 'Usage: simpleai-uninstall [WORKER_NAME|--all] [--purge] [--yes] [--offline]' \
     'Without --purge: list what would be removed, no changes.' \
     '--purge: remove worker container, private volumes (identity + models), and managed host files.' \
     '--yes: explicit non-interactive confirmation; use only with --purge.' \
+    '--offline: only after removing/revoking this worker in the proxy; local stop may interrupt work.' \
     'Docker, shared images, system packages, user group access and other apps are preserved.'
 }
-name='' all=0 purge=0 yes=0
+name='' all=0 purge=0 yes=0 offline=0
 for arg in "$@"; do
   case "$arg" in
     --help|-h) usage; exit 0 ;;
     --all) all=1 ;;
     --purge) purge=1 ;;
     --yes) yes=1 ;;
+    --offline) offline=1 ;;
     *) [[ -z "$name" && "$arg" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || die 'Invalid worker name or option.'
        name="$arg" ;;
   esac
 done
 [[ "$all" == 0 || -z "$name" ]] || die 'Choose one name or --all.'
 [[ "$yes" == 0 || "$purge" == 1 ]] || die '--yes requires --purge.'
+[[ "$offline" == 0 || ( "$purge" == 1 && "$all" == 0 ) ]] ||
+  die '--offline requires --purge for one selected worker, not --all.'
 [[ -z "${DOCKER_HOST:-}" && -z "${COMPOSE_FILE:-}" && -z "${COMPOSE_PROJECT_NAME:-}" ]] ||
   die 'Unset DOCKER_HOST, COMPOSE_FILE and COMPOSE_PROJECT_NAME to select the local managed project.'
 root="$HOME/.local/share/simpleai-compute"
@@ -46,6 +50,10 @@ done
 printf 'Selected managed worker(s): %s\n' "${selected[*]}"
 echo 'Removal includes model files and enrollment identities. This cannot be undone.'
 if (( ! purge )); then echo 'Preview only. Add --purge to proceed.'; exit 0; fi
+if (( offline )); then
+  echo 'OFFLINE removal: verify this specific worker has already been removed/revoked on the proxy.'
+  echo 'No proxy drain can be verified; any remaining local inference may be interrupted.'
+fi
 if (( ! yes )); then
   [[ -t 0 ]] || die 'Interactive confirmation required (or explicitly use --yes).'
   read -r -p 'Type REMOVE to delete the selected worker data: ' answer
@@ -287,8 +295,12 @@ req=urllib.request.Request(os.environ["SIMPLEAI_PROXY_URL"].rstrip("/")+"/comput
 urllib.request.urlopen(req,timeout=10).close()
 ' "$lease" >/dev/null 2>&1 || :
       fi
+      # Release the lock before restarting the manager. Bound recovery
+      # commands so a failed removal cannot hang the terminal indefinitely.
+      flock -u 9 2>/dev/null || :
       if (( paused )); then
-        systemctl --user enable --now "simpleai-compute-update@$name.timer" "simpleai-compute-listener@$name.service" 2>/dev/null || :
+        timeout 20s systemctl --user enable --now "simpleai-compute-update@$name.timer" "simpleai-compute-listener@$name.service" 2>/dev/null ||
+          echo 'Could not restore updater automatically; inspect systemd user services.' >&2
       fi
     fi
   }
@@ -298,7 +310,7 @@ urllib.request.urlopen(req,timeout=10).close()
   # Check active requests and obtain the existing bounded proxy drain lease.
   # Explicitly refuse a running worker when the proxy cannot confirm it.
   cid="$(docker compose -f docker-compose.yml ps -q compute-worker)"
-  if [[ -n "$cid" ]]; then
+  if [[ -n "$cid" ]] && (( ! offline )); then
     lease="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
     if ! timeout 30s docker compose -f docker-compose.yml exec -T compute-worker python -c '
 import json, os, pathlib, sys, time, urllib.request
@@ -339,8 +351,8 @@ except Exception:
     fi
   done
   paused=1
-  systemctl --user disable --now "simpleai-compute-update@$name.timer" "simpleai-compute-listener@$name.service"
-  systemctl --user stop "simpleai-compute-update@$name.service"
+  timeout 45s systemctl --user disable --now "simpleai-compute-update@$name.timer" "simpleai-compute-listener@$name.service"
+  timeout 45s systemctl --user stop "simpleai-compute-update@$name.service"
   # Avoid down --remove-orphans and global prune. The validated project
   # contains only this service and two owned volumes. If teardown partly
   # fails, keep local metadata and disabled services for a safe retry.

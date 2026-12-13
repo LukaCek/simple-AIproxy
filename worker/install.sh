@@ -7,6 +7,11 @@ set -Eeuo pipefail
 set +x
 umask 077
 
+# The legacy one-line installer may be read from a curl pipe. Docker CLI
+# subprocesses (especially compose exec -T) must never inherit that stream:
+# they can consume the rest of the installer before Bash executes it.
+docker() { command docker "$@" </dev/null; }
+
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 info() { printf '%s\n' "$*"; }
 
@@ -474,7 +479,7 @@ fi
 info "Waiting for the worker to save its own identity..."
 ENROLLED=0
 for _attempt in $(seq 1 90); do
-  if docker compose exec -T compute-worker test -s /data/identity.json >/dev/null 2>&1; then
+  if docker compose exec -T compute-worker test -s /data/identity.json </dev/null >/dev/null 2>&1; then
     ENROLLED=1
     break
   fi
@@ -513,7 +518,7 @@ import json, pathlib, time
 s = json.loads(pathlib.Path("/data/worker-runtime-status.json").read_text())
 assert s.get("connected") is True
 assert 0 <= time.time() - s["updated_at"] <= 30
-' >/dev/null 2>&1; then
+' </dev/null >/dev/null 2>&1; then
     CONNECTED=1
     break
   fi
@@ -543,8 +548,10 @@ if grep -Fq 'simpleai-home-test/worker:local' docker-compose.yml; then
   info "Local-test image: automatic production-image updates are disabled."
 else
   info "Configuring unattended updates (this may request one-time sudo for systemd linger)..."
-  if curl -fsSL --connect-timeout 10 --max-time 30 "$PROXY_ORIGIN/compute/auto-update.sh" |
-       bash -s -- --install "$(basename "$INSTALL_DIR")" "$PROXY_ORIGIN"; then
+  if curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 30 --max-filesize 262144 \
+       "$PROXY_ORIGIN/compute/auto-update.sh" -o "$TEMP_DIR/auto-update.sh" &&
+       bash -n "$TEMP_DIR/auto-update.sh" &&
+       bash "$TEMP_DIR/auto-update.sh" --install "$(basename "$INSTALL_DIR")" "$PROXY_ORIGIN" </dev/null; then
     info "Automatic updates active: verified background Docker access, release listener and backup timer."
   else
     UPDATER_READY=0

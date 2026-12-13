@@ -200,8 +200,8 @@
       const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
       $("standalone-compose").textContent = compose ? files.standalone : "";
       if (!compose) $("command").textContent =
-        "curl -fsSL " + quote(sourceOrigin + "/compute/install.sh") +
-        " | bash -s -- " + quote(sourceOrigin) + " " + quote(data.install_code);
+        "bash -c " + quote('set -e; f=$(mktemp); trap \'rm -f -- "$f"\' EXIT; curl -fsS "$1/compute/install.sh" -o "$f"; bash "$f" "$@"') +
+        " -- " + quote(sourceOrigin) + " " + quote(data.install_code);
       $("expires").textContent = new Date(data.expires_at*1000).toLocaleString();
       $("result").classList.remove("hidden");
       $("download-compose").disabled = payload.profile !== "manual";

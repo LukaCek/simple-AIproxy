@@ -935,7 +935,8 @@ elif a[:2] == ["compose", "up"]:
 ''')
     docker.chmod(0o700)
     sleeper = helpers / "sleep"
-    sleeper.write_text("#!/bin/sh\nexit 17\n")
+    # Prove the still-running listener no longer owns the update lock.
+    sleeper.write_text("#!/bin/sh\nflock -n \"$HOME/.local/share/simpleai-compute/demo/.update.lock\" true || exit 91\nexit 17\n")
     sleeper.chmod(0o700)
     env = {**os.environ, "HOME": str(home),
            "PATH": str(helpers) + os.pathsep + os.environ.get("PATH", ""),

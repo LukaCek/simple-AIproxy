@@ -56,10 +56,10 @@ shutil.copyfile(os.environ["MOCK_REMOTE"], args[args.index("-o") + 1])
     return directory, source, env
 
 
-def run(local, mode="--refresh"):
+def run(local, mode="--refresh", *extra):
     directory, _, env = local
     (directory / ".updater-last-refresh").unlink(missing_ok=True)
-    return subprocess.run(["bash", str(BOOT), mode, "demo"], env=env,
+    return subprocess.run(["bash", str(BOOT), mode, "demo", *extra], env=env,
                           capture_output=True, text=True, timeout=15)
 
 
@@ -68,7 +68,8 @@ def test_self_update_and_future_release(local):
     source.write_text(fake_core(4))
     result = run(local, "--check")
     assert result.returncode == 0, result.stderr
-    assert "image-check-4" in result.stdout
+    assert "waiting for listener" in result.stdout
+    assert "image-check-4" not in result.stdout
     assert (directory / ".updater-previous.sh").read_text() == fake_core(3)
     assert (directory / "auto-update.sh").read_text() == fake_core(4)
     assert (directory / "models.marker").read_text() == "unchanged"
@@ -77,7 +78,13 @@ def test_self_update_and_future_release(local):
     source.write_text(fake_core(5))
     assert run(local).returncode == 0
     assert (directory / "auto-update.sh").read_text() == fake_core(4)
-    assert run(local, "--confirm").returncode == 0
+    assert run(local, "--confirm", "3").returncode != 0
+    assert (directory / ".updater-pending").exists()
+    assert run(local, "--confirm", "4").returncode == 0
+    source.write_text(fake_core(4))
+    checked = run(local, "--check")
+    assert "image-check-4" in checked.stdout
+    source.write_text(fake_core(5))
     assert run(local).returncode == 0
     assert (directory / "auto-update.sh").read_text() == fake_core(5)
 

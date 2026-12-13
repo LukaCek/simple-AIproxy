@@ -717,13 +717,18 @@ listen_update_requests() {
       fi
       # Accept a candidate only after surviving the listener startup interval.
       if (( SECONDS - listener_started >= 120 )) && [[ -f "$dir/.updater-pending" ]]; then
-        bash "$dir/updater-bootstrap.sh" --confirm "$name" || :
+        bash "$dir/updater-bootstrap.sh" --confirm "$name" "$UPDATER_RELEASE" || :
       fi
     fi
     now="$(date +%s)"
     if (( now - last_report >= 60 )); then
       report_host_update_status heartbeat none host
       last_report="$now"
+    fi
+    # Do not let an unconfirmed candidate recreate a Docker container.
+    if [[ "${SIMPLEAI_UPDATER_SUPERVISED:-0}" == 1 && -f "$dir/.updater-pending" ]]; then
+      sleep 20
+      continue
     fi
     target="$(read_update_notice)"
     if [[ "$target" =~ ^[0-9a-f]{40}$ ]]; then

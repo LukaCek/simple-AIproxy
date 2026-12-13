@@ -7,7 +7,12 @@ set +x
 umask 077
 mode="${1:-}"
 name="${2:-}"
-[[ $# -eq 2 && "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || exit 2
+[[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || exit 2
+if [[ "$mode" == "--confirm" ]]; then
+  [[ $# -eq 3 && "$3" =~ ^[1-9][0-9]{0,5}$ ]] || exit 2
+else
+  [[ $# -eq 2 ]] || exit 2
+fi
 dir="$HOME/.local/share/simpleai-compute/$name"
 core="$dir/auto-update.sh"
 [[ -d "$dir" && ! -L "$dir" && -f "$core" && ! -L "$core" ]] || exit 2
@@ -115,6 +120,7 @@ confirm_running_release() (
   exec 9>"$dir/.update.lock" || exit 1
   flock -n 9 || exit 1
   local pending
+  [[ "$(release "$core")" == "$1" ]] || exit 1
   pending="$(cat "$dir/.updater-pending" 2>/dev/null || :)"
   if [[ "$pending" =~ ^[a-f0-9]{64}$ && "$pending" == "$(sha256sum "$core" | cut -d' ' -f1)" ]]; then
     rm -f -- "$dir/.updater-pending" || exit 1
@@ -123,9 +129,13 @@ confirm_running_release() (
 )
 case "$mode" in
   --refresh) refresh ;;
-  --confirm) confirm_running_release ;;
+  --confirm) confirm_running_release "$3" ;;
   --check)
     refresh || :
+    if [[ -f "$dir/.updater-pending" ]]; then
+      printf '%s\n' 'SimpleAI bootstrap: waiting for listener to confirm the new host updater.'
+      exit 0
+    fi
     exec bash "$core" --check "$name"
     ;;
   --listen)

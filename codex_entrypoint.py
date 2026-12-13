@@ -88,6 +88,8 @@ def _ensure_member(
             "members": [],
         }
         groups[group_name] = group
+    if _impl.codex_group_has_explicit_members(group_name, group):
+        return
     group.setdefault("description", description)
     group.setdefault("strategy", "round_robin")
     members = group.setdefault("members", [])

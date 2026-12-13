@@ -154,31 +154,16 @@ providers:
     expires_at: ""
 ```
 
-The production Codex entrypoint automatically exposes every configured Codex
-profile through round-robin model pools. The built-in selectable order is:
+In production, the proxy refreshes the available models for each Codex account.
+Clients can request a discovered model ID directly; only eligible accounts
+that list that model can serve it.
 
-```text
-gpt-5.6-sol
-gpt-5.6-terra
-gpt-5.6-luna
-gpt-5.5
-```
-
-It also creates a client-facing `codex` group that points at the preferred
-default model (currently `gpt-5.6-sol`). You therefore do not need to duplicate
-all of those groups manually in YAML. Existing explicit groups are preserved and
-the Codex members are added without duplication.
-
-Override the selectable list/default at runtime when needed:
-
-```bash
-CODEX_DEFAULT_MODEL=gpt-5.6-sol
-CODEX_MODELS=gpt-5.6-sol,gpt-5.6-terra,gpt-5.6-luna,gpt-5.5
-```
-
-With multiple Codex profiles, each generated model group uses
-`strategy: round_robin`, so requests rotate across the profiles while still
-falling back on retryable upstream failures.
+The built-in `codex` group starts in automatic mode, using each account's
+discovered default. To pin specific models, open **Groups → codex**, choose
+the account/model pairs and save. Requests to `codex` then use only those saved
+members, still respecting each account's access and quota. To configure this
+in YAML, set `groups.codex.codex_use_configured_members: true`; remove the
+flag or set it to `false` to restore automatic routing.
 
 Important: Codex is not a normal `/v1/chat/completions` backend. The proxy exposes
 `/v1/chat/completions` to clients and translates requests to the Responses

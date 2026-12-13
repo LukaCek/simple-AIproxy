@@ -305,17 +305,22 @@ impl.config_data = {"providers": [
     {"name": name, "oauth": True, "api_mode": "codex_responses",
      "url": "https://chatgpt.com/backend-api/codex",
      "access_token": "fixture-" + name, "models": [legacy]}
-    for name in ("entitled", "other")
-], "groups": {}}
+    for name in ("codexLuka", "codexMateja", "vid", "unselected")
+], "groups": {"codex": {"members": [{"provider": "codexLuka", "model": legacy}]}}}
 impl.init_database()
 registry.init_schema()
 with registry._conn() as db:
-    for name, slug in (("entitled", astra), ("other", "gpt-6-luna")):
+    for name, slugs in (
+        ("codexLuka", ["gpt-6.2-sol", astra]),
+        ("codexMateja", ["gpt-6.2-astra", astra]),
+        ("vid", ["gpt-6-luna"]),
+        ("unselected", [astra]),
+    ):
         now = time.time()
         db.execute("INSERT INTO CodexCatalogs(provider,checked_at,updated_at) VALUES (?,?,?)",
                    (name, now, now))
-        db.execute("INSERT INTO CodexModels(provider,slug,display_name,position,is_default) VALUES(?,?,?,?,?)",
-                   (name, slug, slug, 0, 1))
+        db.executemany("INSERT INTO CodexModels(provider,slug,display_name,position,is_default) VALUES(?,?,?,?,?)",
+                       [(name, slug, slug, i, int(i == 0)) for i, slug in enumerate(slugs)])
 
 calls = []
 def respond(request):
@@ -333,26 +338,63 @@ headers = {"Authorization": f"Bearer {key}"}
 
 page = client.get("/admin/groups", auth=auth)
 assert page.status_code == 200 and astra in page.text, page.text[:300]
-form = {"name": "astra-test", "member_provider": "entitled", "member_model": astra}
+form = {"name": "astra-test", "member_provider": "codexLuka", "member_model": astra}
 created = client.post("/admin/groups", auth=auth, data=form, follow_redirects=False)
 assert created.status_code == 303, created.text
 saved = client.post("/admin/groups/astra-test/save", auth=auth,
     data=dict(form, description="updated"), follow_redirects=False)
 assert saved.status_code == 303, saved.text
-for invalid in (dict(form, member_provider="other"), dict(form, member_model=legacy)):
+for invalid in (dict(form, member_provider="vid"), dict(form, member_model=legacy)):
     rejected = client.post("/admin/groups/astra-test/save", auth=auth, data=invalid)
     assert rejected.status_code == 400, rejected.text
 
 disk = yaml.safe_load(impl.CONFIG_PATH.read_text())
 assert disk["providers"][0]["models"] == [legacy]
-assert disk["groups"]["astra-test"]["members"] == [{"provider": "entitled", "model": astra}]
+assert disk["groups"]["astra-test"]["members"] == [{"provider": "codexLuka", "model": astra}]
 assert disk["groups"]["astra-test"]["description"] == "updated"
 impl.reload_config()
 response = client.post("/v1/chat/completions", headers=headers,
     json={"model": "astra-test", "messages": [{"role": "user", "content": "test"}]})
 assert response.status_code == 200, response.text
 assert response.json()["choices"][0]["message"]["content"] == "OK", response.text
-assert calls == [("Bearer fixture-entitled", astra)], calls
+assert calls == [("Bearer fixture-codexLuka", astra)], calls
+
+# The exact legacy built-in group in the reported screenshot behaved differently
+# from a new group. Unedited legacy installs keep their automatic defaults.
+assert "Currently using each account" in page.text, page.text[:300]
+assert {(ep["name"], ep["model"]) for ep in impl.resolve_requested_model("codex")} == {
+    ("codexLuka", "gpt-6.2-sol"), ("codexMateja", "gpt-6.2-astra"),
+    ("vid", "gpt-6-luna"), ("unselected", astra),
+}
+saved = client.post("/admin/groups/codex/save", auth=auth, follow_redirects=False, data={
+    "name": "codex", "member_provider": ["codexLuka", "codexMateja", "vid"],
+    "member_model": [astra, astra, "gpt-6-luna"],
+})
+assert saved.status_code == 303, saved.text
+impl.reload_config()
+from simpleai_mcp_tools import _groups
+# Startup normalization and later profile imports must not insert default members.
+impl.ensure_group_member("codex", "unselected", astra)
+pinned = [dict(provider=name, model=slug) for name, slug in (
+    ("codexLuka", astra), ("codexMateja", astra), ("vid", "gpt-6-luna"),
+)]
+assert impl.config_data["groups"]["codex"]["members"] == pinned
+assert impl.get_groups()[0]["codex_member_mode"] == "configured"
+assert next(g for g in _groups(impl) if g["name"] == "codex")["codex_member_mode"] == "configured"
+assert "This group routes only to its saved members" in client.get("/admin/groups", auth=auth).text
+calls.clear()
+for _ in range(3):
+    response = client.post("/v1/chat/completions", headers=headers,
+        json={"model": "codex", "messages": [{"role": "user", "content": "test"}]})
+    assert response.status_code == 200, response.text
+    assert response.json()["choices"][0]["message"]["content"] == "OK", response.text
+assert set(calls) == {("Bearer fixture-codexLuka", astra),
+                      ("Bearer fixture-codexMateja", astra), ("Bearer fixture-vid", "gpt-6-luna")}, calls
+with registry._conn() as db:
+    db.execute("DELETE FROM CodexModels WHERE provider='codexLuka' AND slug=?", (astra,))
+assert {(ep["name"], ep["model"]) for ep in impl.resolve_requested_model("codex")} == {
+    ("codexMateja", astra), ("vid", "gpt-6-luna"),
+}
 """
     result = subprocess.run(
         [sys.executable, "-c", script, str(tmp_path)],

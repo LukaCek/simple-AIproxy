@@ -1101,6 +1101,14 @@ def get_oauth_callback_url(request: Request, provider_name: str, provider: Dict[
     return base_url + f"/admin/providers/{provider_name}/oauth/callback"
 
 
+def codex_group_has_explicit_members(group_name: str, group: Any) -> bool:
+    return (
+        group_name == "codex"
+        and isinstance(group, dict)
+        and group.get("codex_use_configured_members") is True
+    )
+
+
 def get_groups() -> List[Dict[str, Any]]:
     from routing_preferences import describe
     groups_list: List[Dict[str, Any]] = []
@@ -1117,6 +1125,8 @@ def get_groups() -> List[Dict[str, Any]]:
                     "strategy": group.get("strategy", "round_robin"),
                     "members": members if isinstance(members, list) else [],
                     "routing_preferences": describe(config_data, group_name),
+                    **({"codex_member_mode": "configured" if codex_group_has_explicit_members(group_name, group)
+                        else "automatic"} if group_name == "codex" else {}),
                 }
             )
     return groups_list
@@ -1226,6 +1236,9 @@ def save_group(group_name: str, description: str, strategy: str, members: List[D
             "strategy": clean_strategy,
             "members": members,
         }
+        if clean_name == "codex":
+            # A deliberate save opts this legacy built-in pool into explicit routing.
+            groups[clean_name]["codex_use_configured_members"] = True
         save_config(data)
 
 
@@ -1339,6 +1352,8 @@ def ensure_group_member(group_name: str, provider_name: str, model_name: str, de
             groups = {}
             data["groups"] = groups
         group = groups.setdefault(group_name, {"description": description, "strategy": strategy, "members": []})
+        if codex_group_has_explicit_members(group_name, group):
+            return
         if not isinstance(group, dict):
             group = {"description": description, "strategy": strategy, "members": []}
             groups[group_name] = group
@@ -1908,7 +1923,7 @@ async def test_group_model(group_name: str, model_name: str, prompt: str, image_
     payload = {"model": group_name, "messages": build_playground_messages(prompt, image_data_url)}
     from routing_preferences import for_request
     import sys
-    if for_request(sys.modules[__name__], group_name) is not None:
+    if group_name == "codex" or for_request(sys.modules[__name__], group_name) is not None:
         return await _test_routed_group(group_name, payload)
     prompt_text = truncate_text(prompt + ("\n[image attached]" if image_data_url else ""))
     started_monotonic = time.monotonic()

@@ -122,7 +122,9 @@ def read_host_updater_status():
             if type(value) is not int or not 0 <= value <= now + 3600:
                 return None
             times[key] = value
-        return {"schema": 1, **times, "last_result": result,
+        revision = report.get("implementation_revision")
+        return {"schema": 1, "implementation_revision": revision if type(revision) is int and revision in (1, 2) else 1,
+                **times, "last_result": result,
                 "last_error": error, "last_source": source,
                 "listener_active": report["listener_active"],
                 "timer_enabled": report["timer_enabled"]}

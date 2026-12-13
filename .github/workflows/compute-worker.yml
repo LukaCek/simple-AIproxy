@@ -88,7 +88,7 @@ jobs:
           python-version: "3.11"
       - name: Check Python syntax and test control plane
         run: |
-          python -m compileall -q compute_catalog.py compute_worker_diagnostics.py compute_hf_catalog.py compute_worker_storage.py compute_worker_release.py compute_plane.py compute_scheduler.py compute_placement.py compute_setup.py compute_worker_snapshot.py worker/agent.py worker/tui.py worker/healthcheck.py compute_staging_smoke.py compute_staging_auto_smoke.py compute_staging_dynamic_smoke.py
+          python -m compileall -q compute_catalog.py compute_worker_diagnostics.py compute_hf_catalog.py compute_worker_storage.py compute_worker_release.py compute_plane.py compute_scheduler.py compute_placement.py compute_setup.py compute_worker_snapshot.py worker/agent.py worker/cpu_profile.py worker/tui.py worker/healthcheck.py compute_staging_smoke.py compute_staging_auto_smoke.py compute_staging_dynamic_smoke.py
           bash -n worker/install.sh
           bash -n worker/auto-update.sh
           bash -n worker/enable-auto-updates.sh
@@ -157,14 +157,31 @@ jobs:
     needs: verify
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: auto
+            memory: 6g
+          - profile: baseline
+            memory: 3g
+    name: isolated-inference (${{ matrix.profile }})
+    env:
+      CI_CPU_PROFILE: ${{ matrix.profile }}
+      CI_MEMORY_LIMIT: ${{ matrix.memory }}
     steps:
       - uses: actions/checkout@v4
       - name: Start isolated worker and proxy
-        run: docker compose -f deploy/home-compute-test.compose.yml up -d --build
+        run: docker compose -f deploy/home-compute-test.compose.yml -f deploy/compute-legacy-ci.compose.yml up -d --build
+      - name: Verify actual local CPU selection
+        run: |
+          profile="$(docker compose -f deploy/home-compute-test.compose.yml -f deploy/compute-legacy-ci.compose.yml exec -T worker /usr/local/bin/llama-server --simpleai-cpu-profile)"
+          if [ "$CI_CPU_PROFILE" = baseline ]; then test "$profile" = baseline; fi
+          case "$profile" in optimized|baseline) ;; *) exit 1 ;; esac
       - name: Test real model and streaming inference
         run: |
-          docker compose -f deploy/home-compute-test.compose.yml exec -T proxy python - <<'PY'
+          docker compose -f deploy/home-compute-test.compose.yml -f deploy/compute-legacy-ci.compose.yml exec -T proxy python - <<'PY'
           import time
           import compute_staging_smoke as smoke
           smoke.WORKER = "home-test-worker"
@@ -185,9 +202,9 @@ jobs:
           PY
       - name: Verify worker recreation preserves identity and inference
         run: |
-          docker compose -f deploy/home-compute-test.compose.yml exec -T proxy python -c 'import compute_staging_smoke as s; s.WORKER="home-test-worker"; print(s.worker_state()["id"])' > /tmp/worker-id
-          docker compose -f deploy/home-compute-test.compose.yml up -d --no-deps --force-recreate worker
-          docker compose -f deploy/home-compute-test.compose.yml exec -T proxy python - "$(cat /tmp/worker-id)" <<'PY'
+          docker compose -f deploy/home-compute-test.compose.yml -f deploy/compute-legacy-ci.compose.yml exec -T proxy python -c 'import compute_staging_smoke as s; s.WORKER="home-test-worker"; print(s.worker_state()["id"])' > /tmp/worker-id
+          docker compose -f deploy/home-compute-test.compose.yml -f deploy/compute-legacy-ci.compose.yml up -d --no-deps --force-recreate worker
+          docker compose -f deploy/home-compute-test.compose.yml -f deploy/compute-legacy-ci.compose.yml exec -T proxy python - "$(cat /tmp/worker-id)" <<'PY'
           import sys, time
           import compute_staging_smoke as smoke
           smoke.WORKER = "home-test-worker"
@@ -205,10 +222,10 @@ jobs:
           PY
       - name: Isolated stack status
         if: always()
-        run: docker compose -f deploy/home-compute-test.compose.yml ps -a
+        run: docker compose -f deploy/home-compute-test.compose.yml -f deploy/compute-legacy-ci.compose.yml ps -a
       - name: Clean up isolated stack
         if: always()
-        run: docker compose -f deploy/home-compute-test.compose.yml down -v
+        run: docker compose -f deploy/home-compute-test.compose.yml -f deploy/compute-legacy-ci.compose.yml down -v
 
   build-worker:
     needs: verify

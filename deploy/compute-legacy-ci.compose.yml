@@ -1,0 +1,7 @@
+# CI-only resource/CPU-profile overlay for the isolated test stack.
+services:
+  worker:
+    environment:
+      WORKER_CPU_PROFILE: ${CI_CPU_PROFILE:-auto}
+    mem_limit: ${CI_MEMORY_LIMIT:-6g}
+    memswap_limit: ${CI_MEMORY_LIMIT:-6g}

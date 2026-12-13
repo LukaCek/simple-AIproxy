@@ -303,6 +303,11 @@ See [FREE_MODELS.md](FREE_MODELS.md) for registry-specific behavior.
 
 ## Audio transcription
 
+In the admin UI, open **Providers → Add provider → Speech-to-text**. Enter the upstream
+transcription URL, model IDs, and the upstream API key if required. For Groq, use
+`https://api.groq.com/openai/v1/audio/transcriptions` and
+`whisper-large-v3-turbo`. This does not make any changes to chat groups.
+
 Providers with `api_mode: openai_audio_transcriptions` are exposed through the
 standard OpenAI-compatible endpoint:
 

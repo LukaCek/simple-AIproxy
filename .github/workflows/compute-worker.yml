@@ -113,6 +113,7 @@ jobs:
           bash -n worker/install.sh
           bash -n worker/auto-update.sh
           bash -n worker/updater-bootstrap.sh
+          bash -n worker/updater-launcher.sh
           bash -n worker/uninstall.sh
           test "$(bash worker/auto-update.sh --self-check)" = "$(sed -n 's/^# SimpleAI updater release: //p' worker/auto-update.sh | head -n 1)"
           bash -n worker/enable-auto-updates.sh

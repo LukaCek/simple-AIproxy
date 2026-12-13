@@ -31,3 +31,12 @@ in Compute Nodes separately; local removal does not delete proxy history.
 
 Standalone Compose (including TrueNAS) has no host updater installed by
 design. Update or remove the app through its host platform.
+
+The existing systemd units run a small stable local launcher. The bootstrap
+supervisor and updater implementation are independently versioned and can
+both be replaced atomically by the trusted same-origin release channel.
+Only one host component may be pending at once; no image recreation while
+an unconfirmed host release is pending. The launcher retains the previous
+bootstrap and restores it if the candidate exits before confirmation.
+The launcher is the deliberately stable recovery anchor; changes to its
+interface or to host privileges still require special migration planning.

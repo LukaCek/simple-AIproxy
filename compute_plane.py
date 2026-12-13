@@ -2409,6 +2409,14 @@ async def compute_updater_bootstrap():
     })
 
 
+@router.get("/compute/updater-launcher.sh", response_class=PlainTextResponse)
+async def linux_updater_launcher_script():
+    data = (Path(__file__).parent / "worker" / "updater-launcher.sh").read_text()
+    return PlainTextResponse(data, headers={
+        "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+    })
+
+
 @router.get("/compute/uninstall.sh", response_class=PlainTextResponse)
 async def linux_uninstall_script():
     """Local operator-only uninstall helper; never executes on the proxy."""

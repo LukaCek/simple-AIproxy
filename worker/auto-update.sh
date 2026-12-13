@@ -35,7 +35,10 @@ ensure_background_docker() {
      command -v sg >/dev/null &&
      id -nG "$(id -un)" | tr ' ' '\n' | grep -qx docker; then
     export SIMPLEAI_UPDATER_GROUP_REENTRY=1
-    exec sg docker -c 'exec bash "$HOME/.local/share/simpleai-compute/'"$name"'/auto-update.sh" '"$mode"' '"$name" </dev/null
+    local script_path command
+    script_path="$(realpath -- "${BASH_SOURCE[0]}")" || die "Cannot resolve updater path."
+    printf -v command 'exec bash %q %q %q' "$script_path" "$mode" "$name"
+    exec sg docker -c "$command" </dev/null
   fi
   die "Background Docker access unavailable. Check daemon and account permissions; no privileges were changed."
 }
@@ -243,15 +246,19 @@ install_timer() {
     migrate_auto_max
   fi
 
-  local dest="$dir/auto-update.sh" tmp bootstrap_tmp origin_tmp
-  local bootstrap="$dir/updater-bootstrap.sh" origin_file="$dir/.updater-origin"
+  local dest="$dir/auto-update.sh" tmp bootstrap_tmp origin_tmp launcher_tmp
+  local bootstrap="$dir/updater-bootstrap.sh" origin_file="$dir/.updater-origin" launcher="$dir/updater-launcher.sh"
   [[ -f "$dir/.env" && ! -L "$dir/.env" ]] || die "Missing local worker .env."
   [[ "$(sed -n 's/^SIMPLEAI_PROXY_URL=//p' "$dir/.env")" == "$origin" ]] ||
     die "Updater origin does not match the locally configured proxy."
-  [[ ! -L "$dest" && ! -L "$bootstrap" && ! -L "$origin_file" ]] ||
+  [[ ! -L "$dest" && ! -L "$bootstrap" && ! -L "$origin_file" && ! -L "$launcher" ]] ||
     die "Refusing symlinked updater files."
   if [[ -e "$origin_file" && "$(cat "$origin_file")" != "$origin" ]]; then
     die "Existing updater is pinned to a different origin."
+  fi
+  if [[ -e "$launcher" ]] && { [[ ! -f "$launcher" ]] ||
+       ! grep -Fxq '# SimpleAI stable host launcher v1' "$launcher"; }; then
+    die "Existing unmanaged launcher will not be overwritten."
   fi
   if [[ -e "$bootstrap" ]] && { [[ ! -f "$bootstrap" ]] ||
        ! grep -Fxq '# SimpleAI stable updater bootstrap v1' "$bootstrap"; }; then
@@ -273,18 +280,27 @@ install_timer() {
     die "Downloaded updater has an incompatible release contract."
   bootstrap_tmp="$(mktemp "$dir/.updater-bootstrap.XXXXXXXX")"
   origin_tmp="$(mktemp "$dir/.updater-origin.XXXXXXXX")"
-  trap 'rm -f -- "$tmp" "$bootstrap_tmp" "$origin_tmp"' EXIT
+  launcher_tmp="$(mktemp "$dir/.updater-launcher.XXXXXXXX")"
+  trap 'rm -f -- "$tmp" "$bootstrap_tmp" "$origin_tmp" "$launcher_tmp"' EXIT
   curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 45 --max-filesize 262144 \
     "$origin/compute/updater-bootstrap.sh" -o "$bootstrap_tmp" ||
     die "Unable to download the trusted updater bootstrap."
   head -n 5 "$bootstrap_tmp" | grep -Fxq '# SimpleAI stable updater bootstrap v1' ||
     die "Invalid bootstrap response."
   bash -n "$bootstrap_tmp" || die "Invalid bootstrap syntax."
+  [[ "$(bash "$bootstrap_tmp" --self-check)" =~ ^[1-9][0-9]{0,5}$ ]] ||
+    die "Invalid bootstrap release contract."
+  curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 45 --max-filesize 262144 \
+    "$origin/compute/updater-launcher.sh" -o "$launcher_tmp" ||
+    die "Unable to download the trusted updater launcher."
+  head -n 5 "$launcher_tmp" | grep -Fxq '# SimpleAI stable host launcher v1' &&
+    bash -n "$launcher_tmp" || die "Invalid launcher response."
   printf '%s\n' "$origin" > "$origin_tmp"
-  chmod 700 "$tmp" "$bootstrap_tmp"
+  chmod 700 "$tmp" "$bootstrap_tmp" "$launcher_tmp"
   chmod 600 "$origin_tmp"
   mv -f -- "$origin_tmp" "$origin_file"
   mv -f -- "$bootstrap_tmp" "$bootstrap"
+  mv -f -- "$launcher_tmp" "$launcher"
   mv -f -- "$tmp" "$dest"
   trap - EXIT
 
@@ -327,7 +343,7 @@ install_timer() {
 Description=SimpleAI Compute Worker %i: update from GHCR if safe
 [Service]
 Type=oneshot
-ExecStart=%h/.local/share/simpleai-compute/%i/updater-bootstrap.sh --check %i
+ExecStart=%h/.local/share/simpleai-compute/%i/updater-launcher.sh --check %i
 TimeoutStartSec=30min
 Nice=10
 IOSchedulingClass=idle
@@ -349,7 +365,7 @@ UNIT
 Description=SimpleAI Compute Worker %i: listen for proxy release notices
 [Service]
 Type=simple
-ExecStart=%h/.local/share/simpleai-compute/%i/updater-bootstrap.sh --listen %i
+ExecStart=%h/.local/share/simpleai-compute/%i/updater-launcher.sh --listen %i
 Restart=always
 RestartSec=20
 Nice=10
@@ -379,7 +395,7 @@ UNIT
   # Verify the actual background execution environment, not the current
   # interactive shell (which can have a different effective docker group).
   command -v systemd-run >/dev/null || die "systemd-run is required to verify unattended Docker access."
-  systemd-run --user --wait --collect --quiet /bin/bash "$dest" --probe "$name" ||
+  systemd-run --user --wait --collect --quiet /bin/bash "$launcher" --probe "$name" ||
     die "Background Docker check failed. If Docker membership was just granted and sg is unavailable, log out/in once or reboot, then run the repair command. Worker identity is preserved."
   systemctl --user enable --now "simpleai-compute-update@$name.timer" ||
     die "Timer could not be enabled. Check 'systemctl --user status simpleai-compute-update@$name.timer'."
@@ -750,6 +766,17 @@ listen_update_requests() {
     # image update. The stable parent supervises the new implementation.
     if [[ "${SIMPLEAI_UPDATER_SUPERVISED:-0}" == 1 ]]; then
       bash "$dir/updater-bootstrap.sh" --refresh "$name" || :
+      if [[ "${SIMPLEAI_BOOTSTRAP_SUPERVISED:-0}" == 1 ]]; then
+        local boot_release
+        boot_release="$(sed -n 's/^# SimpleAI bootstrap release: \([0-9][0-9]*\)$/\1/p' "$dir/updater-bootstrap.sh" | head -n 1)"
+        if [[ "$boot_release" =~ ^[1-9][0-9]{0,5}$ && "$boot_release" != "${SIMPLEAI_BOOTSTRAP_RELEASE:-}" ]]; then
+          log "Bootstrap changed; safe supervisor handoff."
+          return 76
+        fi
+        if (( SECONDS - listener_started >= 120 )) && [[ -f "$dir/.bootstrap-pending" ]]; then
+          bash "$dir/updater-bootstrap.sh" --confirm-bootstrap "$name" "$SIMPLEAI_BOOTSTRAP_RELEASE" || :
+        fi
+      fi
       local installed_release
       installed_release="$(sed -n 's/^# SimpleAI updater release: \([0-9][0-9]*\)$/\1/p' "$dir/auto-update.sh" | head -n 1)"
       if [[ "$installed_release" =~ ^[0-9]{1,6}$ && "$installed_release" != "$UPDATER_RELEASE" ]]; then
@@ -767,7 +794,8 @@ listen_update_requests() {
       last_report="$now"
     fi
     # Do not let an unconfirmed candidate recreate a Docker container.
-    if [[ "${SIMPLEAI_UPDATER_SUPERVISED:-0}" == 1 && -f "$dir/.updater-pending" ]]; then
+    if [[ "${SIMPLEAI_UPDATER_SUPERVISED:-0}" == 1 &&
+          ( -f "$dir/.updater-pending" || -f "$dir/.bootstrap-pending" ) ]]; then
       sleep 20
       continue
     fi

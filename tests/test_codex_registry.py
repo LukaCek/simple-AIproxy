@@ -117,6 +117,42 @@ def test_429_resets_at_persisted_until_real_reset(registry):
     assert {p["name"] for p in reg.resolve_requested_model("gpt-5.6-sol")} == {"pro", "basic"}
 
 
+@pytest.mark.asyncio
+async def test_quota_retry_uses_last_breached_window_then_earliest_eligible_account(registry, monkeypatch):
+    for account in ("pro", "basic"):
+        put_models(registry, account, ["gpt-5.6-sol"])
+    now = time.time()
+
+    async def usage(account):
+        wait = 2 * 86400 if account == "pro" else 3 * 3600
+        return {"limit_reached": True, "windows": [
+            {"remaining_percent": 0, "reset_at": now + 4 * 3600 if account == "pro" else now + wait},
+            {"remaining_percent": 0 if account == "pro" else 5, "reset_at": now + 2 * 86400},
+        ]}
+
+    monkeypatch.setattr(registry, "_original_usage_fetch", usage)
+    await registry.refresh_usage("pro")
+    await registry.refresh_usage("basic")
+    assert registry.quota_retry_response("codex", {}).headers["retry-after"] == "10800"
+    with main.config_lock:
+        main.config_data["groups"]["codex"]["codex_use_configured_members"] = True
+        main.config_data["groups"]["codex"]["members"].pop()
+    assert registry.quota_retry_response("codex", {}).headers["retry-after"] == "172800"
+
+
+def test_quota_retry_is_not_invented_when_reset_or_route_is_unknown(registry):
+    put_models(registry, "pro", ["gpt-5.6-sol"])
+    put_models(registry, "basic", ["gpt-5.6-sol"])
+    endpoint = next(e for e in registry.resolve_requested_model("codex") if e["name"] == "pro")
+    assert not registry.note_error(endpoint, 429, '{"error":{"code":"usage_limit_reached"}}')
+    registry.record_block("basic", "*", "quota_reset_known", time.time() + 3600)
+    assert registry.quota_retry_response("codex", {}) is None
+    with registry._conn() as db:
+        db.execute("DELETE FROM CodexBlocks WHERE provider='pro'")
+    assert registry.quota_retry_response("codex", {}) is None
+    assert registry.quota_retry_response("unknown-model", {}) is None
+
+
 def test_no_guessed_models_without_catalog(registry):
     with pytest.raises(HTTPException) as error:
         reg.resolve_requested_model("gpt-5.6-sol")
@@ -513,6 +549,39 @@ import asyncio
 result = asyncio.run(_playground(impl, full_entrypoint.app,
     {"confirm": True, "model": "codex", "prompt": "test", "reasoning_effort": "xhigh"}))
 assert result["status_code"] == 200 and wire_reasoning[-1] == ({"effort": "xhigh"}, False), result
+
+# The client sees both newly discovered and already-known quota failures as
+# standard HTTP 429 before any SSE success headers, then resumes on Astra.
+for path, fields in (
+    ("/v1/chat/completions", {"messages": [{"role": "user", "content": "test"}]}),
+):
+    for stream in (False, True):
+        blocked_calls = []
+        now = time.time()
+        def depleted(request):
+            account = request.headers["Authorization"]
+            assert json.loads(request.content)["model"] == astra
+            blocked_calls.append(account)
+            wait = 172800 if account.endswith("codexLuka") else 14400
+            return httpx.Response(429, json={"error": {
+                "code": "usage_limit_reached", "resets_at": now + wait,
+            }})
+        body = {"model": "codex", **fields, "stream": stream}
+        impl.http_client = httpx.AsyncClient(transport=httpx.MockTransport(depleted))
+        failed = client.post(path, headers=headers, json=body)
+        assert failed.status_code == 429 and 14398 <= int(failed.headers["retry-after"]) <= 14400, failed.text
+        assert failed.json()["error"]["code"] == "rate_limit_exceeded"
+        assert set(blocked_calls) == {"Bearer fixture-codexLuka", "Bearer fixture-codexMateja"}, blocked_calls
+        cached = client.post(path, headers=headers, json=body)
+        assert cached.status_code == 429 and 14398 <= int(cached.headers["retry-after"]) <= 14400
+        assert len(blocked_calls) == 2, blocked_calls
+        with registry._conn() as db:
+            db.execute("UPDATE CodexBlocks SET until_at=? WHERE provider='codexMateja'", (time.time() - 1,))
+        impl.http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        resumed = client.post(path, headers=headers, json=body)
+        assert resumed.status_code == 200 and calls[-1] == ("Bearer fixture-codexMateja", astra), resumed.text
+        with registry._conn() as db:
+            db.execute("DELETE FROM CodexBlocks")
 
 with registry._conn() as db:
     db.execute("DELETE FROM CodexModels WHERE provider='codexLuka' AND slug=?", (astra,))

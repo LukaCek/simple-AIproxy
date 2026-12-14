@@ -23,6 +23,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 import simpleai_mcp_logging as safe_logs
 import simpleai_mcp_oauth as oauth
 import simpleai_mcp_tools as toolset
+import mcp_prompt_read
 
 _router = APIRouter(include_in_schema=False)
 _core = None
@@ -56,6 +57,7 @@ def _setup() -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_mcp_expires ON MCPAccessTokens(expires_at);
         """)
+        mcp_prompt_read.setup(db)
 
 
 def _hash(token: str) -> str:
@@ -147,8 +149,10 @@ async def admin_mcp_page(req: Request, _: None = Depends(lambda: None)):
         raise HTTPException(401, "Invalid credentials",
                             headers={"WWW-Authenticate":"Basic"})
     _setup()
+    with _db() as db:
+        prompt_keys = [dict(row) for row in db.execute("SELECT id,name FROM API_Keys ORDER BY name,id")]
     return _core.templates.TemplateResponse(
-        request=req, name="mcp_access.html", context={"mcp_path":"/mcp"})
+        request=req, name="mcp_access.html", context={"mcp_path":"/mcp", "prompt_keys":prompt_keys})
 
 
 def _admin_dependency(req: Request):
@@ -287,6 +291,10 @@ async def mcp(req: Request):
             if (principal.get("auth_type") != "oauth" and principal["scope"] != "operate"
                     and not tool["annotations"]["readOnlyHint"]):
                 continue  # Preserve legacy read-only API key behavior.
+            if tool["name"] == mcp_prompt_read.TOOL:
+                with _db() as db:
+                    if not mcp_prompt_read.can_read(db, principal):
+                        continue
             exposed=dict(tool)
             requested=oauth.READ if tool["annotations"]["readOnlyHint"] else oauth.OPERATE
             exposed["securitySchemes"]=[{"type":"oauth2","scopes":[requested]}]
@@ -308,7 +316,13 @@ async def mcp(req: Request):
                         error="insufficient_scope", scope=oauth.OPERATE)]}}))
             return _response(_rpc_error(rpc_id,-32602,"This MCP key is read-only"))
         try:
-            result=await toolset.execute(name,args,_app)
+            if name == mcp_prompt_read.TOOL:
+                with _db() as db:
+                    if not mcp_prompt_read.can_read(db, principal):
+                        return _response(_rpc_error(rpc_id,-32602,"Request text access is not granted"))
+                    result = mcp_prompt_read.read(db, principal, args)
+            else:
+                result=await toolset.execute(name,args,_app)
             text=json.dumps(result,ensure_ascii=False,default=str,allow_nan=False)
             if len(text)>200000:
                 return _response(_rpc_response(rpc_id,{"isError":True,"content":[{

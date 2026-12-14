@@ -808,3 +808,61 @@ def test_migrates_preexisting_oauth_codes_table_in_place(tmp_path, monkeypatch):
         assert old["consumed"] == 0
         assert old["scope"] == "offline_access simpleai:read"
         assert old["refresh_enabled"] == 0
+
+
+def test_prompt_read_requires_explicit_one_key_grant(client):
+    cid = register(client)
+    code, _ = authorize(client, cid)
+    access = exchange(client, cid, code).json()["access_token"]
+    shared_key = core.create_api_key("OpenCode")
+    other_key = core.create_api_key("Other client")
+    request_a, request_b = "1" * 32, "2" * 32
+    with core.get_db_connection() as db:
+        target_id = db.execute("SELECT id FROM API_Keys WHERE key=?", (shared_key,)).fetchone()["id"]
+    for key, request_id, message in (
+        (shared_key, request_a, [
+            {"role": "system", "content": "SYSTEM-INSTRUCTIONS-HIDDEN"},
+            {"role": "tool", "content": "TOOL-CONTENT-HIDDEN"},
+            {"role": "user", "content": [{"type": "text", "text": "Test this token: sk-1234567890"},
+                                        {"type": "image_url", "image_url": {"url": "IMAGE-HIDDEN"}}]},
+        ]),
+        (other_key, request_b, [{"role": "user", "content": "OTHER-CLIENT-PROMPT-HIDDEN"}]),
+    ):
+        core.insert_log(key, "test", "codex", "codex", "profile", "model", 200,
+                        "2026-12-14T09:00:00", None, "2026-12-14T09:00:10",
+                        None, 10000, json.dumps(message), "MODEL-OUTPUT-HIDDEN", None,
+                        request_id=request_id)
+    def listed():
+        return {tool["name"] for tool in rpc(client, access, "tools/list").json()["result"]["tools"]}
+
+    def call_prompt(value):
+        return rpc(client, access, "tools/call", {
+            "name": "read_request_prompt", "arguments": {"request_id": value},
+        }).json()
+
+    path = "/admin/api/mcp/oauth/connections/" + cid + "/prompt-access"
+    admin_headers = {"Origin": ISSUER, "X-SimpleAI-Admin-Action": "1"}
+    assert "read_request_prompt" not in listed()
+    assert "error" in call_prompt(request_a)
+    assert client.post(path, json={"api_key_id": target_id}).status_code == 401
+    assert client.post(path, auth=ADMIN, json={"api_key_id": target_id}).status_code == 403
+    assert client.post(path, auth=ADMIN, headers=admin_headers,
+                       json={"api_key_id": target_id}).status_code == 200
+    assert "read_request_prompt" in listed()
+    authorized = call_prompt(request_a)["result"]["structuredContent"]
+    assert authorized["available"] and authorized["redacted"]
+    assert authorized["user_text"] == "Test this [REDACTED]"
+    assert call_prompt(request_b)["result"]["structuredContent"] == {"available": False}
+    assert call_prompt("3" * 32)["result"]["structuredContent"] == {"available": False}
+    normal = rpc(client, access, "tools/call", {"name": "request_logs", "arguments": {"limit": 4}})
+    assert "Test this" not in normal.text and "MODEL-OUTPUT-HIDDEN" not in normal.text
+    with core.get_db_connection() as db:
+        db.execute("UPDATE MCPOAuthPromptGrants SET expires_at=?", (int(time.time()) - 1,))
+    assert "read_request_prompt" not in listed()
+    assert "error" in call_prompt(request_a)
+    assert client.post(path, auth=ADMIN, headers=admin_headers,
+                       json={"api_key_id": target_id}).status_code == 200
+    assert client.post(path, auth=ADMIN, headers=admin_headers,
+                       json={"api_key_id": None}).json()["revoked"]
+    assert "read_request_prompt" not in listed()
+    assert "error" in call_prompt(request_a)

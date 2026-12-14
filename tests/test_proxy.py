@@ -1440,7 +1440,7 @@ def test_adaptive_shadow_preserves_stream_and_json_order(tmp_path, monkeypatch):
 
 
 def test_provider_retry_after_pass_through(tmp_path, monkeypatch):
-    from datetime import datetime, timedelta, timezone
+    from datetime import UTC, datetime, timedelta
     from email.utils import format_datetime
 
     class RateLimited(FakeChatClient):
@@ -1457,7 +1457,7 @@ def test_provider_retry_after_pass_through(tmp_path, monkeypatch):
                 headers["Retry-After"] = "300"
             elif request.url.host == "date.local":
                 headers["Retry-After"] = format_datetime(
-                    datetime.now(timezone.utc) + timedelta(seconds=240), usegmt=True
+                    datetime.now(UTC) + timedelta(seconds=240), usegmt=True
                 )
             elif request.url.host == "bad.local":
                 headers["Retry-After"] = "not-a-delay"

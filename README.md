@@ -174,6 +174,35 @@ provider or the `codex` alias does not show **Extra High**, define a model varia
 with `"id": "xhigh", "body": {"reasoning_effort": "xhigh"}` in the
 [OpenCode model config](https://opencode.ai/docs/models/#variants).
 
+**Group reasoning policy:** in **Groups**, keep **Use client setting** for
+existing behavior, choose a **Default** to fill in a missing effort, or choose
+**Always use group effort** to override the caller. A policy applies to the
+group name used in the request, including routes through its nested members.
+When the proxy supplies an effort, only endpoints with a known compatible level
+are tried; it does not silently substitute a different effort. A group with
+no supporting endpoint returns HTTP 422. Codex levels are read from the
+per-account catalog. For compatible third-party endpoints, declare supported
+wire levels explicitly, for example:
+
+```yaml
+providers:
+  - name: compatible
+    api_mode: openai_chat_completions
+    url: https://example.invalid/v1
+    models: [my-model]
+    model_metadata:
+      my-model:
+        reasoning_efforts: [low, medium, high]
+```
+
+This applies to inference, not audio endpoints; backends without numeric-level
+support are not treated as though they support High. **Logs → request details**
+shows requested/sent reasoning and provider-reported reasoning tokens, when
+present. **Provider attempts** shows the values per attempt, including skipped
+endpoints. The new fields contain only labels, effort values and numbers; no
+extra prompt, response or reasoning text is saved. The proxy does not manage
+OpenCode's menu or config.
+
 Important: Codex is not a normal `/v1/chat/completions` backend. The proxy exposes
 `/v1/chat/completions` to clients and translates requests to the Responses
 backend. The production adapter supports normal text, multimodal chat content

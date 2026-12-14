@@ -368,6 +368,11 @@ async def chat_completions(
     request_id = uuid.uuid4().hex
     import adaptive_router
     adaptive_router.observe(requested_model, endpoints, payload, request_id, preference=preference)
+    import reasoning_policy as reasoning
+    requested_effort = reasoning.requested(payload)
+    override_effort = reasoning.get_override(reasoning.read(_impl, requested_model), payload)
+    sent_effort = None
+    reasoning_skips = 0
     attempt_no = 0
     started_monotonic = time.monotonic()
     started_at = datetime.utcnow().isoformat()
@@ -423,6 +428,7 @@ async def chat_completions(
         health_category: Optional[str] = None,
     ) -> None:
         adaptive_router.outcome(request_id, provider_name, provider_model, action, status_code, health_category)
+        token_count = reasoning.token_count(quota_ticket)
         shadow_finish(action, status_code, error, health_category)
         _impl.insert_provider_attempt(
             request_id,
@@ -437,6 +443,9 @@ async def chat_completions(
             datetime.utcnow().isoformat(),
             (time.monotonic() - attempt_started_monotonic) * 1000,
             **({"health_category": health_category} if health_category else {}),
+            **({"requested_reasoning_effort": requested_effort} if requested_effort is not None else {}),
+            **({"sent_reasoning_effort": sent_effort} if sent_effort is not None else {}),
+            **({"reasoning_tokens": token_count} if token_count is not None else {}),
         )
 
     for endpoint_index, endpoint in enumerate(endpoints):
@@ -444,8 +453,16 @@ async def chat_completions(
             continue
         provider_name = str(endpoint.get("name", "unknown"))
         provider_model = str(endpoint.get("model") or "")
+        sent_effort = None
+        if override_effort is not None and not reasoning.supports(endpoint, override_effort):
+            number, attempt_started_at, attempt_started_monotonic = begin_attempt()
+            reasoning_skips += 1
+            last_error = f"No eligible provider in this group supports reasoning effort '{override_effort}'"
+            record_attempt(number, provider_name, provider_model, None, "reasoning_skip",
+                           last_error, attempt_started_at, attempt_started_monotonic)
+            continue
         provider_payload = _impl.prepare_provider_chat_payload(
-            payload, endpoint, provider_model
+            reasoning.apply(payload, override_effort) if override_effort is not None else payload, endpoint, provider_model
         )
         cooldown_remaining = _impl.provider_cooldown_remaining(endpoint)
         unavailable_remaining = (_impl.provider_cooldown_remaining(
@@ -508,7 +525,8 @@ async def chat_completions(
                 pooled_compute_indices.update(range(endpoint_index + 1, endpoint_index + len(pool)))
 
                 def selected(worker):
-                    nonlocal endpoint, provider_name, provider_model
+                    nonlocal endpoint, provider_name, provider_model, sent_effort
+                    sent_effort = reasoning.requested(provider_payload)
                     endpoint = worker
                     provider_name = str(worker.get("name", "unknown"))
                     provider_model = str(worker.get("model") or "")
@@ -625,6 +643,7 @@ async def chat_completions(
                 headers=_impl.build_provider_headers(endpoint),
             )
             quota_ticket = quota.observe_start(endpoint, upstream_payload)
+            sent_effort = reasoning.requested(upstream_payload)
             response = await _impl.http_client.send(request_obj, stream=True)
             quota.observe_response(quota_ticket, response)
             upstream_status = response.status_code
@@ -818,8 +837,6 @@ async def chat_completions(
                     stream_error = "Upstream stream interrupted"
                     raise
                 finally:
-                    shadow_finish("success" if stream_outcome == "completed" else
-                                  "stream_error" if stream_outcome == "interrupted" else "stream_cancelled", 200)
                     await response.aclose()
                     if stream_outcome == "completed":
                         _impl.clear_provider_cooldown(endpoint)
@@ -948,7 +965,8 @@ async def chat_completions(
     ended_at, first_ms, total_ms = timing(None)
     last_endpoint = endpoints[-1] if endpoints else {}
     queue_failed = last_queue_error is not None and last_error == str(last_queue_error.detail)
-    final_status = last_queue_error.status_code if queue_failed else 502
+    unsupported = reasoning_skips > 0 and reasoning_skips == attempt_no
+    final_status = 422 if unsupported else last_queue_error.status_code if queue_failed else 502
     _impl.insert_log(
         api_key_value, api_key_name, requested_model, requested_model,
         str(last_endpoint.get("name", "unknown")),
@@ -961,7 +979,7 @@ async def chat_completions(
                                   "X-Compute-Error":last_queue_error.reason}
         raise last_queue_error
     raise HTTPException(
-        status_code=status.HTTP_502_BAD_GATEWAY,
+        status_code=final_status,
         detail=last_error or "All provider endpoints failed",
     )
 

@@ -278,6 +278,7 @@ def _groups(core) -> list[dict]:
         return [{"name": _read_safe(name), "description": _read_safe(group.get("description"), 240),
                  "strategy": _read_safe(group.get("strategy"), 40),
                  "routing_preferences": describe(core.config_data, name),
+                 **({"reasoning_policy": group["reasoning_policy"]} if group.get("reasoning_policy") else {}),
                  **({"codex_member_mode": "configured" if codex_group_has_explicit_members(name, group)
                      else "automatic"} if name == "codex" else {}),
                  "members": [{k: _read_safe(v) for k,v in member.items()
@@ -312,6 +313,7 @@ def _catalog(compute) -> dict:
 
 
 def _logs(core, args) -> list[dict]:
+    from reasoning_policy import ATTEMPT_FIELDS, log_columns
     where, params = [], []
     if args.get("errors_only"):
         where.append("(status_code IS NULL OR status_code >= 400 "
@@ -330,8 +332,8 @@ def _logs(core, args) -> list[dict]:
         rows = db.execute(
             "SELECT id, request_id, requested_model, group_name, provider_name, "
             "provider_model, status_code, started_at, ended_at, first_response_ms, "
-            "total_ms, created_at, error, api_key_name, stream_outcome "
-            "FROM Logs" + clause + " ORDER BY id DESC LIMIT ?", params).fetchall()
+            "total_ms, created_at, error, api_key_name, stream_outcome, " +
+            log_columns() + " FROM Logs" + clause + " ORDER BY id DESC LIMIT ?", params).fetchall()
     return [{
         "id": r["id"], "request_id": r["request_id"],
         "requested_model": _read_safe(r["requested_model"]),
@@ -340,6 +342,7 @@ def _logs(core, args) -> list[dict]:
         "provider_model": _read_safe(r["provider_model"]),
         "api_key_label": _read_safe(r["api_key_name"]),  # only user-assigned display label
         "status_code": r["status_code"], "stream_outcome": r["stream_outcome"],
+        **{key: r[key] for key in ATTEMPT_FIELDS},
         "started_at": r["started_at"],
         "ended_at": r["ended_at"], "first_response_ms": r["first_response_ms"],
         "total_ms": r["total_ms"], "created_at": r["created_at"],
@@ -353,6 +356,7 @@ def _logs(core, args) -> list[dict]:
 
 
 def _attempts(core, args) -> list[dict]:
+    from reasoning_policy import ATTEMPT_FIELDS
     where, params = [], []
     if args.get("request_id"):
         where.append("request_id = ?")
@@ -364,12 +368,13 @@ def _attempts(core, args) -> list[dict]:
     params.append(_limit(args))
     with core.get_db_connection() as db:
         rows = db.execute("SELECT id,request_id,attempt_no,requested_model,provider_name,"
-                          "provider_model,status_code,action,error,total_ms,created_at "
-                          "FROM ProviderAttempts" + query + " ORDER BY id DESC LIMIT ?", params).fetchall()
+                          "provider_model,status_code,action,error,total_ms,created_at," +
+                          ",".join(ATTEMPT_FIELDS) + " FROM ProviderAttempts" + query + " ORDER BY id DESC LIMIT ?", params).fetchall()
     return [{"id":r["id"],"request_id":r["request_id"],"attempt_no":r["attempt_no"],
              "model":_read_safe(r["requested_model"]), "provider":_read_safe(r["provider_name"]),
              "provider_model":_read_safe(r["provider_model"]),
              "status_code":r["status_code"],"action":_read_safe(r["action"]),
+             **{key: r[key] for key in ATTEMPT_FIELDS},
              "error_category":(
                  "stream_cancelled" if r["action"] == "stream_cancelled" else
                  "stream_interrupted" if r["action"] == "stream_error" else

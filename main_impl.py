@@ -129,6 +129,7 @@ def init_database() -> None:
         for column, column_type in migrations.items():
             if column not in existing_columns:
                 cursor.execute(f"ALTER TABLE Logs ADD COLUMN {column} {column_type}")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_logs_request_id ON Logs(request_id)")
         cursor.execute(
             """
             CREATE TABLE IF NOT EXISTS ProviderAttempts (

@@ -29,6 +29,9 @@
       explicit authorization with PKCE, one-time codes, limited-lifetime
       access tokens and rotating refresh tokens.</p>
     <h3 class="mt-5 font-semibold text-slate-900">Authorized OAuth connections</h3>
+    <p class="mt-1 text-xs text-slate-600">Request text is off by default. Share it only with a
+      trusted private connection and only for one chat API key. Access expires after 24 hours.</p>
+    <p id="oauth-prompt-message" aria-live="polite" class="text-sm text-rose-700"></p>
     <div id="oauth-connections" class="mt-3 text-sm text-slate-600">Loading…</div>
     <button type="button" id="oauth-refresh" class="mt-3 rounded-lg border px-3 py-2 text-sm">
       Refresh connections</button>
@@ -139,6 +142,23 @@
       target.textContent = "MCP token list unavailable.";
     }
   }
+  const promptKeys = {{ prompt_keys | tojson }};
+  async function changePromptAccess(connection, label, apiKeyId) {
+    if (apiKeyId !== null && !confirm("Allow " + connection.name +
+      " to read stored user prompts for " + label + " for 24 hours? Prompts can contain private text.")) return;
+    const uri = "/admin/api/mcp/oauth/connections/" + encodeURIComponent(connection.id) + "/prompt-access";
+    try {
+      const result = await fetch(uri, {method: "POST", cache: "no-store",
+        headers: {"X-SimpleAI-Admin-Action": "1", "Content-Type": "application/json"},
+        body: JSON.stringify({api_key_id: apiKeyId})});
+      if (!result.ok) throw Error("Grant not saved");
+      await refreshOAuth();
+    } catch (error) {
+      document.getElementById("oauth-prompt-message").textContent =
+        "Could not update request text access. Check that the OAuth connection is active.";
+    }
+  }
+
   async function refreshOAuth() {
     const target = document.getElementById("oauth-connections");
     try {
@@ -168,6 +188,29 @@
           else target.textContent = "Unable to disconnect OAuth client.";
         };
         row.append(button);
+        const selector = document.createElement("select");
+        selector.className = "rounded-lg border border-slate-300 px-2 py-1 text-xs";
+        selector.setAttribute("aria-label", "Chat API key for request text access");
+        const blank = new Option("Choose a chat API key", "");
+        selector.add(blank);
+        for (const key of promptKeys) selector.add(new Option(key.name + " (#" + key.id + ")", String(key.id)));
+        if (connection.prompt_api_key_id) selector.value = String(connection.prompt_api_key_id);
+        const grant = document.createElement("button");
+        grant.className = "rounded-lg border border-slate-300 px-3 py-1 text-xs";
+        grant.textContent = connection.prompt_api_key_id ? "Change / renew text access" : "Allow request text";
+        grant.disabled = !selector.value || !connection.active_access_tokens;
+        selector.onchange = () => { grant.disabled = !selector.value || !connection.active_access_tokens; };
+        grant.onclick = () => changePromptAccess(connection, selector.selectedOptions[0].text, Number(selector.value));
+        row.append(selector, grant);
+        if (connection.prompt_api_key_id) {
+          const revoke = document.createElement("button");
+          revoke.className = "rounded-lg border border-slate-300 px-3 py-1 text-xs";
+          revoke.textContent = "Remove text access";
+          revoke.onclick = () => changePromptAccess(connection, "", null);
+          const expiry = document.createElement("small");
+          expiry.textContent = "Text access until " + new Date(connection.prompt_expires_at * 1000).toLocaleString();
+          row.append(revoke, expiry);
+        }
         target.append(row);
       }
     } catch(error) {

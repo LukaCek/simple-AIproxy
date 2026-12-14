@@ -130,6 +130,7 @@ TOOLS = [
          {"model":string("Model ID or routing group",maxlen=128),
           "prompt":string("Short test prompt; stored in the usual proxy request log",maxlen=1024),
           "max_tokens":bounded("Maximum tokens (up to 256)",top=256),
+          "reasoning_effort":string("Effort, e.g. high or xhigh; local models accept on or none",maxlen=16),
           **CONFIRM},("model","prompt","confirm"),write=True,open_world=True),
 ]
 TOOL_BY_NAME = {t["name"]: t for t in TOOLS}
@@ -428,6 +429,11 @@ async def _playground(core, app, args) -> dict:
     max_tokens = args.get("max_tokens", 96)
     if type(max_tokens) is not int or not 1 <= max_tokens <= 256:
         raise ValueError("max_tokens must be 1..256")
+    effort = args.get("reasoning_effort", "")
+    if not isinstance(effort, str):
+        raise ValueError("Invalid reasoning effort")
+    from main_impl import playground_reasoning_fields
+    reasoning_fields = playground_reasoning_fields(effort, compute=model.startswith("local/"))
     ephemeral_key = secrets.token_urlsafe(36)
     now = datetime.now(timezone.utc).isoformat()
     with core.get_db_connection() as db:
@@ -444,7 +450,7 @@ async def _playground(core, app, args) -> dict:
             response = await asyncio.wait_for(client.post(
                 "/v1/chat/completions",
                 headers={"Authorization":"Bearer "+ephemeral_key},
-                json={"model": model, "stream":False, "think":False,
+                json={"model": model, "stream":False, **reasoning_fields,
                       "aiproxy_visibility":"private",
                       "max_tokens":max_tokens,
                       "messages":[{"role":"user","content":prompt}]}), timeout=100)

@@ -27,3 +27,15 @@ def test_unknown_capabilities_do_not_guarantee_high():
     assert policy.apply(incoming, forced) == {"reasoning_effort": "high",
                                             "chat_template_kwargs": {"preserve": True}}
     assert incoming["reasoning"]["effort"] == "low"
+
+def test_playground_local_compute_uses_real_on_off_not_fake_effort_levels():
+    from main_impl import playground_reasoning_fields
+    from fastapi import HTTPException
+
+    assert playground_reasoning_fields("", compute=True) == {"think": False}
+    assert playground_reasoning_fields("none", compute=True) == {"think": False}
+    assert playground_reasoning_fields("on", compute=True) == {"think": True}
+    assert playground_reasoning_fields("xhigh") == {"reasoning_effort": "xhigh"}
+    with pytest.raises(HTTPException) as exc:
+        playground_reasoning_fields("high", compute=True)
+    assert exc.value.status_code == 422

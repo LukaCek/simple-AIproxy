@@ -1283,11 +1283,11 @@ def delete_group(group_name: str) -> None:
         save_config(updated)
 
 
-async def test_group_prompt(group_name: str, prompt: str) -> Dict[str, Any]:
+async def test_group_prompt(group_name: str, prompt: str, reasoning_effort: str = "") -> Dict[str, Any]:
     from routing_preferences import for_request
     import sys
-    if for_request(sys.modules[__name__], group_name) is not None:
-        return await test_group_model(group_name, group_name, prompt)
+    if reasoning_effort or group_name == "codex" or reasoning.read(sys.modules[__name__], group_name) or for_request(sys.modules[__name__], group_name) is not None:
+        return await test_group_model(group_name, group_name, prompt, reasoning_effort=reasoning_effort)
     endpoints = resolve_group(group_name)
     payload = {"model": None, "messages": [{"role": "user", "content": prompt}]}
     last_error = None
@@ -1671,14 +1671,27 @@ def compute_playground_models() -> List[str]:
     return available + (["local/auto"] if available else [])
 
 
-def build_playground_curl_for_target(target: str, model_name: str, prompt: str, image_data_url: str = "", proxy_url: str = "/v1/chat/completions", visibility: str = "private") -> str:
+def playground_reasoning_fields(effort: str = "", *, compute: bool = False) -> Dict[str, Any]:
+    """Translate a test selection without claiming levels unsupported by workers."""
+    if compute:
+        if effort not in ("", "none", "on"):
+            raise HTTPException(422, "Local compute supports thinking on/off, not effort levels")
+        return {"think": effort == "on"}
+    if not effort:
+        return {}
+    if not reasoning.clean(effort):
+        raise HTTPException(422, "Invalid reasoning effort")
+    return {"reasoning_effort": effort}
+
+
+def build_playground_curl_for_target(target: str, model_name: str, prompt: str, image_data_url: str = "", proxy_url: str = "/v1/chat/completions", visibility: str = "private", reasoning_effort: str = "") -> str:
     target_type, target_name = parse_playground_target(target)
     if target_type == "compute":
         if target_name != "local" or model_name not in compute_playground_models():
             raise HTTPException(status_code=404, detail="Compute model is not ready on a connected worker")
         if image_data_url:
             raise HTTPException(status_code=400, detail="CPU compute models in this catalog do not support images")
-        payload = {"model": model_name, "stream": False, "think": False, "max_tokens": 128,
+        payload = {"model": model_name, "stream": False, **playground_reasoning_fields(reasoning_effort, compute=True), "max_tokens": 512 if reasoning_effort == "on" else 128,
                    "messages": build_playground_messages(prompt)}
         if visibility == "public":
             payload["aiproxy_visibility"] = "public"
@@ -1697,7 +1710,8 @@ def build_playground_curl_for_target(target: str, model_name: str, prompt: str, 
         if not model_name or model_name not in get_models_for_provider(target_name):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Model '{model_name}' is not configured for provider '{target_name}'")
         payload_model = model_name
-    payload = {"model": payload_model, "messages": build_playground_messages(prompt, image_data_url), "stream": True}
+    payload = {"model": payload_model, "messages": build_playground_messages(prompt, image_data_url), "stream": True,
+               **playground_reasoning_fields(reasoning_effort)}
     return build_curl_command(proxy_url, payload, True)
 
 
@@ -1722,9 +1736,9 @@ def prune_playground_jobs(max_age_seconds: int = 3600) -> None:
                 playground_jobs.pop(job_id, None)
 
 
-async def run_playground_job(job_id: str, target: str, model: str, prompt: str, image_data_url: str, visibility: str = "private") -> None:
+async def run_playground_job(job_id: str, target: str, model: str, prompt: str, image_data_url: str, visibility: str = "private", reasoning_effort: str = "") -> None:
     try:
-        response = await test_playground_target(target, model, prompt, image_data_url=image_data_url, visibility=visibility)
+        response = await test_playground_target(target, model, prompt, image_data_url=image_data_url, visibility=visibility, reasoning_effort=reasoning_effort)
         set_playground_job(job_id, {
             "status": "done",
             "success": bool(response.get("success")),
@@ -1734,31 +1748,36 @@ async def run_playground_job(job_id: str, target: str, model: str, prompt: str, 
             "provider": response.get("provider"),
             "target": target,
             "target_type": response.get("target_type"),
+            "sent_reasoning_effort": response.get("sent_reasoning_effort"),
+            "reasoning_tokens": response.get("reasoning_tokens"),
             "error": None if response.get("success") else response.get("response"),
         })
     except Exception as exc:
+        status_code = exc.status_code if isinstance(exc, HTTPException) else 500
+        message = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
         set_playground_job(job_id, {
             "status": "error",
             "success": False,
-            "result": str(exc),
-            "assistant_text": str(exc),
-            "status_code": 500,
+            "result": message,
+            "assistant_text": message,
+            "status_code": status_code,
             "target": target,
-            "error": str(exc),
+            "error": message,
         })
 
 
-async def test_playground_target(target: str, model_name: str, prompt: str, image_data_url: str = "", visibility: str = "private") -> Dict[str, Any]:
+async def test_playground_target(target: str, model_name: str, prompt: str, image_data_url: str = "", visibility: str = "private", reasoning_effort: str = "") -> Dict[str, Any]:
     target_type, target_name = parse_playground_target(target)
+    fields = {"reasoning_effort": reasoning_effort} if reasoning_effort else {}
     if target_type == "compute":
-        return await test_compute_playground_model(target_name, model_name, prompt, image_data_url, visibility)
+        return await test_compute_playground_model(target_name, model_name, prompt, image_data_url, visibility, **fields)
     if target_type == "group":
-        return await test_group_model(target_name, model_name, prompt, image_data_url=image_data_url)
-    return await test_provider_model(target_name, model_name, prompt, image_data_url=image_data_url)
+        return await test_group_model(target_name, model_name, prompt, image_data_url=image_data_url, **fields)
+    return await test_provider_model(target_name, model_name, prompt, image_data_url=image_data_url, **fields)
 
 
 async def test_compute_playground_model(target: str, model: str, prompt: str,
-                                        image: str = "", visibility: str = "private") -> Dict[str, Any]:
+                                        image: str = "", visibility: str = "private", reasoning_effort: str = "") -> Dict[str, Any]:
     """Use existing WSS compute plane; never bypass per-node trust checks."""
     if target != "local" or model not in compute_playground_models():
         raise HTTPException(404, "Compute model is not ready on a connected worker")
@@ -1769,7 +1788,7 @@ async def test_compute_playground_model(target: str, model: str, prompt: str,
     from compute_plane import endpoints as compute_endpoints, automatic_endpoints, forward, ComputeInferenceError
     from compute_scheduler import order_candidates
 
-    payload = {"model": model, "stream": False, "think": False, "max_tokens": 128,
+    payload = {"model": model, "stream": False, **playground_reasoning_fields(reasoning_effort, compute=True), "max_tokens": 512 if reasoning_effort == "on" else 128,
                "messages": build_playground_messages(prompt)}
     if visibility == "public":
         payload["aiproxy_visibility"] = "public"
@@ -1799,9 +1818,15 @@ async def test_compute_playground_model(target: str, model: str, prompt: str,
     raise HTTPException(503, "Compute workers unavailable: " + "; ".join(failures[-3:]))
 
 
-async def test_provider_model(provider_name: str, model_name: str, prompt: str, image_data_url: str = "") -> Dict[str, Any]:
+async def test_provider_model(provider_name: str, model_name: str, prompt: str, image_data_url: str = "", reasoning_effort: str = "") -> Dict[str, Any]:
+    from quota_manager import UsageReader
     provider = find_provider(provider_name)
-    payload = {"model": model_name, "messages": build_playground_messages(prompt, image_data_url)}
+    fields = playground_reasoning_fields(reasoning_effort)
+    payload = {"model": model_name, "messages": build_playground_messages(prompt, image_data_url), **fields}
+    request_id = uuid.uuid4().hex
+    usage = UsageReader()
+    sent_effort = None
+    dispatched = False
     prompt_text = truncate_text(prompt + ("\n[image attached]" if image_data_url else ""))
     started_monotonic = time.monotonic()
     started_at = datetime.utcnow().isoformat()
@@ -1816,6 +1841,14 @@ async def test_provider_model(provider_name: str, model_name: str, prompt: str, 
                 first_ms = None
         total_ms = (time.monotonic() - started_monotonic) * 1000
         try:
+            observed = usage.finish() or {}
+            insert_provider_attempt(
+                request_id, 1, model_name, provider_name, provider_model, status_code,
+                ("success" if status_code == 200 and not error else "returned_error") if dispatched else "preflight_skip",
+                error, started_at, ended_at, total_ms,
+                requested_reasoning_effort=reasoning_effort or None, sent_reasoning_effort=sent_effort,
+                reasoning_tokens=observed.get("reasoning_tokens"),
+            )
             insert_log(
                 None,
                 "Admin Playground",
@@ -1832,10 +1865,15 @@ async def test_provider_model(provider_name: str, model_name: str, prompt: str, 
                 prompt_text,
                 output,
                 error,
+                request_id=request_id,
             )
         except Exception:
             # Playground logging must never break the admin test request itself.
             pass
+
+    def metrics() -> Dict[str, Any]:
+        return {"sent_reasoning_effort": sent_effort,
+                "reasoning_tokens": (usage.finish() or {}).get("reasoning_tokens")}
 
     if provider is None:
         message = f"Provider '{provider_name}' not found"
@@ -1858,8 +1896,11 @@ async def test_provider_model(provider_name: str, model_name: str, prompt: str, 
     curl_command = build_curl_command(target_url, payload, bool(headers.get("Authorization")))
     try:
         await ensure_provider_token(endpoint)
+        dispatched = True
+        sent_effort = reasoning.requested(payload)
         if api_mode in {"openai_responses", "codex_responses"}:
             response = await send_responses_adapter(endpoint, payload)
+            usage.body(response.content, response.headers.get("content-type", ""))
             first_response_at = datetime.utcnow().isoformat()
             text = response.content.decode("utf-8", errors="replace")
             content_type = response.headers.get("content-type", "")
@@ -1867,7 +1908,7 @@ async def test_provider_model(provider_name: str, model_name: str, prompt: str, 
                 error_text = codex_reauth_message(provider_name)
                 mark_provider_reauth_required(provider_name, error_text)
                 finish_log(response.status_code, model_name, error=error_text, first_response_at=first_response_at)
-                return {"success": False, "provider": provider_name, "status_code": response.status_code, "response": error_text, "assistant_text": error_text, "curl_command": curl_command}
+                return {"success": False, "provider": provider_name, "status_code": response.status_code, "response": error_text, "assistant_text": error_text, "curl_command": curl_command, **metrics()}
             if response.status_code == 200 and not looks_like_html_response(text, content_type):
                 try:
                     parsed = response.json()
@@ -1877,13 +1918,14 @@ async def test_provider_model(provider_name: str, model_name: str, prompt: str, 
                     assistant_text = extract_response_text_from_sse(text) or text
                     output = text
                 finish_log(response.status_code, model_name, output=assistant_text or output, first_response_at=first_response_at)
-                return {"success": True, "provider": provider_name, "status_code": response.status_code, "response": output, "assistant_text": assistant_text, "curl_command": curl_command}
+                return {"success": True, "provider": provider_name, "status_code": response.status_code, "response": output, "assistant_text": assistant_text, "curl_command": curl_command, **metrics()}
             error_text = provider_html_error(api_mode, text) if looks_like_html_response(text, content_type) else text
             finish_log(response.status_code, model_name, error=error_text, first_response_at=first_response_at)
-            return {"success": False, "provider": provider_name, "status_code": response.status_code, "response": error_text, "assistant_text": error_text, "curl_command": curl_command}
+            return {"success": False, "provider": provider_name, "status_code": response.status_code, "response": error_text, "assistant_text": error_text, "curl_command": curl_command, **metrics()}
 
         async with http_client.stream("POST", target_url, json=payload, headers=headers, timeout=PROVIDER_TEST_TIMEOUT_SECONDS) as response:
             body = await response.aread()
+            usage.body(body, response.headers.get("content-type", ""))
             first_response_at = datetime.utcnow().isoformat()
             text = body.decode("utf-8", errors="replace")
             content_type = response.headers.get("content-type", "")
@@ -1891,7 +1933,7 @@ async def test_provider_model(provider_name: str, model_name: str, prompt: str, 
                 error_text = codex_reauth_message(provider_name)
                 mark_provider_reauth_required(provider_name, error_text)
                 finish_log(response.status_code, model_name, error=error_text, first_response_at=first_response_at)
-                return {"success": False, "provider": provider_name, "status_code": response.status_code, "response": error_text, "assistant_text": error_text, "curl_command": curl_command}
+                return {"success": False, "provider": provider_name, "status_code": response.status_code, "response": error_text, "assistant_text": error_text, "curl_command": curl_command, **metrics()}
             if response.status_code == 200 and not looks_like_html_response(text, content_type):
                 try:
                     parsed = json.loads(text)
@@ -1900,22 +1942,22 @@ async def test_provider_model(provider_name: str, model_name: str, prompt: str, 
                     output = text
                 assistant_text = extract_chat_message_text(text)
                 finish_log(response.status_code, model_name, output=assistant_text or output, first_response_at=first_response_at)
-                return {"success": True, "provider": provider_name, "status_code": response.status_code, "response": output, "assistant_text": assistant_text, "curl_command": curl_command}
+                return {"success": True, "provider": provider_name, "status_code": response.status_code, "response": output, "assistant_text": assistant_text, "curl_command": curl_command, **metrics()}
             error_text = provider_html_error(api_mode, text) if looks_like_html_response(text, content_type) else text
             finish_log(response.status_code, model_name, error=error_text, first_response_at=first_response_at)
-            return {"success": False, "provider": provider_name, "status_code": response.status_code, "response": error_text, "assistant_text": error_text, "curl_command": curl_command}
+            return {"success": False, "provider": provider_name, "status_code": response.status_code, "response": error_text, "assistant_text": error_text, "curl_command": curl_command, **metrics()}
     except HTTPException as exc:
         message = str(exc.detail)
         finish_log(int(exc.status_code or 500), model_name, error=message)
-        return {"success": False, "provider": provider_name, "status_code": int(exc.status_code or 500), "response": message, "assistant_text": message, "curl_command": curl_command}
+        return {"success": False, "provider": provider_name, "status_code": int(exc.status_code or 500), "response": message, "assistant_text": message, "curl_command": curl_command, **metrics()}
     except (httpx.ReadTimeout, httpx.ConnectTimeout, httpx.NetworkError) as exc:
         message = str(exc)
         finish_log(502, model_name, error=message)
-        return {"success": False, "provider": provider_name, "status_code": 502, "response": message, "assistant_text": message, "curl_command": curl_command}
+        return {"success": False, "provider": provider_name, "status_code": 502, "response": message, "assistant_text": message, "curl_command": curl_command, **metrics()}
     except Exception as exc:
         message = str(exc)
         finish_log(500, model_name, error=message)
-        return {"success": False, "provider": provider_name, "status_code": 500, "response": message, "assistant_text": message, "curl_command": curl_command}
+        return {"success": False, "provider": provider_name, "status_code": 500, "response": message, "assistant_text": message, "curl_command": curl_command, **metrics()}
 
 
 async def _test_routed_group(group_name: str, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -1931,27 +1973,31 @@ async def _test_routed_group(group_name: str, payload: Dict[str, Any]) -> Dict[s
                 json={**payload, "stream": False, "aiproxy_visibility": "private",
                       "max_tokens": 256}), timeout=PROVIDER_TEST_TIMEOUT_SECONDS)
         with get_db_connection() as conn:
-            row = conn.execute("SELECT provider_name FROM Logs WHERE api_key=? ORDER BY id DESC LIMIT 1",
-                               (key,)).fetchone()
+            row = conn.execute(
+                "SELECT provider_name, " + reasoning.log_columns() +
+                " FROM Logs WHERE api_key=? ORDER BY id DESC LIMIT 1", (key,)
+            ).fetchone()
         output = response.text
         assistant = extract_chat_message_text(output) if response.status_code == 200 else output
         return {"success": response.status_code == 200,
                 "provider": row["provider_name"] if row else "group:" + group_name,
                 "target_type": "group", "status_code": response.status_code,
-                "response": output, "assistant_text": assistant}
+                "response": output, "assistant_text": assistant,
+                **({name: row[name] for name in reasoning.ATTEMPT_FIELDS} if row else {})}
     finally:
         with get_db_connection() as conn:
             conn.execute("DELETE FROM API_Keys WHERE key=?", (key,))
 
 
-async def test_group_model(group_name: str, model_name: str, prompt: str, image_data_url: str = "") -> Dict[str, Any]:
+async def test_group_model(group_name: str, model_name: str, prompt: str, image_data_url: str = "", reasoning_effort: str = "") -> Dict[str, Any]:
     if model_name != group_name:
         message = f"Group playground model must be '{group_name}'"
         return {"success": False, "provider": f"group:{group_name}", "target_type": "group", "status_code": 400, "response": message, "assistant_text": message}
-    payload = {"model": group_name, "messages": build_playground_messages(prompt, image_data_url)}
+    payload = {"model": group_name, "messages": build_playground_messages(prompt, image_data_url),
+               **playground_reasoning_fields(reasoning_effort)}
     from routing_preferences import for_request
     import sys
-    if group_name == "codex" or reasoning.read(sys.modules[__name__], group_name) or for_request(sys.modules[__name__], group_name) is not None:
+    if reasoning_effort or group_name == "codex" or reasoning.read(sys.modules[__name__], group_name) or for_request(sys.modules[__name__], group_name) is not None:
         return await _test_routed_group(group_name, payload)
     prompt_text = truncate_text(prompt + ("\n[image attached]" if image_data_url else ""))
     started_monotonic = time.monotonic()
@@ -2051,7 +2097,7 @@ async def test_group_model(group_name: str, model_name: str, prompt: str, image_
     return {"success": False, "provider": f"group:{group_name}", "target_type": "group", "status_code": 502, "response": last_error or "All group endpoints failed", "assistant_text": last_error or "All group endpoints failed"}
 
 
-async def test_all_provider_models(prompt: str = "Reply with OK.") -> Dict[str, Any]:
+async def test_all_provider_models(prompt: str = "Reply with OK.", reasoning_effort: str = "") -> Dict[str, Any]:
     """Run a tiny playground-style health check against every configured provider.
 
     Each provider is tested with its first configured model so the admin can
@@ -2076,7 +2122,8 @@ async def test_all_provider_models(prompt: str = "Reply with OK.") -> Dict[str, 
                 "response": "Provider has no configured model to test.",
             })
             continue
-        coroutines.append(test_provider_model(provider_name, model_name, prompt))
+        fields = {"reasoning_effort": reasoning_effort} if reasoning_effort else {}
+        coroutines.append(test_provider_model(provider_name, model_name, prompt, **fields))
 
     if not results and not coroutines:
         return {"success": False, "summary": {"total": 0, "passed": 0, "failed": 0}, "results": []}
@@ -2092,7 +2139,7 @@ async def test_all_provider_models(prompt: str = "Reply with OK.") -> Dict[str, 
     return {"success": summary["failed"] == 0, "summary": summary, "results": results}
 
 
-async def test_provider_candidate(name: str, base_url: str, api_key: str, models_text: str, prompt: str = "Reply with OK.") -> Dict[str, Any]:
+async def test_provider_candidate(name: str, base_url: str, api_key: str, models_text: str, prompt: str = "Reply with OK.", reasoning_effort: str = "") -> Dict[str, Any]:
     """Test an unsaved OpenAI-compatible provider candidate from the admin form."""
     clean_name = name.strip() or "candidate-provider"
     clean_base_url = base_url.strip().rstrip("/")
@@ -2111,7 +2158,8 @@ async def test_provider_candidate(name: str, base_url: str, api_key: str, models
         "models": models,
         "api_mode": "openai_chat_completions",
     }
-    payload = {"model": model_name, "messages": [{"role": "user", "content": prompt or "Reply with OK."}], "stream": False}
+    payload = {"model": model_name, "messages": [{"role": "user", "content": prompt or "Reply with OK."}], "stream": False,
+               **playground_reasoning_fields(reasoning_effort)}
     headers = build_provider_headers(provider)
     try:
         target_url = resolve_endpoint_url(provider)
@@ -3418,6 +3466,7 @@ def admin_providers(request: Request, message: Optional[str] = None) -> Any:
         context={
             "providers": providers,
             "message": message,
+            "reasoning_efforts": reasoning.EFFORTS,
             "codex_exists": any(provider.get("name") == "codex" for provider in providers),
         },
     )
@@ -3550,14 +3599,18 @@ async def admin_providers_test(
     api_key: str = Form(""),
     models: str = Form(""),
     prompt: str = Form("Reply with OK."),
+    reasoning_effort: str = Form(""),
 ) -> JSONResponse:
-    result = await test_provider_candidate(name=name, base_url=base_url, api_key=api_key, models_text=models, prompt=prompt)
+    fields = {"reasoning_effort": reasoning_effort} if reasoning_effort else {}
+    result = await test_provider_candidate(name=name, base_url=base_url, api_key=api_key, models_text=models, prompt=prompt, **fields)
     return JSONResponse(result, status_code=200 if result.get("success") else 400)
 
 
 @app.post("/admin/providers/test-all", dependencies=[Depends(verify_admin)])
-async def admin_providers_test_all(prompt: str = Form("Reply with OK.")) -> JSONResponse:
-    result = await test_all_provider_models(prompt=prompt)
+async def admin_providers_test_all(prompt: str = Form("Reply with OK."), reasoning_effort: str = Form("")) -> JSONResponse:
+    playground_reasoning_fields(reasoning_effort)
+    fields = {"reasoning_effort": reasoning_effort} if reasoning_effort else {}
+    result = await test_all_provider_models(prompt=prompt, **fields)
     return JSONResponse(result, status_code=200 if result.get("success") else 207)
 
 
@@ -3662,6 +3715,7 @@ def admin_playground(request: Request, result: Optional[str] = None, provider: O
             "providers": get_providers(),
             "groups": get_groups(),
             "compute_models": compute_playground_models(),
+            "reasoning_efforts": reasoning.EFFORTS,
             "result": result,
             "provider": provider,
             "selected_provider": provider,
@@ -3680,6 +3734,7 @@ async def admin_playground_run_async(
     prompt: str = Form(...),
     image: Optional[UploadFile] = File(None),
     aiproxy_visibility: str = Form("private"),
+    reasoning_effort: str = Form(""),
 ) -> JSONResponse:
     if aiproxy_visibility not in ("private", "public"):
         raise HTTPException(400, "Invalid compute prompt visibility")
@@ -3692,6 +3747,7 @@ async def admin_playground_run_async(
         image_data_url=image_data_url,
         proxy_url=build_aiproxy_chat_completions_url(request),
         visibility=aiproxy_visibility,
+        reasoning_effort=reasoning_effort,
     )
     job_id = uuid.uuid4().hex
     with playground_jobs_lock:
@@ -3701,6 +3757,7 @@ async def admin_playground_run_async(
             "success": None,
             "provider": provider,
             "selected_model": model,
+            "selected_reasoning": reasoning_effort,
             "prompt": prompt,
             "image_filename": image_filename,
             "curl_command": curl_command,
@@ -3712,13 +3769,14 @@ async def admin_playground_run_async(
             "created_at": datetime.utcnow().isoformat(),
             "updated_at": datetime.utcnow().isoformat(),
         }
-    background_tasks.add_task(run_playground_job, job_id, provider, model, prompt, image_data_url, aiproxy_visibility)
+    background_tasks.add_task(run_playground_job, job_id, provider, model, prompt, image_data_url, aiproxy_visibility, reasoning_effort)
     return JSONResponse({
         "ok": True,
         "pending": True,
         "job_id": job_id,
         "provider": provider,
         "selected_model": model,
+        "selected_reasoning": reasoning_effort,
         "prompt": prompt,
         "image_filename": image_filename,
         "curl_command": curl_command,
@@ -3741,10 +3799,11 @@ async def admin_playground_run(
     prompt: str = Form(...),
     image: Optional[UploadFile] = File(None),
     aiproxy_visibility: str = Form("private"),
+    reasoning_effort: str = Form(""),
 ) -> Any:
     try:
         image_data_url, image_filename = await image_upload_to_data_url(image)
-        response = await test_playground_target(provider, model, prompt, image_data_url=image_data_url, visibility=aiproxy_visibility)
+        response = await test_playground_target(provider, model, prompt, image_data_url=image_data_url, visibility=aiproxy_visibility, reasoning_effort=reasoning_effort)
         response["curl_command"] = build_playground_curl_for_target(
             provider,
             model,
@@ -3752,6 +3811,7 @@ async def admin_playground_run(
             image_data_url=image_data_url,
             proxy_url=build_aiproxy_chat_completions_url(request),
             visibility=aiproxy_visibility,
+            reasoning_effort=reasoning_effort,
         )
         error = None if response.get("success") else response.get("response")
     except HTTPException as exc:
@@ -3765,11 +3825,15 @@ async def admin_playground_run(
             "providers": get_providers(),
             "groups": get_groups(),
             "compute_models": compute_playground_models(),
+            "reasoning_efforts": reasoning.EFFORTS,
             "result": response.get("response"),
             "assistant_text": response.get("assistant_text"),
             "curl_command": response.get("curl_command"),
             "provider": response.get("provider"),
             "selected_model": model,
+            "selected_reasoning": reasoning_effort,
+            "sent_reasoning_effort": response.get("sent_reasoning_effort"),
+            "reasoning_tokens": response.get("reasoning_tokens"),
             "status_code": response.get("status_code"),
             "error": error,
             "selected_provider": provider,

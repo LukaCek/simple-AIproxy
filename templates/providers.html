@@ -46,6 +46,14 @@
     </div>
     <div class="flex flex-wrap gap-2">
       <a href="#provider-setup" class="inline-flex items-center rounded-xl bg-slate-900 px-3 py-2 text-sm font-semibold text-white">Add provider</a>
+      <label class="inline-flex items-center gap-2 text-sm">Test reasoning
+        <select id="provider-test-reasoning" class="rounded-xl border border-slate-300 px-2 py-1">
+          <option value="">Default</option>
+          {% for effort in reasoning_efforts %}
+          <option value="{{ effort }}">{{ {'xhigh': 'Extra High', 'none': 'Off (none)'}.get(effort, effort|capitalize) }}</option>
+          {% endfor %}
+        </select>
+      </label>
       <button type="button" id="test-all-providers" title="Tests chat providers only" class="inline-flex items-center rounded-xl border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-800 hover:bg-slate-100">Test all providers</button>
     </div>
   </header>
@@ -503,10 +511,12 @@
     const previousText = button.textContent;
     button.textContent = 'Testing...';
     try {
+      const body = new FormData(form);
+      body.set('reasoning_effort', document.getElementById('provider-test-reasoning').value);
       const response = await fetch('/admin/providers/test', {
         method: 'POST',
         credentials: 'same-origin',
-        body: new FormData(form),
+        body,
         headers: {'Accept': 'application/json'},
       });
       let data;
@@ -560,6 +570,7 @@
     try {
       const body = new FormData();
       body.append('prompt', 'Reply with OK.');
+      body.set('reasoning_effort', document.getElementById('provider-test-reasoning').value);
       const response = await fetch('/admin/providers/test-all', {
         method: 'POST',
         credentials: 'same-origin',

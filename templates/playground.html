@@ -42,6 +42,21 @@
             </div>
           </div>
 
+          <div>
+            <label for="reasoning-effort" class="mb-2 block text-sm font-medium text-slate-700">Reasoning effort</label>
+            <select id="reasoning-effort" name="reasoning_effort" class="w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm">
+              <option value="">Default</option>
+              <option value="on" data-compute-only {% if selected_reasoning == 'on' %}selected{% endif %}>Thinking on</option>
+              {% for effort in reasoning_efforts %}
+              <option value="{{ effort }}" {% if effort != "none" %}data-effort-level{% endif %}
+                {% if selected_reasoning == effort %}selected{% endif %}>
+                {{ {'xhigh': 'Extra High', 'none': 'Off (none)'}.get(effort, effort|capitalize) }}
+              </option>
+              {% endfor %}
+            </select>
+            <p id="reasoning-help" class="mt-1 text-xs text-slate-500">The selected provider must support the effort. A forced group setting still wins.</p>
+          </div>
+
           <div id="compute-visibility" class="hidden rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
             <label class="flex items-start gap-2">
               <input id="compute-public" type="checkbox" name="aiproxy_visibility" value="public" class="mt-1" />
@@ -81,6 +96,8 @@
             <span class="rounded-full bg-slate-100 px-3 py-1">Provider: <strong class="text-slate-800">{{ provider or '-' }}</strong></span>
             <span class="rounded-full bg-slate-100 px-3 py-1">Model: <strong class="text-slate-800">{{ selected_model or '-' }}</strong></span>
             <span class="rounded-full bg-slate-100 px-3 py-1">Status: <strong class="text-slate-800">{{ status_code or '-' }}</strong></span>
+            <span class="rounded-full bg-slate-100 px-3 py-1">Requested reasoning: {{ selected_reasoning or "Default" }}</span>
+            {% if sent_reasoning_effort %}<span class="rounded-full bg-slate-100 px-3 py-1">Sent reasoning: {{ sent_reasoning_effort }}</span>{% endif %}
           </div>
 
           <div class="space-y-3">
@@ -189,9 +206,24 @@
     }
   }
 
+  function updateReasoning(compute) {
+    const reasoning = document.getElementById('reasoning-effort');
+    for (const option of reasoning.options) {
+      option.disabled = (compute && option.hasAttribute('data-effort-level'))
+        || (!compute && option.hasAttribute('data-compute-only'));
+      option.hidden = option.disabled;
+    }
+    if (reasoning.selectedOptions[0]?.disabled) reasoning.value = '';
+    document.getElementById('reasoning-help').textContent = compute
+      ? 'Local workers support thinking on/off. Default is off for a short test.'
+      : 'The selected provider must support the effort. A forced group setting still wins.';
+
+  }
+
   function updateModels() {
     const providerSelect = document.getElementById('provider');
     const compute = providerSelect.value === 'compute:local';
+    updateReasoning(compute);
     document.getElementById('compute-visibility').classList.toggle('hidden', !compute);
     document.getElementById('compute-public').disabled = !compute;
     if (!compute) document.getElementById('compute-public').checked = false;
@@ -246,6 +278,10 @@
         <div class="flex flex-wrap items-center gap-3 text-xs text-slate-500">
           <span class="rounded-full bg-slate-100 px-3 py-1">Provider: <strong class="text-slate-800">${escapeHtml(data.provider || '-')}</strong></span>
           <span class="rounded-full bg-slate-100 px-3 py-1">Model: <strong class="text-slate-800">${escapeHtml(data.selected_model || '-')}</strong></span>
+          <span class="rounded-full bg-slate-100 px-3 py-1">Requested reasoning: <strong class="text-slate-800">${escapeHtml(data.selected_reasoning || 'Default')}</strong></span>
+          ${data.sent_reasoning_effort ? `<span class="rounded-full bg-slate-100 px-3 py-1">Sent reasoning: <strong class="text-slate-800">${escapeHtml(data.sent_reasoning_effort)}</strong></span>` : ''}
+          ${typeof data.reasoning_tokens === 'number' ? `<span class="rounded-full bg-slate-100 px-3 py-1">Reasoning tokens: ${escapeHtml(data.reasoning_tokens)}</span>` : ''}
+
           <span class="rounded-full bg-slate-100 px-3 py-1">Status: <strong class="text-slate-800">${escapeHtml(data.status_code || (pending ? 'pending' : '-'))}</strong></span>
         </div>
         <div class="space-y-3">
@@ -301,6 +337,7 @@
       document.getElementById('provider').value !== 'compute:local');
     document.getElementById('compute-public').disabled =
       document.getElementById('provider').value !== 'compute:local';
+    updateReasoning(document.getElementById('provider').value === 'compute:local');
     installAsyncPlaygroundForm();
   });
 </script>

@@ -3,11 +3,14 @@ import asyncio
 import base64
 import hashlib
 import logging
+import math
+import re
 import sqlite3
 import threading
 import time
 import uuid
 from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote, urlencode, urlparse, urlunparse
@@ -41,6 +44,7 @@ route_counters: Dict[str, int] = {}
 route_counters_lock = threading.Lock()
 provider_cooldowns: Dict[str, float] = {}
 provider_cooldowns_lock = threading.Lock()
+PROVIDER_REPORTED_RETRY_SCOPE = "reported-retry-after"
 playground_jobs: Dict[str, Dict[str, Any]] = {}
 playground_jobs_lock = threading.Lock()
 PROVIDER_TEST_TIMEOUT_SECONDS = 3600.0
@@ -488,29 +492,53 @@ def clear_provider_cooldown(endpoint: Dict[str, Any]) -> None:
     with provider_cooldowns_lock:
         key = provider_cooldown_key(endpoint)
         provider_cooldowns.pop(key, None)
+        provider_cooldowns.pop(f"{PROVIDER_REPORTED_RETRY_SCOPE}::{key}", None)
         provider_cooldowns.pop(f"{FREE_POOL_UNAVAILABLE_SCOPE}::{key}", None)
 
 
-def retry_after_seconds(response: httpx.Response, default_seconds: float) -> float:
-    value = str(response.headers.get("retry-after") or "").strip()
-    if value:
-        try:
-            parsed = float(value)
-        except (TypeError, ValueError):
-            parsed = 0.0
-        if parsed > 0:
-            return parsed
-    return max(0.0, float(default_seconds))
+def reported_retry_after_seconds(response: httpx.Response) -> Optional[float]:
+    value = response.headers.get("retry-after", "").strip()
+    if not value:
+        return None
+    if re.fullmatch(r"[0-9]{1,10}", value):
+        return float(value)
+    try:
+        retry_at = parsedate_to_datetime(value)
+        if retry_at.tzinfo is None:
+            return None
+        return max(0.0, retry_at.timestamp() - time.time())
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
 
 
-def apply_provider_cooldown_from_response(endpoint: Dict[str, Any], response: httpx.Response) -> float:
+def collect_reported_retry(retry_deadlines, endpoint, remaining):
+    if remaining is not None:
+        retry_deadlines.append((time.monotonic() + remaining, endpoint))
+
+
+def reported_provider_retry(retry_deadlines):
+    if not retry_deadlines:
+        return None
+    deadline, endpoint = min(retry_deadlines, key=lambda item: item[0])
+    delay = max(0, math.ceil(deadline - time.monotonic()))
+    return delay, endpoint
+
+
+def apply_provider_cooldown_from_response(
+    endpoint: Dict[str, Any], response: httpx.Response, *, retry_deadlines=None
+) -> float:
     status_code = int(response.status_code)
+    reported = None
     if status_code == 429:
         if endpoint.get("api_mode") == "codex_responses" and "codex_note_error" in globals():
-            # Codex registry applies an account/model-specific reset. Do not add
-            # an independent generic cooldown that could extend the advertised wait.
+            # Codex registry applies an account/model-specific reset.
             return 0
-        seconds = retry_after_seconds(response, PROVIDER_RATE_LIMIT_COOLDOWN_SECONDS)
+        reported = reported_retry_after_seconds(response)
+        seconds = reported if reported is not None else PROVIDER_RATE_LIMIT_COOLDOWN_SECONDS
+        if reported is not None:
+            set_provider_cooldown(endpoint, reported, scope=PROVIDER_REPORTED_RETRY_SCOPE)
+            if retry_deadlines is not None:
+                collect_reported_retry(retry_deadlines, endpoint, reported)
     elif status_code == 408:
         seconds = PROVIDER_TIMEOUT_COOLDOWN_SECONDS
     elif status_code in {500, 502, 503, 504}:
@@ -2928,6 +2956,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
     fallback_client_error = free_pool_can_fallback_bad_request(requested_model, payload, len(endpoints))
     first_client_error: Optional[tuple[int, bytes, str, str, str, str, str]] = None
     unavailable_skip: Optional[tuple[str, str, str]] = None
+    reported_retry_deadlines = []
 
     def timing(first_at: Optional[str] = None) -> tuple[str, Optional[float], float]:
         ended = datetime.utcnow().isoformat()
@@ -3030,6 +3059,9 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
         ) if fallback_client_error else 0.0)
         cooldown_remaining = max(cooldown_remaining, unavailable_remaining)
         if cooldown_remaining > 0:
+            reported = provider_cooldown_remaining(endpoint, scope=PROVIDER_REPORTED_RETRY_SCOPE)
+            if reported > 0 and not unavailable_remaining:
+                collect_reported_retry(reported_retry_deadlines, endpoint, cooldown_remaining)
             shadow.observe_skip(endpoint)
             number, attempt_started_at, attempt_started_monotonic = begin_attempt()
             cooldown_kind = "free-pool unavailable model" if unavailable_remaining > 0 else "provider cooldown"
@@ -3192,7 +3224,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                     record_attempt(number, provider_name, provider_model, response.status_code, "fallback", error_msg, attempt_started_at, attempt_started_monotonic)
                     continue
                 if retry_model or response.status_code in fallback_statuses:
-                    apply_provider_cooldown_from_response(endpoint, response)
+                    apply_provider_cooldown_from_response(endpoint, response, retry_deadlines=reported_retry_deadlines)
                     record_attempt(number, provider_name, provider_model, response.status_code, "fallback", error_msg, attempt_started_at, attempt_started_monotonic)
                     last_error = f"{provider_name} returned {response.status_code}: {error_msg}"
                     continue
@@ -3302,7 +3334,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                 record_attempt(number, provider_name, provider_model, response.status_code, "fallback", error_msg, attempt_started_at, attempt_started_monotonic)
                 continue
             if response.status_code in fallback_statuses:
-                apply_provider_cooldown_from_response(endpoint, response)
+                apply_provider_cooldown_from_response(endpoint, response, retry_deadlines=reported_retry_deadlines)
                 record_attempt(number, provider_name, provider_model, response.status_code, "fallback", error_msg, attempt_started_at, attempt_started_monotonic)
                 last_error = f"{provider_name} returned {response.status_code}: {error_msg}"
                 continue
@@ -3375,6 +3407,16 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
             provider=str(last_endpoint.get("name", "unknown")),
             provider_model=str(last_endpoint.get("model", "unknown")), total_ms=total_ms,
         )
+    reported_retry = reported_provider_retry(reported_retry_deadlines)
+    if reported_retry is not None and not queue_failed:
+        delay, endpoint = reported_retry
+        message = "Provider rate limit reached. Retry after the indicated delay."
+        insert_log(api_key_value, api_key_name, requested_model, requested_model,
+                   str(endpoint.get("name", "unknown")), str(endpoint.get("model", "unknown")),
+                   429, started_at, None, ended_at, first_ms, total_ms, prompt_text, None,
+                   message, request_id=request_id, retry_after_seconds=delay)
+        return JSONResponse({"error": {"message": message, "code": "rate_limit_exceeded"}},
+                            status_code=429, headers={"Retry-After": str(delay)})
     final_status = 422 if unsupported else last_queue_error.status_code if queue_failed else 502
     insert_log(api_key_value, api_key_name, requested_model, requested_model, str(last_endpoint.get("name", "unknown")), str(last_endpoint.get("model", "unknown")), final_status, started_at, None, ended_at, first_ms, total_ms, prompt_text, None, last_error, request_id=request_id)
     if queue_failed:

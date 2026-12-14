@@ -1437,3 +1437,72 @@ def test_adaptive_shadow_preserves_stream_and_json_order(tmp_path, monkeypatch):
             assert d["suggested"]["provider"]=="p2"
             assert d["actual_last_recorded"]["provider"]=="p1"
         assert observer.status()["observer_errors"]==0
+
+
+def test_provider_retry_after_pass_through(tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    from email.utils import format_datetime
+
+    class RateLimited(FakeChatClient):
+        async def send(self, request, stream=False):
+            self.hosts.append(request.url.host)
+            if request.url.host == "success.local":
+                return httpx.Response(200, json={"choices": [{"message": {
+                    "role": "assistant", "content": "fallback"
+                }}]}, request=request)
+            headers = {}
+            if request.url.host == "long.local":
+                headers["Retry-After"] = "900"
+            elif request.url.host == "short.local":
+                headers["Retry-After"] = "300"
+            elif request.url.host == "date.local":
+                headers["Retry-After"] = format_datetime(
+                    datetime.now(UTC) + timedelta(seconds=240), usegmt=True
+                )
+            elif request.url.host == "bad.local":
+                headers["Retry-After"] = "not-a-delay"
+            return httpx.Response(429, json={"error": {"message": "limited"}},
+                                  headers=headers, request=request)
+
+    setup_key_db(tmp_path, monkeypatch)
+    names = ("long", "short", "date", "bad", "none", "success")
+    members = lambda *selected: [{"provider": name, "model": name} for name in selected]
+    desired_config = {
+        "providers": [{"name": name, "url": f"http://{name}.local/v1", "models": [name]}
+                      for name in names],
+        "groups": {
+            name: {"strategy": "fallback", "members": members(*selected)}
+            for name, selected in {
+                "limits": ("long", "short"), "date-only": ("date",),
+                "bad-only": ("bad",), "none-only": ("none",),
+                "fallback-ok": ("short", "success")
+            }.items()
+        },
+    }
+    fake = RateLimited()
+    with TestClient(main.app) as client:
+        monkeypatch.setattr(main, "http_client", fake)
+        main.config_data = desired_config
+
+        def post(model, stream):
+            return client.post("/v1/chat/completions",
+                               headers={"Authorization": "Bearer test-key"},
+                               json={"model": model, "stream": stream,
+                                     "messages": [{"role": "user", "content": "hi"}]})
+
+        for stream in (False, True):
+            main.provider_cooldowns.clear()
+            for model, low, high in (("limits", 295, 300), ("date-only", 235, 240)):
+                response = post(model, stream)
+                assert response.status_code == 429
+                assert low <= int(response.headers["Retry-After"]) <= high
+                attempts = len(fake.hosts)
+                response = post(model, stream)
+                assert response.status_code == 429
+                assert low <= int(response.headers["Retry-After"]) <= high
+                assert len(fake.hosts) == attempts
+            for model in ("bad-only", "none-only"):
+                response = post(model, stream)
+                assert response.status_code == 502
+                assert "Retry-After" not in response.headers
+            assert post("fallback-ok", stream).status_code == 200

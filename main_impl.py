@@ -3381,6 +3381,47 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
             last_error = error_msg
             continue
 
+    return finalize_chat_failure(
+        first_client_error=first_client_error,
+        unavailable_skip=unavailable_skip,
+        timing=timing,
+        api_key_record=api_key_record,
+        requested_model=requested_model,
+        started_at=started_at,
+        prompt_text=prompt_text,
+        request_id=request_id,
+        endpoints=endpoints,
+        last_queue_error=last_queue_error,
+        last_error=last_error,
+        reasoning_skips=reasoning_skips,
+        attempt_no=attempt_no,
+        quota_retry=quota_retry,
+        payload=payload,
+        reported_retry_deadlines=reported_retry_deadlines,
+    )
+
+def finalize_chat_failure(
+    *,
+    first_client_error,
+    unavailable_skip,
+    timing,
+    api_key_record,
+    requested_model,
+    started_at,
+    prompt_text,
+    request_id,
+    endpoints,
+    last_queue_error,
+    last_error,
+    reasoning_skips,
+    attempt_no,
+    quota_retry,
+    payload,
+    reported_retry_deadlines,
+) -> Response:
+    """Finish an exhausted chat route before any response stream has started."""
+    api_key_value = api_key_record["key"]
+    api_key_name = api_key_record["name"] if "name" in api_key_record.keys() else None
     if first_client_error is not None:
         client_status, content, content_type, provider_name, provider_model, error_msg, first_response_at = first_client_error
         ended_at, first_ms, total_ms = timing(first_response_at)
@@ -3424,7 +3465,6 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                                   "X-Compute-Error":last_queue_error.reason}
         raise last_queue_error
     raise HTTPException(status_code=final_status, detail=last_error or "All provider endpoints failed")
-
 
 @app.get("/admin/keys", response_class=HTMLResponse, dependencies=[Depends(verify_admin)])
 def admin_keys(request: Request) -> Any:

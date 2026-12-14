@@ -955,66 +955,23 @@ async def chat_completions(
             last_error = error_msg
             continue
 
-    if first_client_error is not None:
-        client_status, content, content_type, provider_name, provider_model, error_msg, first_response_at = first_client_error
-        ended_at, first_ms, total_ms = timing(first_response_at)
-        public_status = 503 if client_status in {404, 410} else client_status
-        _impl.insert_log(
-            api_key_value, api_key_name, requested_model, requested_model,
-            provider_name, provider_model, public_status, started_at,
-            first_response_at, ended_at, first_ms, total_ms, prompt_text,
-            None, error_msg, request_id=request_id,
-        )
-        if public_status == 503:
-            return _impl.free_pool_unavailable_response()
-        return Response(content, status_code=client_status, media_type=content_type)
-
-    if unavailable_skip is not None:
-        provider_name, provider_model, unavailable_reason = unavailable_skip
-        ended_at, first_ms, total_ms = timing(None)
-        _impl.insert_log(
-            api_key_value, api_key_name, requested_model, requested_model,
-            provider_name, provider_model, 503, started_at, None, ended_at,
-            first_ms, total_ms, prompt_text, None, unavailable_reason, request_id=request_id,
-        )
-        return _impl.free_pool_unavailable_response()
-
-    ended_at, first_ms, total_ms = timing(None)
-    last_endpoint = endpoints[-1] if endpoints else {}
-    queue_failed = last_queue_error is not None and last_error == str(last_queue_error.detail)
-    unsupported = reasoning_skips > 0 and reasoning_skips == attempt_no
-    retry = quota_retry(requested_model, payload) if quota_retry and not queue_failed else None
-    if retry is not None:
-        return _impl.log_codex_quota_retry(
-            retry, api_key_record, requested_model, started_at, request_id=request_id,
-            provider=str(last_endpoint.get("name", "unknown")),
-            provider_model=str(last_endpoint.get("model", "unknown")), total_ms=total_ms,
-        )
-    reported_retry = _impl.reported_provider_retry(reported_retry_deadlines)
-    if reported_retry is not None and not queue_failed:
-        delay, endpoint = reported_retry
-        message = "Provider rate limit reached. Retry after the indicated delay."
-        _impl.insert_log(api_key_value, api_key_name, requested_model, requested_model,
-                         str(endpoint.get("name", "unknown")), str(endpoint.get("model", "unknown")),
-                         429, started_at, None, ended_at, first_ms, total_ms, prompt_text, None,
-                         message, request_id=request_id, retry_after_seconds=delay)
-        return _impl.JSONResponse({"error": {"message": message, "code": "rate_limit_exceeded"}},
-                                  status_code=429, headers={"Retry-After": str(delay)})
-    final_status = 422 if unsupported else last_queue_error.status_code if queue_failed else 502
-    _impl.insert_log(
-        api_key_value, api_key_name, requested_model, requested_model,
-        str(last_endpoint.get("name", "unknown")),
-        str(last_endpoint.get("model", "unknown")), final_status, started_at, None,
-        ended_at, first_ms, total_ms, prompt_text, None, last_error,
+    return _impl.finalize_chat_failure(
+        first_client_error=first_client_error,
+        unavailable_skip=unavailable_skip,
+        timing=timing,
+        api_key_record=api_key_record,
+        requested_model=requested_model,
+        started_at=started_at,
+        prompt_text=prompt_text,
         request_id=request_id,
-    )
-    if queue_failed:
-        last_queue_error.headers={**(last_queue_error.headers or {}),"X-Request-ID":request_id,
-                                  "X-Compute-Error":last_queue_error.reason}
-        raise last_queue_error
-    raise HTTPException(
-        status_code=final_status,
-        detail=last_error or "All provider endpoints failed",
+        endpoints=endpoints,
+        last_queue_error=last_queue_error,
+        last_error=last_error,
+        reasoning_skips=reasoning_skips,
+        attempt_no=attempt_no,
+        quota_retry=quota_retry,
+        payload=payload,
+        reported_retry_deadlines=reported_retry_deadlines,
     )
 
 

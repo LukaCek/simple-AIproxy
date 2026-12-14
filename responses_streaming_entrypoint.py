@@ -391,6 +391,7 @@ async def chat_completions(
     fallback_client_error = _impl.free_pool_can_fallback_bad_request(requested_model, payload, len(endpoints))
     first_client_error: Optional[tuple[int, bytes, str, str, str, str, str]] = None
     unavailable_skip: Optional[tuple[str, str, str]] = None
+    reported_retry_deadlines = []
 
     def timing(first_at: Optional[str] = None) -> tuple[str, Optional[float], float]:
         ended_at = datetime.utcnow().isoformat()
@@ -480,6 +481,9 @@ async def chat_completions(
         ) if fallback_client_error else 0.0)
         cooldown_remaining = max(cooldown_remaining, unavailable_remaining)
         if cooldown_remaining > 0:
+            reported = _impl.provider_cooldown_remaining(endpoint, scope=_impl.PROVIDER_REPORTED_RETRY_SCOPE)
+            if reported > 0 and not unavailable_remaining:
+                _impl.collect_reported_retry(reported_retry_deadlines, endpoint, cooldown_remaining)
             shadow.observe_skip(endpoint)
             number, attempt_started_at, attempt_started_monotonic = begin_attempt()
             cooldown_kind = "free-pool unavailable model" if unavailable_remaining > 0 else "provider cooldown"
@@ -710,7 +714,9 @@ async def chat_completions(
                         buffered_error_content = None
 
             if upstream_status in _FALLBACK_STATUSES:
-                _impl.apply_provider_cooldown_from_response(endpoint, response)
+                _impl.apply_provider_cooldown_from_response(
+                    endpoint, response, retry_deadlines=reported_retry_deadlines
+                )
 
             if upstream_status != 200:
                 content = (
@@ -984,6 +990,16 @@ async def chat_completions(
             provider=str(last_endpoint.get("name", "unknown")),
             provider_model=str(last_endpoint.get("model", "unknown")), total_ms=total_ms,
         )
+    reported_retry = _impl.reported_provider_retry(reported_retry_deadlines)
+    if reported_retry is not None and not queue_failed:
+        delay, endpoint = reported_retry
+        message = "Provider rate limit reached. Retry after the indicated delay."
+        _impl.insert_log(api_key_value, api_key_name, requested_model, requested_model,
+                         str(endpoint.get("name", "unknown")), str(endpoint.get("model", "unknown")),
+                         429, started_at, None, ended_at, first_ms, total_ms, prompt_text, None,
+                         message, request_id=request_id, retry_after_seconds=delay)
+        return _impl.JSONResponse({"error": {"message": message, "code": "rate_limit_exceeded"}},
+                                  status_code=429, headers={"Retry-After": str(delay)})
     final_status = 422 if unsupported else last_queue_error.status_code if queue_failed else 502
     _impl.insert_log(
         api_key_value, api_key_name, requested_model, requested_model,

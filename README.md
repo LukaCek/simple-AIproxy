@@ -329,7 +329,9 @@ Retry/fallback behavior includes:
   sanitized and retried once; unrelated/malformed `400` responses are returned
   to the client instead of blindly falling through.
 - `429` falls back and places that provider+model on a temporary cooldown.
-  Numeric `Retry-After` is respected when present.
+  On HTTP 429, numeric and HTTP-date `Retry-After` values set the cooldown.
+  If no eligible route succeeds, the proxy can return HTTP 429 with the remaining
+  advertised delay. It never schedules a replay or publishes a guessed delay.
   When all applicable Codex routes have a known quota reset, the proxy returns
   a numeric `Retry-After` and an absolute UTC retry time in the error. Logs and
   MCP `request_logs` show both values, whether the rejection happened before

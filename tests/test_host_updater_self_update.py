@@ -136,6 +136,13 @@ def test_origin_mismatch_is_rejected_before_fetch(local):
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux procfs and flock")
 def test_legacy_recovery_stops_only_verified_idle_process(local, tmp_path):
+    # Some Linux sandboxes omit this procfs feature even for our own tasks.
+    # This test needs it to observe the child, just as recovery does.
+    pid = os.getpid()
+    try:
+        Path(f"/proc/{pid}/task/{pid}/children").read_text()
+    except FileNotFoundError:
+        pytest.skip("procfs per-task children files are unavailable")
     directory, _, env = local
     source = (ROOT / "worker/enable-auto-updates.sh").read_text()
     recovery = source.split('python3 - "$1" "$2" <<\'PY\'\n', 1)[1].split("\nPY\n}", 1)[0]

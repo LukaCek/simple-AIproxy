@@ -129,6 +129,7 @@ def init_database() -> None:
         for column, column_type in migrations.items():
             if column not in existing_columns:
                 cursor.execute(f"ALTER TABLE Logs ADD COLUMN {column} {column_type}")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_logs_request_id ON Logs(request_id)")
         cursor.execute(
             """
             CREATE TABLE IF NOT EXISTS ProviderAttempts (
@@ -500,6 +501,10 @@ def retry_after_seconds(response: httpx.Response, default_seconds: float) -> flo
 def apply_provider_cooldown_from_response(endpoint: Dict[str, Any], response: httpx.Response) -> float:
     status_code = int(response.status_code)
     if status_code == 429:
+        if endpoint.get("api_mode") == "codex_responses" and "codex_note_error" in globals():
+            # Codex registry applies an account/model-specific reset. Do not add
+            # an independent generic cooldown that could extend the advertised wait.
+            return 0
         seconds = retry_after_seconds(response, PROVIDER_RATE_LIMIT_COOLDOWN_SECONDS)
     elif status_code == 408:
         seconds = PROVIDER_TIMEOUT_COOLDOWN_SECONDS
@@ -2846,6 +2851,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
     import sys
     preference = routing.for_request(sys.modules[__name__], requested_model)
     queue_budget = routing.QueueBudget(preference, _wait_timeout())
+    quota_retry = globals().get("codex_quota_retry_response")
     if requested_model == "local/auto":
         from compute_plane import automatic_endpoints
         try:
@@ -2855,7 +2861,13 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
         if not candidates:
             raise HTTPException(status_code=404, detail="No worker model supports the requested automatic tier")
     else:
-        candidates = resolve_requested_model(requested_model)
+        try:
+            candidates = resolve_requested_model(requested_model)
+        except HTTPException as exc:
+            retry = quota_retry(requested_model, payload) if quota_retry and exc.status_code == 503 else None
+            if retry is not None:
+                return retry
+            raise
     endpoints = routing.apply(order_candidates(candidates, payload), preference)
     api_key_value = api_key_record["key"]
     api_key_name = api_key_record["name"] if "name" in api_key_record.keys() else None
@@ -3318,8 +3330,12 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
     last_endpoint = endpoints[-1] if endpoints else {}
     queue_failed = last_queue_error is not None and last_error == str(last_queue_error.detail)
     unsupported = reasoning_skips > 0 and reasoning_skips == attempt_no
-    final_status = 422 if unsupported else last_queue_error.status_code if queue_failed else 502
+    retry = quota_retry(requested_model, payload) if quota_retry and not queue_failed else None
+    final_status = 429 if retry is not None else (422 if unsupported else last_queue_error.status_code if queue_failed else 502)
     insert_log(api_key_value, api_key_name, requested_model, requested_model, str(last_endpoint.get("name", "unknown")), str(last_endpoint.get("model", "unknown")), final_status, started_at, None, ended_at, first_ms, total_ms, prompt_text, None, last_error, request_id=request_id)
+    if retry is not None:
+        retry.headers["X-Request-ID"] = request_id
+        return retry
     if queue_failed:
         last_queue_error.headers={**(last_queue_error.headers or {}),"X-Request-ID":request_id,
                                   "X-Compute-Error":last_queue_error.reason}

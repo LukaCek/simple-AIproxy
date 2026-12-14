@@ -2,6 +2,7 @@ import os
 import asyncio
 import base64
 import hashlib
+import logging
 import sqlite3
 import threading
 import time
@@ -125,6 +126,10 @@ def init_database() -> None:
             "prompt": "TEXT",
             "output": "TEXT",
             "stream_outcome": "TEXT NOT NULL DEFAULT 'not_streamed'",
+            "retry_after_seconds": "INTEGER",
+            "retry_at_utc": "TEXT",
+            "quota_limit": "TEXT",
+            "quota_retry_stage": "TEXT",
         }
         for column, column_type in migrations.items():
             if column not in existing_columns:
@@ -846,6 +851,7 @@ def list_logs(limit: int = 200) -> List[Dict[str, Any]]:
             SELECT id, api_key, api_key_name, request_id, requested_model, group_name, provider_name, provider_model,
                    status_code, started_at, first_response_at, ended_at, first_response_ms, total_ms,
                    prompt, output, error, created_at, stream_outcome,
+                   retry_after_seconds, retry_at_utc, quota_limit, quota_retry_stage,
             """ + reasoning.log_columns() + """
             FROM Logs ORDER BY id DESC LIMIT ?
             """,
@@ -890,6 +896,10 @@ def insert_log(
     error: Optional[str],
     request_id: Optional[str] = None,
     stream_outcome: str = "not_streamed",
+    retry_after_seconds: Optional[int] = None,
+    retry_at_utc: Optional[str] = None,
+    quota_limit: Optional[str] = None,
+    quota_retry_stage: Optional[str] = None,
 ) -> None:
     if stream_outcome not in ("not_streamed", "completed", "cancelled", "interrupted"):
         raise ValueError("Unsupported stream outcome")
@@ -900,8 +910,9 @@ def insert_log(
             INSERT INTO Logs (
                 api_key, api_key_name, request_id, requested_model, group_name, provider_name, provider_model,
                 status_code, started_at, first_response_at, ended_at, first_response_ms, total_ms,
-                prompt, output, error, created_at, stream_outcome
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                prompt, output, error, created_at, stream_outcome,
+                retry_after_seconds, retry_at_utc, quota_limit, quota_retry_stage
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 api_key,
@@ -922,9 +933,35 @@ def insert_log(
                 truncate_text(error or "", 4000) if error else None,
                 datetime.utcnow().isoformat(),
                 stream_outcome,
+                retry_after_seconds, retry_at_utc, quota_limit, quota_retry_stage,
             ),
         )
         conn.commit()
+
+
+def log_codex_quota_retry(
+    retry: JSONResponse, api_key_record, requested_model: str, started_at: str, *,
+    request_id: Optional[str] = None, provider: str = "", provider_model: str = "",
+    total_ms: Optional[float] = None,
+) -> JSONResponse:
+    # A cached rejection has no upstream provider attempt. Keep the client's
+    # exact response evidence without storing the rejected request content.
+    stage = "after_attempts" if request_id else "before_dispatch"
+    request_id = request_id or uuid.uuid4().hex
+    try:
+        insert_log(
+            api_key_record["key"], api_key_record["name"] if "name" in api_key_record.keys() else None,
+            requested_model, requested_model, provider, provider_model, 429,
+            started_at, None, datetime.utcnow().isoformat(), None, total_ms, None, None,
+            "Codex quota exhausted for the requested model", request_id=request_id,
+            retry_after_seconds=retry.retry_after_seconds, retry_at_utc=retry.retry_at_utc,
+            quota_limit=retry.quota_limit, quota_retry_stage=stage,
+        )
+    except sqlite3.Error:
+        # Keep the client on the known retry schedule if the log is unavailable.
+        logging.getLogger(__name__).warning("Could not write Codex quota retry metadata")
+    retry.headers["X-Request-ID"] = request_id
+    return retry
 
 
 def insert_provider_attempt(
@@ -2861,12 +2898,13 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
         if not candidates:
             raise HTTPException(status_code=404, detail="No worker model supports the requested automatic tier")
     else:
+        resolution_started_at = datetime.utcnow().isoformat()
         try:
             candidates = resolve_requested_model(requested_model)
         except HTTPException as exc:
             retry = quota_retry(requested_model, payload) if quota_retry and exc.status_code == 503 else None
             if retry is not None:
-                return retry
+                return log_codex_quota_retry(retry, api_key_record, requested_model, resolution_started_at)
             raise
     endpoints = routing.apply(order_candidates(candidates, payload), preference)
     api_key_value = api_key_record["key"]
@@ -3331,11 +3369,14 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
     queue_failed = last_queue_error is not None and last_error == str(last_queue_error.detail)
     unsupported = reasoning_skips > 0 and reasoning_skips == attempt_no
     retry = quota_retry(requested_model, payload) if quota_retry and not queue_failed else None
-    final_status = 429 if retry is not None else (422 if unsupported else last_queue_error.status_code if queue_failed else 502)
-    insert_log(api_key_value, api_key_name, requested_model, requested_model, str(last_endpoint.get("name", "unknown")), str(last_endpoint.get("model", "unknown")), final_status, started_at, None, ended_at, first_ms, total_ms, prompt_text, None, last_error, request_id=request_id)
     if retry is not None:
-        retry.headers["X-Request-ID"] = request_id
-        return retry
+        return log_codex_quota_retry(
+            retry, api_key_record, requested_model, started_at, request_id=request_id,
+            provider=str(last_endpoint.get("name", "unknown")),
+            provider_model=str(last_endpoint.get("model", "unknown")), total_ms=total_ms,
+        )
+    final_status = 422 if unsupported else last_queue_error.status_code if queue_failed else 502
+    insert_log(api_key_value, api_key_name, requested_model, requested_model, str(last_endpoint.get("name", "unknown")), str(last_endpoint.get("model", "unknown")), final_status, started_at, None, ended_at, first_ms, total_ms, prompt_text, None, last_error, request_id=request_id)
     if queue_failed:
         last_queue_error.headers={**(last_queue_error.headers or {}),"X-Request-ID":request_id,
                                   "X-Compute-Error":last_queue_error.reason}

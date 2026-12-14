@@ -354,7 +354,49 @@ def resolve_requested_model(name: str) -> list[dict[str, Any]]:
     return _impl.route_endpoints(name, result)
 
 
-def quota_retry_response(name: str, payload: dict[str, Any]) -> JSONResponse | None:
+class CodexQuotaRetryResponse(JSONResponse):
+    """The same immutable retry evidence is sent to the client and logged."""
+
+    def __init__(self, *, delay: int, deadline: float, limit: str):
+        retry_at = datetime.fromtimestamp(math.ceil(deadline), timezone.utc)
+        self.retry_after_seconds = delay
+        self.retry_at_utc = retry_at.isoformat(timespec="seconds")
+        self.quota_limit = limit
+        message = ("Codex quota exhausted for the requested model. "
+                   f"Earliest retry: {retry_at:%Y-%m-%d %H:%M:%S} UTC.")
+        super().__init__(
+            {"error": {"message": message, "type": "rate_limit_error", "code": "rate_limit_exceeded",
+                       "retry_after_seconds": delay, "retry_at_utc": self.retry_at_utc,
+                       "quota_limit": limit}},
+            status_code=429,
+            headers={"Retry-After": str(delay)},
+        )
+
+
+def _quota_limit_at(db, accounts: set[str], deadline: float, now: float) -> str:
+    """Identify a window only when the cached report supports that deadline."""
+    kinds = set()
+    for account in accounts:
+        try:
+            row = db.execute("SELECT payload,checked_at,error FROM CodexQuota WHERE provider=?", (account,)).fetchone()
+            if not row or row["error"] or not 0 <= now - row["checked_at"] <= 3 * USAGE_REFRESH_SECONDS:
+                return "unknown"
+            payload = json.loads(row["payload"])
+            matched = {w.get("window_seconds") for w in payload.get("windows", [])
+                       if isinstance(w, dict) and w.get("remaining_percent") == 0
+                       and isinstance(w.get("reset_at"), (int, float))
+                       and abs(w["reset_at"] - deadline) < 1}
+            if len(matched) != 1:
+                return "unknown"
+            kinds.update(matched)
+        except (ValueError, TypeError, AttributeError):
+            return "unknown"
+    if len(kinds) != 1:
+        return "unknown"
+    return {18000: "five_hour", 604800: "weekly"}.get(next(iter(kinds)), "other")
+
+
+def quota_retry_response(name: str, payload: dict[str, Any]) -> CodexQuotaRetryResponse | None:
     """Return a retry only if all matching routes are blocked by known Codex resets."""
     from reasoning_policy import get_override, read, supports
     if name == "local/auto":
@@ -376,16 +418,17 @@ def quota_retry_response(name: str, payload: dict[str, Any]) -> JSONResponse | N
                 ).fetchall()
                 if not rows or any(row["reason"] != "quota_reset_known" for row in rows):
                     return None
-                deadlines.append(max(row["until_at"] for row in rows))
+                deadlines.append((max(row["until_at"] for row in rows), endpoint["name"]))
+            deadline = min(until for until, _ in deadlines)
+            accounts = {name for until, name in deadlines if until == deadline}
+            try:
+                limit = _quota_limit_at(db, accounts, deadline, now)
+            except Exception:
+                limit = "unknown"
     except Exception:
         return None
-    delay = max(1, math.ceil(min(deadlines) - now))
-    return JSONResponse(
-        {"error": {"message": "Codex quota exhausted for the requested model. Retry after the quota resets.",
-                   "type": "rate_limit_error", "code": "rate_limit_exceeded"}},
-        status_code=429,
-        headers={"Retry-After": str(delay)},
-    )
+    delay = max(1, math.ceil(deadline - now))
+    return CodexQuotaRetryResponse(delay=delay, deadline=deadline, limit=limit)
 
 
 def provider_headers(endpoint: dict[str, Any]) -> dict[str, str]:

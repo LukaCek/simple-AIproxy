@@ -126,18 +126,26 @@ async def test_quota_retry_uses_last_breached_window_then_earliest_eligible_acco
     async def usage(account):
         wait = 2 * 86400 if account == "pro" else 3 * 3600
         return {"limit_reached": True, "windows": [
-            {"remaining_percent": 0, "reset_at": now + 4 * 3600 if account == "pro" else now + wait},
-            {"remaining_percent": 0 if account == "pro" else 5, "reset_at": now + 2 * 86400},
+            {"remaining_percent": 0, "reset_at": now + 4 * 3600 if account == "pro" else now + wait,
+             "window_seconds": 18000},
+            {"remaining_percent": 0 if account == "pro" else 5, "reset_at": now + 2 * 86400,
+             "window_seconds": 604800},
         ]}
 
     monkeypatch.setattr(registry, "_original_usage_fetch", usage)
     await registry.refresh_usage("pro")
     await registry.refresh_usage("basic")
-    assert registry.quota_retry_response("codex", {}).headers["retry-after"] == "10800"
+    retry = registry.quota_retry_response("codex", {})
+    assert retry.headers["retry-after"] == "10800"
+    assert retry.quota_limit == "five_hour"
+    body = json.loads(retry.body)["error"]
+    assert body["retry_after_seconds"] == 10800 and body["retry_at_utc"] == retry.retry_at_utc
+    assert "Earliest retry:" in body["message"] and "UTC." in body["message"]
     with main.config_lock:
         main.config_data["groups"]["codex"]["codex_use_configured_members"] = True
         main.config_data["groups"]["codex"]["members"].pop()
-    assert registry.quota_retry_response("codex", {}).headers["retry-after"] == "172800"
+    retry = registry.quota_retry_response("codex", {})
+    assert retry.headers["retry-after"] == "172800" and retry.quota_limit == "weekly"
 
 
 def test_quota_retry_is_not_invented_when_reset_or_route_is_unknown(registry):
@@ -575,6 +583,23 @@ for path, fields in (
         cached = client.post(path, headers=headers, json=body)
         assert cached.status_code == 429 and 14398 <= int(cached.headers["retry-after"]) <= 14400
         assert len(blocked_calls) == 2, blocked_calls
+        for rejected, stage in ((failed, "after_attempts"), (cached, "before_dispatch")):
+            error = rejected.json()["error"]
+            assert error["retry_after_seconds"] == int(rejected.headers["retry-after"])
+            assert error["quota_limit"] == "unknown" and " UTC." in error["message"]
+            request_id = rejected.headers["x-request-id"]
+            log = next(row for row in _logs(impl, {"limit": 5}) if row["request_id"] == request_id)
+            assert log["status_code"] == 429 and log["quota_retry_stage"] == stage
+            assert log["retry_after_seconds"] == error["retry_after_seconds"]
+            assert log["retry_at_utc"] == error["retry_at_utc"] and log["quota_limit"] == "unknown"
+            dashboard = next(row for row in impl.list_logs() if row["request_id"] == request_id)
+            assert dashboard["modal_payload"]["retry_after_seconds"] == error["retry_after_seconds"]
+            assert not dashboard["prompt"] and not dashboard["output"]
+            attempts = _attempts(impl, {"request_id": request_id})
+            if stage == "before_dispatch":
+                assert not attempts and not log["provider"]
+            else:
+                assert len(attempts) == 2
         with registry._conn() as db:
             db.execute("UPDATE CodexBlocks SET until_at=? WHERE provider='codexMateja'", (time.time() - 1,))
         impl.http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))

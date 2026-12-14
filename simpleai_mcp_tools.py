@@ -400,7 +400,8 @@ def _logs(core, args) -> list[dict]:
         rows = db.execute(
             "SELECT id, request_id, requested_model, group_name, provider_name, "
             "provider_model, status_code, started_at, ended_at, first_response_ms, "
-            "total_ms, created_at, error, api_key_name, stream_outcome, " +
+            "total_ms, created_at, error, api_key_name, stream_outcome, "
+            "retry_after_seconds, retry_at_utc, quota_limit, quota_retry_stage, " +
             log_columns() + " FROM Logs" + clause + " ORDER BY id DESC LIMIT ?", params).fetchall()
     return [{
         "id": r["id"], "request_id": r["request_id"],
@@ -414,6 +415,8 @@ def _logs(core, args) -> list[dict]:
         "started_at": r["started_at"],
         "ended_at": r["ended_at"], "first_response_ms": r["first_response_ms"],
         "total_ms": r["total_ms"], "created_at": r["created_at"],
+        **({key: r[key] for key in ("retry_after_seconds", "retry_at_utc", "quota_limit", "quota_retry_stage")}
+           if r["retry_after_seconds"] is not None else {}),
         "error_category": (
             "stream_cancelled" if r["stream_outcome"] == "cancelled" else
             "stream_interrupted" if r["stream_outcome"] == "interrupted" else

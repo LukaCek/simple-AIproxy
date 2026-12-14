@@ -361,12 +361,13 @@ async def chat_completions(
         if not candidates:
             raise HTTPException(status_code=404, detail="No worker model supports the requested automatic tier")
     else:
+        resolution_started_at = datetime.utcnow().isoformat()
         try:
             candidates = _impl.resolve_requested_model(requested_model)
         except HTTPException as exc:
             retry = quota_retry(requested_model, payload) if quota_retry and exc.status_code == 503 else None
             if retry is not None:
-                return retry
+                return _impl.log_codex_quota_retry(retry, api_key_record, requested_model, resolution_started_at)
             raise
     endpoints = routing.apply(order_candidates(candidates, payload), preference)
     api_key_value = api_key_record["key"]
@@ -977,7 +978,13 @@ async def chat_completions(
     queue_failed = last_queue_error is not None and last_error == str(last_queue_error.detail)
     unsupported = reasoning_skips > 0 and reasoning_skips == attempt_no
     retry = quota_retry(requested_model, payload) if quota_retry and not queue_failed else None
-    final_status = 429 if retry is not None else (422 if unsupported else last_queue_error.status_code if queue_failed else 502)
+    if retry is not None:
+        return _impl.log_codex_quota_retry(
+            retry, api_key_record, requested_model, started_at, request_id=request_id,
+            provider=str(last_endpoint.get("name", "unknown")),
+            provider_model=str(last_endpoint.get("model", "unknown")), total_ms=total_ms,
+        )
+    final_status = 422 if unsupported else last_queue_error.status_code if queue_failed else 502
     _impl.insert_log(
         api_key_value, api_key_name, requested_model, requested_model,
         str(last_endpoint.get("name", "unknown")),
@@ -985,9 +992,6 @@ async def chat_completions(
         ended_at, first_ms, total_ms, prompt_text, None, last_error,
         request_id=request_id,
     )
-    if retry is not None:
-        retry.headers["X-Request-ID"] = request_id
-        return retry
     if queue_failed:
         last_queue_error.headers={**(last_queue_error.headers or {}),"X-Request-ID":request_id,
                                   "X-Compute-Error":last_queue_error.reason}

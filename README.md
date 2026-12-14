@@ -330,6 +330,11 @@ Retry/fallback behavior includes:
   to the client instead of blindly falling through.
 - `429` falls back and places that provider+model on a temporary cooldown.
   Numeric `Retry-After` is respected when present.
+  When all applicable Codex routes have a known quota reset, the proxy returns
+  a numeric `Retry-After` and an absolute UTC retry time in the error. Logs and
+  MCP `request_logs` show both values, whether the rejection happened before
+  dispatch, and the quota window when known. Quota rejections omit prompts and
+  outputs; a cached rejection does not create an upstream attempt.
 - timeouts/network failures and common transient `5xx` responses also use short
   cooldowns so subsequent requests do not immediately hit the same unhealthy
   endpoint.

@@ -239,6 +239,16 @@
       ['TTFT', log.first_response],
       ['Duration', log.duration],
     ];
+    if (log.retry_after_seconds != null) {
+      const limits = {five_hour: '5 hours', weekly: 'Weekly', other: 'Other window', unknown: 'Unknown'};
+      const stages = {before_dispatch: 'Blocked before dispatch', after_attempts: 'After upstream attempts'};
+      fields.push(
+        ['Retry-After sent', String(log.retry_after_seconds) + ' s'],
+        ['Earliest retry (UTC)', log.retry_at_utc],
+        ['Limiting quota', limits[log.quota_limit]],
+        ['Quota rejection', stages[log.quota_retry_stage]]
+      );
+    }
     document.getElementById('modalMeta').innerHTML = fields.map(([label, value]) => metaCard(label, value)).join('');
     document.getElementById('modalPrompt').textContent = valueOrDash(log.prompt);
     document.getElementById('modalOutput').textContent = valueOrDash(log.output);

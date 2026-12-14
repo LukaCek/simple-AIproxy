@@ -52,4 +52,7 @@ _adaptive_router.install(_impl)
 import simpleai_mcp as _simpleai_mcp
 _simpleai_mcp.install(_impl)
 
+import usage_analytics as _usage_analytics
+_usage_analytics.install(_impl)
+
 app = _live.app

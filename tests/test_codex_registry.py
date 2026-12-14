@@ -476,6 +476,44 @@ save_policy("passthrough", "")
 assert "reasoning_policy" not in impl.config_data["groups"]["codex"]
 assert reasoning_call(False, {}).status_code == 200
 assert wire_reasoning[-1] == (None, False)
+
+# Exercise the exact browser form on the production app, both job and HTML.
+page = client.get("/admin/playground", auth=auth)
+assert page.status_code == 200 and 'name="reasoning_effort"' in page.text and "Extra High" in page.text
+for target, model in (("provider:codexMateja", astra), ("group:codex", "codex")):
+    form_data = {"provider": target, "model": model, "prompt": "test", "reasoning_effort": "xhigh"}
+    queued = client.post("/admin/playground/run", auth=auth, data=form_data)
+    assert queued.status_code == 200, queued.text
+    job_id = queued.json()["job_id"]
+    assert '"reasoning_effort": "xhigh"' in queued.json()["curl_command"]
+    done = client.get("/admin/playground/jobs/" + job_id, auth=auth).json()
+    assert done["success"] and done["selected_reasoning"] == "xhigh", done
+    assert done["sent_reasoning_effort"] == "xhigh" and done["reasoning_tokens"] == 3, done
+    assert wire_reasoning[-1] == ({"effort": "xhigh"}, False)
+    sync = client.post("/admin/playground", auth=auth, data=dict(form_data, reasoning_effort="low"))
+    assert sync.status_code == 200, sync.text[:300]
+    assert wire_reasoning[-1] == ({"effort": "low"}, False)
+
+invalid = client.post("/admin/playground/run", auth=auth, data={
+    "provider": "group:codex", "model": "codex", "prompt": "test", "reasoning_effort": "bogus",
+})
+assert invalid.status_code == 422, invalid.text
+logs = _logs(impl, {"model": astra, "limit": 1})
+assert (logs[0]["requested_reasoning_effort"], logs[0]["sent_reasoning_effort"]) == ("low", "low"), logs
+
+# The unsaved provider test must send the native Chat Completions field.
+candidate = client.post("/admin/providers/test", auth=auth, data={
+    "name": "candidate", "base_url": "https://provider.test/v1", "api_key": "test",
+    "models": "candidate-model", "reasoning_effort": "high",
+})
+assert candidate.status_code == 200 and wire_reasoning[-1] == (None, True), candidate.text
+
+from simpleai_mcp_tools import _playground
+import asyncio
+result = asyncio.run(_playground(impl, full_entrypoint.app,
+    {"confirm": True, "model": "codex", "prompt": "test", "reasoning_effort": "xhigh"}))
+assert result["status_code"] == 200 and wire_reasoning[-1] == ({"effort": "xhigh"}, False), result
+
 with registry._conn() as db:
     db.execute("DELETE FROM CodexModels WHERE provider='codexLuka' AND slug=?", (astra,))
 assert {(ep["name"], ep["model"]) for ep in impl.resolve_requested_model("codex")} == {

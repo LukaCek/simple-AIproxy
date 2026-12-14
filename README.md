@@ -203,6 +203,13 @@ endpoints. The new fields contain only labels, effort values and numbers; no
 extra prompt, response or reasoning text is saved. The proxy does not manage
 OpenCode's menu or config.
 
+**Try it in Playground:** the reasoning selector is available when testing a
+provider, group, or local worker. An explicit group test uses normal production
+routing and honors a forced group effort. Local workers expose thinking
+on/off rather than numeric effort levels. The provider test buttons and
+MCP Playground also accept an optional effort; omitted settings retain the
+existing behavior, and audio providers are not part of chat tests.
+
 Important: Codex is not a normal `/v1/chat/completions` backend. The proxy exposes
 `/v1/chat/completions` to clients and translates requests to the Responses
 backend. The production adapter supports normal text, multimodal chat content

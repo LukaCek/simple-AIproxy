@@ -125,6 +125,23 @@ curl -N -sS http://localhost:8000/v1/chat/completions \
   -d '{"model":"codex","stream":true,"messages":[{"role":"user","content":"Say hello"}]}'
 ```
 
+## Optional MCP access to request text
+
+`request_logs` always returns metadata only. In **Admin → MCP → Authorized
+OAuth connections**, select one chat API key next to a trusted private OAuth
+connection and choose **Allow request text**. The grant expires after
+24 hours and can be removed immediately. Revoking the connection also removes
+its text grant. Normal OAuth and legacy bearer tokens have no text access.
+
+That connection can call `read_request_prompt` with an exact `request_id`
+from `request_logs`. It returns only the latest logged user text for that
+key, up to 4,000 characters, with common secret patterns redacted. This is not
+a secret scanner: arbitrary confidential text can still be present. System
+and tool messages, attachments, and replies are not returned. If older logs
+truncated a message list before it could be parsed safely, text is unavailable.
+Allowing access does not change logging or send any inference requests. Refresh
+the client's tools after changing the grant if the tool list was cached.
+
 ## Balanced Codex OAuth profiles
 
 Codex providers use `api_mode: codex_responses`. A minimal two-profile setup is:

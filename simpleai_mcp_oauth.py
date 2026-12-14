@@ -27,6 +27,8 @@ import uuid
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 from fastapi import APIRouter, HTTPException, Request
+
+import mcp_prompt_read
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 router = APIRouter(include_in_schema=False)
@@ -735,15 +737,52 @@ async def admin_connections(req: Request):
     _admin_verified(req)
     setup()
     with _db() as db:
+        mcp_prompt_read.setup(db)
         rows=db.execute("""
-            SELECT c.id,c.name,MAX(t.created_at) AS last_granted,
+            SELECT c.id,c.name,g.api_key_id AS prompt_api_key_id,g.expires_at AS prompt_expires_at,
+                   MAX(t.created_at) AS last_granted,
                    MAX(t.expires_at) AS access_expires,
                    SUM(CASE WHEN t.revoked=0 AND t.expires_at>? THEN 1 ELSE 0 END)
                      AS active_access_tokens
             FROM MCPOAuthClients c JOIN MCPOAuthAccess t ON c.id=t.client_id
+            LEFT JOIN MCPOAuthPromptGrants g ON g.client_id=c.id AND g.expires_at>?
             GROUP BY c.id ORDER BY last_granted DESC LIMIT 100
-        """,(int(time.time()),)).fetchall()
+        """,(int(time.time()),int(time.time()))).fetchall()
     return _json({"connections":[dict(row) for row in rows]})
+
+
+@router.post("/admin/api/mcp/oauth/connections/{client_id}/prompt-access")
+async def admin_prompt_access(req: Request, client_id: str):
+    _admin_verified(req)
+    import simpleai_mcp
+    simpleai_mcp._require_admin_action(req)
+    if not mcp_prompt_read.CLIENT_ID.fullmatch(client_id):
+        raise HTTPException(400, "Invalid connection ID")
+    try:
+        data = await req.json()
+    except ValueError as exc:
+        raise HTTPException(400, "Invalid prompt access request") from exc
+    if not isinstance(data, dict) or set(data) != {"api_key_id"}:
+        raise HTTPException(400, "Provide one chat API key ID or null to revoke")
+    key_id = data["api_key_id"]
+    if key_id is not None and (type(key_id) is not int or not 1 <= key_id <= 2**63 - 1):
+        raise HTTPException(400, "Invalid chat API key ID")
+    with _db() as db:
+        mcp_prompt_read.setup(db)
+        if key_id is None:
+            db.execute("DELETE FROM MCPOAuthPromptGrants WHERE client_id=?", (client_id,))
+            return _json({"revoked": True})
+        now = int(time.time())
+        if not db.execute("SELECT 1 FROM MCPOAuthAccess WHERE client_id=? AND revoked=0 AND expires_at>?",
+                          (client_id, now)).fetchone():
+            raise HTTPException(404, "No active OAuth connection")
+        if not db.execute("SELECT 1 FROM API_Keys WHERE id=?", (key_id,)).fetchone():
+            raise HTTPException(404, "Chat API key not found")
+        expires = now + 86400
+        db.execute("""INSERT INTO MCPOAuthPromptGrants(client_id,api_key_id,expires_at) VALUES (?,?,?)
+                      ON CONFLICT(client_id) DO UPDATE SET api_key_id=excluded.api_key_id,expires_at=excluded.expires_at""",
+                   (client_id, key_id, expires))
+    return _json({"api_key_id": key_id, "expires_at": expires})
 
 
 @router.post("/admin/api/mcp/oauth/connections/{client_id}/revoke")
@@ -761,6 +800,8 @@ async def admin_revoke_connection(req: Request, client_id: str):
         db.execute("UPDATE MCPOAuthRefresh SET revoked=1 WHERE client_id=?",(client_id,))
         db.execute("DELETE FROM MCPOAuthPending WHERE client_id=?",(client_id,))
         db.execute("DELETE FROM MCPOAuthCodes WHERE client_id=?",(client_id,))
+        mcp_prompt_read.setup(db)
+        db.execute("DELETE FROM MCPOAuthPromptGrants WHERE client_id=?", (client_id,))
     return _json({"revoked":True,"client_id":client_id})
 
 

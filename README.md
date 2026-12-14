@@ -240,7 +240,10 @@ Remote MCP clients can call the read-only `codex_usage` tool with an empty
 argument object to retrieve the same live results, including used and remaining
 percentages, reset times, additional limits, credits, and per-profile errors.
 An authorized MCP read or operate connection is required; no proxy API key or
-inference request is needed. Refresh the client's tool list after an upgrade.
+inference request is needed. Refresh the client's tool list after an upgrade. Clients
+that already expose `codex_status` can also read its `usage` field, which contains
+cached per-account percentages, reset timestamps, freshness, and the last
+successful check. This view never refreshes upstream on demand.
 
 The included `omarchy_agent_usage.py` collector converts this response into the
 record consumed by Omarchy's Agents panel. Its configuration supports either a

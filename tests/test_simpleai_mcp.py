@@ -427,3 +427,49 @@ def test_codex_usage_live_read_scope_and_partial_failure(client, monkeypatch):
     assert call(client, key, "codex_usage")["result"]["isError"] is False
     assert len(calls) == 4
     assert call(client, key, "codex_usage", unexpected=True)["result"]["isError"] is True
+
+
+def test_codex_status_exposes_cached_quota_without_new_tool_or_upstream_call(client, monkeypatch):
+    import codex_registry as registry
+    import codex_usage_entrypoint as usage
+
+    monkeypatch.setattr(core, "config_data", {"providers": [
+        {"name": name, "api_mode": "codex_responses", "oauth": True, "access_token": "SECRET_ACCESS"}
+        for name in ("personal", "family", "pending")
+    ] + [{"name": "local"}]})
+    monkeypatch.setattr(registry, "_impl", core)
+    registry.init_schema()
+
+    async def no_call(*args, **kwargs):
+        pytest.fail("codex_status must not make upstream calls")
+
+    monkeypatch.setattr(usage, "fetch_all_codex_usage", no_call)
+    now = time.time()
+    snapshot = {
+        "windows": [
+            {"window_seconds": 18000, "used_percent": 32, "remaining_percent": 68,
+             "reset_at": now + 1400, "label": "PRIVATE_LABEL"},
+            {"window_seconds": 604800, "used_percent": 40, "remaining_percent": 60, "reset_at": now + 172800},
+        ],
+        "additional_rate_limits": [{"name": "PRIVATE_POOL", "windows": [
+            {"window_seconds": 18000, "used_percent": 9, "remaining_percent": 91}]}],
+        "account_id": "PRIVATE_ID",
+    }
+    with registry._conn() as db:
+        db.executemany("INSERT INTO CodexQuota(provider,payload,checked_at,error) VALUES(?,?,?,?)", [
+            ("personal", json.dumps(snapshot), now - 20, None),
+            ("family", json.dumps(snapshot), now - 60, "PRIVATE_UPSTREAM_FAILURE"),
+        ])
+    key = token(client, "read")["token"]
+    response = call(client, key, "codex_status")["result"]
+    result = response["structuredContent"]
+    assert {item["name"] for item in result["providers"]} == {"personal", "family", "pending"}
+    by_account = {item["provider"]: item for item in result["usage"]}
+    personal = by_account["personal"]
+    assert personal["status"] == "current" and personal["checked_at_utc"]
+    assert [(w["label"], w["used_percent"], w["remaining_percent"])
+            for w in personal["windows"]] == [("5 hours", 32, 68), ("Weekly", 40, 60)]
+    assert personal["windows"][0]["reset_utc"] and personal["additional_windows"][0][0]["used_percent"] == 9
+    assert by_account["family"]["status"] == "stale"
+    assert by_account["pending"]["status"] == "unavailable" and not by_account["pending"]["windows"]
+    assert "PRIVATE_" not in json.dumps(response) and "SECRET_ACCESS" not in json.dumps(response)

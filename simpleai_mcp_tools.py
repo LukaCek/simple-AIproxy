@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 import json
+import math
 import re
 import secrets
 import time
@@ -86,7 +87,7 @@ TOOLS = [
     spec("proxy_runtime_logs", "Inspect bounded in-memory proxy Python error categories (not raw Docker stdout/stderr).",
          {"level":{"type":"string","enum":["", "warning","error","critical"]},**LIMIT}),
     spec("error_overview", "Aggregate recent request, provider and worker errors for quick debugging.", {}),
-    spec("codex_status", "Inspect Codex provider account availability and recent error categories; OAuth tokens withheld.", {}),
+    spec("codex_status", "Read Codex account availability, cached subscription usage (5-hour and weekly percentages and reset times), and recent error categories. No inference or external calls.", {}),
     spec("codex_usage", "Fetch live Codex subscription usage for all configured OAuth profiles, including used and remaining percentages, reset times, additional limits and credits. No inference requests; credentials and account IDs withheld.", {}, open_world=True),
     spec("get_operation", "Read the status of an earlier worker model action.", {"operation_id":string("Operation ID",maxlen=40)}, ("operation_id",)),
     spec("inspect_gguf", "Inspect public Hugging Face GGUF repository using pinned SHA256/commit metadata; does not download weights.",
@@ -304,6 +305,70 @@ def _providers(core) -> list[dict]:
                  "oauth_connected": core.oauth_provider_connected(p) if p.get("oauth") else None,
                  "needs_reauth": bool(p.get("oauth_reauth_required"))}
                 for p in entries if isinstance(p, dict)]
+
+
+def _codex_usage_snapshot(core) -> list[dict]:
+    from codex_registry import USAGE_REFRESH_SECONDS, usage_payload
+
+    def finite(value, low, high):
+        return value if type(value) in (float, int) and low <= value <= high and math.isfinite(value) else None
+
+    now = time.time()
+
+    def windows(items):
+        result = []
+        for w in (items[:8] if isinstance(items, list) else []):
+            if not isinstance(w, dict):
+                continue
+            seconds = finite(w.get("window_seconds"), 1, 366 * 86400)
+            used = finite(w.get("used_percent"), 0, 100)
+            remaining = finite(w.get("remaining_percent"), 0, 100)
+            reset = finite(w.get("reset_at"), 1, 253402300799)
+            if seconds is None and used is None and remaining is None and reset is None:
+                continue
+            result.append({
+                "label": {18000: "5 hours", 604800: "Weekly"}.get(seconds, "Other window"),
+                "window_seconds": seconds,
+                "used_percent": used,
+                "remaining_percent": remaining,
+                "reset_at": reset,
+                "reset_utc": datetime.fromtimestamp(reset, timezone.utc).isoformat() if reset else None,
+            })
+        return result
+
+    with core.config_lock:
+        names = [p["name"] for p in core.config_data.get("providers", [])
+                 if isinstance(p, dict) and p.get("api_mode") == "codex_responses"
+                 and isinstance(p.get("name"), str) and p["name"]]
+    result = []
+    for name in names:
+        try:
+            data = usage_payload(name)
+        except Exception:
+            # Do not expose a database exception or raw upstream error.
+            data = {"usage_error": True}
+        checked = finite(data.get("usage_checked_at"), 1, now)
+        main = windows(data.get("windows"))
+        additional = data.get("additional_rate_limits")
+        extra = [windows(pool.get("windows")) for pool in additional[:8]
+                 if isinstance(pool, dict)] if isinstance(additional, list) else []
+        extra = [pool for pool in extra if pool]
+        quota_windows = main + [w for pool in extra for w in pool]
+        if not checked or not quota_windows:
+            state = "unavailable"
+        elif (data.get("usage_error") or now - checked > 3 * USAGE_REFRESH_SECONDS
+              or any(w["reset_at"] and w["reset_at"] <= now for w in quota_windows)):
+            state = "stale"
+        else:
+            state = "current"
+        result.append({
+            "provider": _read_safe(name),
+            "status": state,
+            "checked_at_utc": datetime.fromtimestamp(checked, timezone.utc).isoformat() if checked else None,
+            "windows": main,
+            "additional_windows": extra,
+        })
+    return result
 
 
 def _catalog(compute) -> dict:
@@ -570,6 +635,7 @@ async def execute(name: str, args: dict, app) -> dict:
     if name == "codex_status":
         return {"providers":[p for p in _providers(core)
                              if "codex" in str(p["api_mode"]).lower() or "codex" in p["name"].lower()],
+                "usage":_codex_usage_snapshot(core),
                 "recent_provider_attempts":[a for a in _attempts(core,{"limit":150})
                                             if "codex" in a["provider"].lower()][:50]}
     if name in ("list_models","playground_targets"):

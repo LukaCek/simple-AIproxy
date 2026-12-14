@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 import time
@@ -205,7 +206,10 @@ def record_block(provider: str, model: str, reason: str, until_at: float) -> Non
     with _conn() as db:
         db.execute(
             "INSERT INTO CodexBlocks(provider,slug,reason,until_at) VALUES (?,?,?,?) "
-            "ON CONFLICT(provider,slug) DO UPDATE SET reason=excluded.reason, "
+            "ON CONFLICT(provider,slug) DO UPDATE SET reason=CASE "
+            "WHEN excluded.reason='model_not_found' OR (CodexBlocks.reason!='model_not_found' "
+            "AND excluded.until_at>=CodexBlocks.until_at) THEN excluded.reason "
+            "ELSE CodexBlocks.reason END, "
             "until_at=MAX(CodexBlocks.until_at,excluded.until_at)",
             (provider, model, reason, until_at),
         )
@@ -239,13 +243,15 @@ def note_error(endpoint: dict[str, Any], status_code: int, body: str) -> bool:
         try:
             until = float(reset_at)
         except (ValueError, TypeError):
-            until = time.time() + 60
-        if until <= time.time():
-            until = time.time() + 60
+            until = 0
+        now = time.time()
+        known = math.isfinite(until) and now < until
+        if not known:
+            until = now + 60
         # Account's shared Codex window. Specific additional pools can still be
         # learned from the usage endpoint without claiming per-model guarantees.
         key = "*" if code == "usage_limit_reached" else model
-        record_block(name, key, code or "rate_limit", until)
+        record_block(name, key, "quota_reset_known" if known else (code or "rate_limit"), until)
     return False
 
 
@@ -259,18 +265,7 @@ def note_success(endpoint: dict[str, Any]) -> None:
         )
 
 
-def _eligible(provider: dict[str, Any], model: str, discovered: dict[str, Any]) -> bool:
-    if provider.get("api_mode") != "codex_responses":
-        return True
-    # Fail closed if discovery has never succeeded or the catalog has expired.
-    if model not in discovered.get(str(provider.get("name")), set()):
-        return False
-    if provider.get("oauth_reauth_required"):
-        return False
-    return block_until(str(provider.get("name")), model) <= time.time()
-
-
-def resolve_requested_model(name: str) -> list[dict[str, Any]]:
+def _model_candidates(name: str, *, include_blocked: bool = False) -> list[dict[str, Any]]:
     with _impl.config_lock:
         providers = {
             str(p.get("name")): dict(p)
@@ -283,8 +278,13 @@ def resolve_requested_model(name: str) -> list[dict[str, Any]]:
 
     def endpoint(provider_name: str, model: str) -> list[dict[str, Any]]:
         p = providers.get(provider_name)
-        if p is None or not _eligible(p, model, discovered):
+        if p is None:
             return []
+        if p.get("api_mode") == "codex_responses":
+            if model not in discovered.get(provider_name, set()) or p.get("oauth_reauth_required"):
+                return []
+            if not include_blocked and block_until(provider_name, model) > time.time():
+                return []
         target = _impl.provider_to_endpoint(p, model)
         catalog_entry = next((entry for entry in cached.get(provider_name, []) if entry["slug"] == model), {})
         if p.get("api_mode") == "codex_responses" and "reasoning_efforts" in catalog_entry:
@@ -343,11 +343,49 @@ def resolve_requested_model(name: str) -> list[dict[str, Any]]:
     # account-specific catalog and quota filters.
     from compute_plane import endpoints as compute_endpoints
     result.extend(compute_endpoints(name))
+    # De-duplicate nested group aliases while preserving round robin.
+    return list({(e["name"], e["model"]): e for e in result}.values())
+
+
+def resolve_requested_model(name: str) -> list[dict[str, Any]]:
+    result = _model_candidates(name)
     if not result:
         raise HTTPException(status_code=503, detail=f"No eligible provider for model '{name}' (catalog/usage/access)")
-    # De-duplicate nested group aliases while preserving round robin.
-    unique = {(e["name"], e["model"]): e for e in result}
-    return _impl.route_endpoints(name, list(unique.values()))
+    return _impl.route_endpoints(name, result)
+
+
+def quota_retry_response(name: str, payload: dict[str, Any]) -> JSONResponse | None:
+    """Return a retry only if all matching routes are blocked by known Codex resets."""
+    from reasoning_policy import get_override, read, supports
+    if name == "local/auto":
+        return None
+    effort = get_override(read(_impl, name), payload)
+    candidates = [e for e in _model_candidates(name, include_blocked=True)
+                  if effort is None or supports(e, effort)]
+    if not candidates or any(e.get("api_mode") != "codex_responses" for e in candidates):
+        return None
+    deadlines = []
+    now = time.time()
+    try:
+        with _conn() as db:
+            for endpoint in candidates:
+                rows = db.execute(
+                    "SELECT reason,until_at FROM CodexBlocks "
+                    "WHERE provider=? AND slug IN (?, '*') AND until_at>?",
+                    (endpoint["name"], endpoint["model"], now),
+                ).fetchall()
+                if not rows or any(row["reason"] != "quota_reset_known" for row in rows):
+                    return None
+                deadlines.append(max(row["until_at"] for row in rows))
+    except Exception:
+        return None
+    delay = max(1, math.ceil(min(deadlines) - now))
+    return JSONResponse(
+        {"error": {"message": "Codex quota exhausted for the requested model. Retry after the quota resets.",
+                   "type": "rate_limit_error", "code": "rate_limit_exceeded"}},
+        status_code=429,
+        headers={"Retry-After": str(delay)},
+    )
 
 
 def provider_headers(endpoint: dict[str, Any]) -> dict[str, str]:
@@ -449,9 +487,11 @@ async def refresh_usage(provider_name: str) -> None:
             windows = [w for w in data.get("windows", []) if isinstance(w, dict)]
             breached = [w for w in windows if (w.get("remaining_percent") is not None and w["remaining_percent"] <= 0)]
             resets = [float(w.get("reset_at") or 0) for w in (breached or windows)]
-            future = [ts for ts in resets if ts > time.time()]
+            now = time.time()
+            future = [ts for ts in resets if math.isfinite(ts) and ts > now]
             if future:
-                record_block(provider_name, "*", "usage_limit_reached", max(future))
+                reason = "quota_reset_known" if breached and all(math.isfinite(ts) and ts > 0 for ts in resets) else "usage_limit_reached"
+                record_block(provider_name, "*", reason, max(future))
         with _conn() as db:
             db.execute(
                 "INSERT INTO CodexQuota(provider,payload,checked_at,error) VALUES (?,?,?,NULL) "
@@ -634,6 +674,7 @@ def install(impl: Any) -> None:
             pass
 
     impl.upsert_codex_profile = update_codex_profile
+    impl.codex_quota_retry_response = quota_retry_response
     impl.codex_note_error = note_error
     impl.codex_note_success = note_success
     usage.fetch_codex_usage = cached_usage

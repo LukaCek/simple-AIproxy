@@ -445,6 +445,14 @@ async def track_running_requests(request: Request, call_next: Any) -> Response:
         finish_active_request(active_id)
         raise
 
+    if should_track and request.headers.get("x-simpleai-diagnostics") == "reasoning":
+        request_id = getattr(request.state, "reasoning_request_id", None)
+        if request_id:
+            response.headers["X-Request-ID"] = request_id
+        sent = getattr(request.state, "reasoning_sent_effort", None)
+        if response.status_code == 200 and sent:
+            response.headers["X-SimpleAI-Reasoning-Effort"] = sent
+
     original_iterator = getattr(response, "body_iterator", None)
     if active_id and original_iterator is not None:
         async def tracked_body() -> Any:

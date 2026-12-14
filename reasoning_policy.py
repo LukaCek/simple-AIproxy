@@ -116,3 +116,15 @@ def log_columns(table="Logs"):
 def token_count(ticket):
     usage = ticket.reader.finish() if ticket is not None else None
     return usage.get("reasoning_tokens") if usage is not None else None
+
+
+def observe_dispatch(request, request_id, effort=None, *, status=None):
+    """Expose only allowlisted per-request evidence to an opted-in caller."""
+    headers = getattr(request, "headers", {})
+    state = getattr(request, "state", None)
+    if state is None or headers.get("x-simpleai-diagnostics") != "reasoning":
+        return
+    state.reasoning_request_id = request_id
+    state.reasoning_sent_effort = (
+        clean(effort) if status == 200 else None
+    )

@@ -18,6 +18,7 @@ TEMPLATES = Path(__file__).resolve().parents[1] / "templates"
         ("/admin/providers/codex-device/start", "providers", "Codex sign-in"),
         ("/admin/groups", "groups", "Groups"),
         ("/admin/adaptive-routing", "adaptive-routing", "Adaptive Routing"),
+        ("/admin/usage", "usage", "Usage Analytics"),
         ("/admin/quotas", "quotas", "Quotas"),
         ("/admin/codex-usage", "codex-usage", "Codex Usage"),
         ("/admin/keys", "keys", "API Keys"),

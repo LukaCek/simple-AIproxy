@@ -73,6 +73,11 @@ def usage_of(value):
     if total is None or total>10**12 or (inp is not None and out is not None and inp+out!=total):
         return None
     usage = {"input_tokens":inp,"output_tokens":out,"total_tokens":total}
+    input_details = raw.get("input_tokens_details", raw.get("prompt_tokens_details"))
+    if isinstance(input_details, dict):
+        cached = number(input_details.get("cached_tokens"))
+        if cached is not None and (inp is None or cached <= inp):
+            usage["cached_input_tokens"] = cached
     details = raw.get("output_tokens_details", raw.get("completion_tokens_details"))
     if isinstance(details, dict):
         reasoning_tokens = number(details.get("reasoning_tokens"))

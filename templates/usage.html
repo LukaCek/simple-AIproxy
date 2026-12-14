@@ -1,0 +1,128 @@
+{% extends "layout.html" %}
+{% block content %}
+{% set s=usage.summary %}
+{% set labels={'key':'API key / user','route':'Requested route / group','model':'Requested model','provider':'Final provider','actual_model':'Final model','status':'Outcome','detail':'Key × route × model × provider','requests':'Requests','time':'Total request time','tokens':'Reported tokens','errors':'Failures','latency':'Mean latency','key_id':'Key ID','requested_model':'Requested model','provider_model':'Final model','outcome':'Outcome'} %}
+{% set metrics=[('requests','Requests'),('successful','Success'),('errors','Failed'),('incomplete','Incomplete'),('unknown','Unknown'),('duration_s','Total time (s)'),('avg_ms','Mean (ms)'),('max_ms','Max (ms)'),('avg_ttft_ms','TTFT (ms)'),('attempts','Attempts'),('attempt_seconds','Attempt time (s)'),('reported_attempts','Token reports'),('input_tokens','Input'),('output_tokens','Output'),('cached_input_tokens','Cached input'),('reasoning_tokens','Reasoning'),('total_tokens','Total tokens')] %}
+{% macro n(v) %}{% if v is none %}—{% elif v is integer %}{{ "{:,}".format(v) }}{% else %}{{ "{:,.2f}".format(v) }}{% endif %}{% endmacro %}
+{% macro panel(title,value,note='') %}<div class="ua-box"><small>{{ title }}</small><strong class="ua-kpi">{{ n(value) }}</strong><small>{{ note }}</small></div>{% endmacro %}
+<style>
+.ua-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}
+.ua-box {border:1px solid #333;border-radius:12px;padding:14px;background:#171717;color:#eee;min-width:0}
+.ua-box small,.ua-muted {font-size:12px;color:#b5b5b5}
+.ua-kpi {display:block;font-size:23px;margin:6px 0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.ua-form {display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:12px;align-items:end}
+.ua-form label {display:grid;gap:4px;font-size:12px;color:#c5c5c5}
+.ua-form input,.ua-form select {background:#0e0e0e;color:#eee;border:1px solid #494949;border-radius:6px;padding:7px;min-width:0;width:100%;color-scheme:dark}
+.ua-button {display:inline-block;padding:7px 12px;border:1px solid #555;border-radius:6px;background:#252525;color:#eee;text-decoration:none}
+.ua-button:hover {background:#353535}
+.ua-charts {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:12px}
+.ua-bar-row {display:grid;grid-template-columns:minmax(0,1.4fr) minmax(50px,1fr) auto;gap:8px;align-items:center;margin-top:8px;font-size:12px}
+.ua-bar-label {overflow-wrap:anywhere}
+.ua-track {background:#282828;height:9px;border-radius:4px;overflow:hidden}
+.ua-bar {background:#7fa9dc;height:100%}
+.ua-scroll {overflow:auto}
+.ua-table {border-collapse:collapse;width:100%;font-size:12px;font-variant-numeric:tabular-nums}
+.ua-table th,.ua-table td {text-align:left;padding:9px 10px;border-bottom:1px solid #333;white-space:nowrap}
+.ua-table th {color:#b5b5b5}
+.ua-timeline {height:118px;display:flex;align-items:flex-end;gap:2px;overflow:auto;padding-bottom:4px}
+.ua-tick {flex:1 0 4px;min-width:4px;max-width:30px;background:#7fa9dc;border-radius:2px 2px 0 0}
+.ua-section {margin-top:16px}
+.ua-heading {font-size:17px;font-weight:600;margin-bottom:8px}
+</style>
+<section class="ua-box">
+  <h1 class="ua-heading">Usage Analytics</h1>
+  <p class="ua-muted">Completed request logs and associated provider attempts. UTC: inclusive start, exclusive end. Live requests remain on Logs.</p>
+  <form method="get" action="/admin/usage" class="ua-form" style="margin-top:14px">
+    <label>Start UTC<input type="datetime-local" step="1" name="start" value="{{ usage.start }}" required></label>
+    <label>End UTC<input type="datetime-local" step="1" name="end" value="{{ usage.end }}" required></label>
+    {% for k in ['key','route','model','provider','actual_model','status'] %}
+      <label>{{ labels[k] }}<input name="{{ k }}" value="{{ usage.filters.get(k,'') }}" list="ua-options-{{ k }}" placeholder="All / exact match">
+        <datalist id="ua-options-{{ k }}">
+        {% set col=dimensions[k][0] %}
+        {% for item in usage.breakdowns[k] %}<option value="{{ item[col] }}"{% if k=='key' %} label="{{ item.key_name }}"{% endif %}></option>{% endfor %}
+        </datalist>
+      </label>
+    {% endfor %}
+    <label>Table grouping<select name="by">{% for k in dimensions %}<option value="{{ k }}" {% if usage.by==k %}selected{% endif %}>{{ labels[k] }}</option>{% endfor %}</select></label>
+    <label>Sort / chart metric<select name="sort">{% for k in sorts %}<option value="{{ k }}" {% if usage.sort==k %}selected{% endif %}>{{ labels[k] }}</option>{% endfor %}</select></label>
+    <label>Rows per page<select name="limit">{% for v in [25,50,100,250,500] %}<option {% if usage.limit==v %}selected{% endif %}>{{ v }}</option>{% endfor %}</select></label>
+    <div><button class="ua-button" type="submit">Apply filters</button> <a class="ua-button" href="/admin/usage">Reset</a></div>
+  </form>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
+    {% for d,label in [(1,'Last 24h'),(7,'7 days'),(30,'30 days'),(90,'90 days')] %}<button class="ua-button" type="button" data-days="{{ d }}">{{ label }}</button>{% endfor %}
+    <a class="ua-button" href="{{ url('/admin/usage/data',offset=usage.offset) }}">JSON</a>
+    <a class="ua-button" href="{{ url('/admin/usage/export.csv',offset=usage.offset) }}">CSV (current page)</a>
+  </div>
+</section>
+<div class="ua-grid ua-section">
+  {{ panel('Completed requests',s.requests,'Success: ' ~ s.successful ~ ' · Failed: ' ~ s.errors ~ ' · Incomplete: ' ~ s.incomplete) }}
+  {{ panel('Total request time (seconds)',s.duration_s,s.timed_requests ~ ' timed requests; overlapping durations add up') }}
+  {{ panel('Mean latency (ms)',s.avg_ms,'p50: ' ~ (s.p50_ms|round(1) if s.p50_ms is not none else '—') ~ ' · p95: ' ~ (s.p95_ms|round(1) if s.p95_ms is not none else '—')) }}
+  {{ panel('Mean TTFT (ms)',s.avg_ttft_ms,s.ttft_samples ~ ' measured samples') }}
+  {{ panel('Provider attempts',s.attempts,'Includes retries and preflight records') }}
+  {{ panel('Total attempt time (seconds)',s.attempt_seconds,'Recorded upstream attempt durations') }}
+  {{ panel('Reported total tokens',s.total_tokens,s.reported_attempts ~ ' / ' ~ s.attempts ~ ' attempts with token totals') }}
+  {{ panel('Input tokens',s.input_tokens) }}{{ panel('Output tokens',s.output_tokens) }}
+  {{ panel('Cached input tokens',s.cached_input_tokens,'Subset of input') }}{{ panel('Reasoning tokens',s.reasoning_tokens,'Subset of output') }}
+</div>
+<div class="ua-section">
+  <h2 class="ua-heading">Activity over time ({{ usage.grain }}, UTC)</h2>
+  <div class="ua-charts">
+    {% for field,label in [('requests','Requests'),('duration_s','Request seconds'),('total_tokens','Reported tokens'),('errors','Failed requests')] %}
+    <section class="ua-box"><h3>{{ label }}</h3>
+      {% set ns=namespace(max=0) %}{% for item in usage.timeline %}{% if item.get(field) is not none and item[field]>ns.max %}{% set ns.max=item[field] %}{% endif %}{% endfor %}
+      <div class="ua-timeline" aria-label="{{ label }} timeline">
+        {% for item in usage.timeline %}<div class="ua-tick" title="{{ item.bucket }} UTC: {{ n(item.get(field))|striptags }}" style="height:{{ (100*item[field]/ns.max) if ns.max and item.get(field) is not none and item[field]>0 else 0 }}%"></div>{% endfor %}
+      </div>
+      <p class="ua-muted">{{ usage.timeline[0].bucket if usage.timeline else '' }} – {{ usage.timeline[-1].bucket if usage.timeline else '' }} · peak {{ n(ns.max) }} · hover for values</p>
+    </section>
+    {% endfor %}
+  </div>
+  <details class="ua-box" style="margin-top:12px"><summary>Time series table</summary><div class="ua-scroll"><table class="ua-table"><thead><tr><th>UTC bucket</th>{% for field,label in metrics %}<th>{{ label }}</th>{% endfor %}</tr></thead><tbody>
+  {% for item in usage.timeline %}<tr><td>{{ item.bucket }}</td>{% for field,label in metrics %}<td>{{ n(item.get(field)) }}</td>{% endfor %}</tr>{% endfor %}</tbody></table></div></details>
+</div>
+<div class="ua-section">
+  <h2 class="ua-heading">Breakdowns · {{ labels[usage.sort] }} (top 8 each)</h2>
+  <div class="ua-charts">
+  {% set metric=sorts[usage.sort] %}
+  {% for dim,items in usage.breakdowns.items() %}
+    <section class="ua-box"><h3>{{ labels[dim] }}</h3>
+      {% set col=dimensions[dim][0] %}{% set ns=namespace(max=0) %}{% for item in items %}{% if item[metric] is not none and item[metric]>ns.max %}{% set ns.max=item[metric] %}{% endif %}{% endfor %}
+      {% for item in items %}
+        <div class="ua-bar-row">
+          <a class="ua-bar-label" href="{{ url('/admin/usage', **{dim:item[col], 'offset':0}) }}" title="{{ item[col] }}">{% if dim=='key' %}{{ item.key_name }} · {{ item.key_id[-6:] }}{% else %}{{ item[col] }}{% endif %}</a>
+          <div class="ua-track"><div class="ua-bar" style="width:{{ (100*item[metric]/ns.max) if ns.max and item[metric] is not none and item[metric]>0 else 0 }}%"></div></div><span>{{ n(item[metric]) }}</span>
+        </div>
+      {% else %}<p class="ua-muted">No matching requests.</p>{% endfor %}
+    </section>
+  {% endfor %}
+  </div>
+</div>
+<section class="ua-box ua-section">
+  <h2 class="ua-heading">Detailed usage · {{ labels[usage.by] }}</h2>
+  <p class="ua-muted">Tokens and attempt time include fallback attempts. Final provider/model mean the final logged route. Key names are labels, not personal accounts; distinct key fingerprints separate keys with the same name.</p>
+  <div class="ua-scroll"><table class="ua-table"><thead><tr>{% for col in usage.columns %}<th>{{ labels.get(col,col) }}</th>{% endfor %}{% for field,label in metrics %}<th>{{ label }}</th>{% endfor %}</tr></thead>
+  <tbody>{% for item in usage.table %}<tr>{% for col in usage.columns %}<td>{% if col=='key_id' %}{{ item.key_name }} <small>{{ item.key_id }}</small>{% else %}{{ item[col] }}{% endif %}</td>{% endfor %}{% for field,label in metrics %}<td>{{ n(item[field]) }}</td>{% endfor %}</tr>{% else %}<tr><td>No matching requests.</td></tr>{% endfor %}</tbody></table></div>
+  <div style="margin-top:12px;display:flex;gap:8px;align-items:center">
+    {% if usage.offset %}<a class="ua-button" href="{{ url('/admin/usage',offset=[0,usage.offset-usage.limit]|max) }}">Previous</a>{% endif %}
+    <small>Rows {{ usage.offset+1 if usage.table else 0 }}–{{ usage.offset+usage.table|length }}</small>
+    {% if usage.has_more %}<a class="ua-button" href="{{ url('/admin/usage',offset=usage.offset+usage.limit) }}">Next</a>{% endif %}
+  </div>
+</section>
+{% for title,items,cols in [('Actual upstream provider / model attempts',usage.provider_attempts,['provider','provider_model']),('Reasoning effort: requested vs sent',usage.reasoning,['requested','sent'])] %}
+<section class="ua-box ua-section"><h2 class="ua-heading">{{ title }}</h2><p class="ua-muted">Up to 100 groups; retries and preflight skips are separate from request counts.</p>
+  {% set fields=['attempts','successful_attempts','preflight_skips','http_errors','attempt_seconds','reported_attempts','input_tokens','output_tokens','cached_input_tokens','reasoning_tokens','total_tokens'] %}
+  <div class="ua-scroll"><table class="ua-table"><thead><tr>{% for col in cols+fields %}<th>{{ col|replace('_',' ')|title }}</th>{% endfor %}</tr></thead>
+  <tbody>{% for item in items %}<tr>{% for col in cols %}<td>{{ item[col] }}</td>{% endfor %}{% for col in fields %}<td>{{ n(item[col]) }}</td>{% endfor %}</tr>{% else %}<tr><td>No recorded attempts.</td></tr>{% endfor %}</tbody></table></div>
+</section>
+{% endfor %}
+<p class="ua-muted ua-section">Historical timing and routing come from retained logs. Missing measurements are —, not zero. Requested route can be a routing group or direct alias. No prices or actual billing are inferred.</p>
+<script>
+document.querySelectorAll('[data-days]').forEach(button=>button.addEventListener('click',()=>{
+  const end=new Date(Date.now()+1000),start=new Date(end.getTime()-Number(button.dataset.days)*86400000);
+  document.querySelector('[name=start]').value=start.toISOString().slice(0,19);
+  document.querySelector('[name=end]').value=end.toISOString().slice(0,19);
+  document.querySelector('.ua-form').requestSubmit();
+}));
+</script>
+{% endblock %}

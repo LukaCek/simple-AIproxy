@@ -438,7 +438,8 @@ async def chat_completions(
         health_category: Optional[str] = None,
     ) -> None:
         adaptive_router.outcome(request_id, provider_name, provider_model, action, status_code, health_category)
-        token_count = reasoning.token_count(quota_ticket)
+        observed = (quota_ticket.reader.finish() or {}) if quota_ticket is not None else {}
+        token_count = observed.get("reasoning_tokens")
         shadow_finish(action, status_code, error, health_category)
         _impl.insert_provider_attempt(
             request_id,
@@ -456,6 +457,7 @@ async def chat_completions(
             **({"requested_reasoning_effort": requested_effort} if requested_effort is not None else {}),
             **({"sent_reasoning_effort": sent_effort} if sent_effort is not None else {}),
             **({"reasoning_tokens": token_count} if token_count is not None else {}),
+            **({"reported_usage": observed} if observed else {}),
         )
 
     for endpoint_index, endpoint in enumerate(endpoints):

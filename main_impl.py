@@ -166,6 +166,10 @@ def init_database() -> None:
         for column, kind in zip(reasoning.ATTEMPT_FIELDS, ("TEXT", "TEXT", "INTEGER")):
             if column not in attempt_columns:
                 cursor.execute(f"ALTER TABLE ProviderAttempts ADD COLUMN {column} {kind}")
+        for column in ("input_tokens", "output_tokens", "cached_input_tokens", "total_tokens"):
+            if column not in attempt_columns:
+                cursor.execute(f"ALTER TABLE ProviderAttempts ADD COLUMN {column} INTEGER")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_logs_usage_time ON Logs(created_at)")
         # Health is observational; indexes are shared with the existing audit.
         from provider_health import install_indexes
         install_indexes(conn)
@@ -1009,7 +1013,14 @@ def insert_provider_attempt(
     requested_reasoning_effort: Optional[str] = None,
     sent_reasoning_effort: Optional[str] = None,
     reasoning_tokens: Optional[int] = None,
+    reported_usage: Optional[Dict[str, Any]] = None,
 ) -> None:
+    usage = reported_usage or {}
+
+    def measured(name):
+        value = usage.get(name)
+        return value if type(value) is int and 0 <= value <= 10**12 else None
+
     with get_db_connection() as conn:
         conn.execute(
             """
@@ -1017,8 +1028,9 @@ def insert_provider_attempt(
                 request_id, attempt_no, requested_model, provider_name,
                 provider_model, status_code, action, error, started_at,
                 ended_at, total_ms, created_at, health_category,
-                requested_reasoning_effort, sent_reasoning_effort, reasoning_tokens
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                requested_reasoning_effort, sent_reasoning_effort, reasoning_tokens,
+                input_tokens, output_tokens, cached_input_tokens, total_tokens
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 request_id,
@@ -1037,6 +1049,8 @@ def insert_provider_attempt(
                 reasoning.clean(requested_reasoning_effort),
                 reasoning.clean(sent_reasoning_effort),
                 reasoning_tokens if type(reasoning_tokens) is int and 0 <= reasoning_tokens <= 10**12 else None,
+                measured("input_tokens"), measured("output_tokens"),
+                measured("cached_input_tokens"), measured("total_tokens"),
             ),
         )
         conn.commit()
@@ -1918,6 +1932,7 @@ async def test_provider_model(provider_name: str, model_name: str, prompt: str, 
                 error, started_at, ended_at, total_ms,
                 requested_reasoning_effort=reasoning_effort or None, sent_reasoning_effort=sent_effort,
                 reasoning_tokens=observed.get("reasoning_tokens"),
+                **({"reported_usage": observed} if observed else {}),
             )
             insert_log(
                 None,
@@ -3001,7 +3016,8 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
         health_category: Optional[str] = None,
     ) -> None:
         adaptive_router.outcome(request_id, provider_name, provider_model, action, status_code, health_category)
-        token_count = reasoning.token_count(quota_ticket)
+        observed = (quota_ticket.reader.finish() or {}) if quota_ticket is not None else {}
+        token_count = observed.get("reasoning_tokens")
         shadow_finish(action, status_code, error, health_category)
         attempt_ended_at = datetime.utcnow().isoformat()
         attempt_total_ms = (time.monotonic() - attempt_started_monotonic) * 1000
@@ -3021,6 +3037,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
             **({"requested_reasoning_effort": requested_effort} if requested_effort is not None else {}),
             **({"sent_reasoning_effort": sent_effort} if sent_effort is not None else {}),
             **({"reasoning_tokens": token_count} if token_count is not None else {}),
+            **({"reported_usage": observed} if observed else {}),
         )
 
     for endpoint_index, endpoint in enumerate(endpoints):

@@ -8,7 +8,7 @@
     {% set sections = [
       ('Workspace', [('admin/logs', 'Logs', 'logs'), ('admin/playground', 'Playground', 'play'), ('admin/compute-nodes', 'Compute Nodes', 'nodes')]),
       ('Routing', [('admin/providers', 'Providers', 'bolt'), ('admin/groups', 'Groups', 'groups'), ('admin/adaptive-routing', 'Adaptive Routing', 'branch')]),
-      ('Usage', [('admin/quotas', 'Quotas', 'meter'), ('admin/codex-usage', 'Codex Usage', 'bars')]),
+      ('Usage', [('admin/usage', 'Usage Analytics', 'bars'), ('admin/quotas', 'Quotas', 'meter'), ('admin/codex-usage', 'Codex Usage', 'bars')]),
       ('Settings', [('admin/keys', 'API Keys', 'key'), ('admin/mcp', 'MCP', 'link'), ('admin/config', 'Config Editor', 'settings')])
     ] %}
     {% set page = namespace(title='Admin Console', active=current) %}

@@ -78,6 +78,9 @@ def init_schema() -> None:
         """)
         if "client_version" not in {row["name"] for row in db.execute("PRAGMA table_info(CodexCatalogs)")}:
             db.execute("ALTER TABLE CodexCatalogs ADD COLUMN client_version TEXT")
+        if "reasoning_efforts" not in {row["name"] for row in db.execute("PRAGMA table_info(CodexModels)")}:
+            db.execute("ALTER TABLE CodexModels ADD COLUMN reasoning_efforts TEXT")
+            db.execute("UPDATE CodexCatalogs SET etag=NULL")
 
 
 def _release_cache() -> tuple[str, float]:
@@ -138,10 +141,13 @@ def parse_models(data: Any) -> list[dict[str, Any]]:
         if str(item.get("visibility") or "list").lower() in {"hide", "hidden"}:
             continue
         found.add(slug)
+        from reasoning_policy import levels
         result.append({
             "slug": slug,
             "display_name": str(item.get("display_name") or slug)[:160],
             "is_default": bool(item.get("is_default")),
+            **({"reasoning_efforts": levels(item["supported_reasoning_levels"])}
+               if isinstance(item.get("supported_reasoning_levels"), list) else {}),
         })
     return result
 
@@ -155,10 +161,17 @@ def catalog_models(provider: str) -> list[dict[str, Any]]:
             if not info or not info["updated_at"] or time.time() - info["updated_at"] > CATALOG_STALE_SECONDS:
                 return []
             rows = db.execute(
-                "SELECT slug, display_name, is_default FROM CodexModels "
+                "SELECT slug, display_name, is_default, reasoning_efforts FROM CodexModels "
                 "WHERE provider=? ORDER BY position", (provider,)
             ).fetchall()
-            return [dict(row) for row in rows]
+            result = []
+            for row in rows:
+                model = dict(row)
+                raw = model.pop("reasoning_efforts")
+                if raw:
+                    model["reasoning_efforts"] = json.loads(raw)
+                result.append(model)
+            return result
     except Exception:
         return []
 
@@ -272,7 +285,13 @@ def resolve_requested_model(name: str) -> list[dict[str, Any]]:
         p = providers.get(provider_name)
         if p is None or not _eligible(p, model, discovered):
             return []
-        return [_impl.provider_to_endpoint(p, model)]
+        target = _impl.provider_to_endpoint(p, model)
+        catalog_entry = next((entry for entry in cached.get(provider_name, []) if entry["slug"] == model), {})
+        if p.get("api_mode") == "codex_responses" and "reasoning_efforts" in catalog_entry:
+            target["model_metadata"] = {
+                **target["model_metadata"], "reasoning_efforts": catalog_entry["reasoning_efforts"]
+            }
+        return [target]
 
     def pool(model: str) -> list[dict[str, Any]]:
         return [
@@ -388,9 +407,11 @@ async def refresh_catalog(provider_name: str) -> None:
             )
             db.execute("DELETE FROM CodexModels WHERE provider=?", (provider_name,))
             db.executemany(
-                "INSERT INTO CodexModels(provider,slug,display_name,position,is_default) "
-                "VALUES (?,?,?,?,?)",
-                [(provider_name, m["slug"], m["display_name"], i, int(m["is_default"])) for i, m in enumerate(models)],
+                "INSERT INTO CodexModels(provider,slug,display_name,position,is_default,reasoning_efforts) "
+                "VALUES (?,?,?,?,?,?)",
+                [(provider_name, m["slug"], m["display_name"], i, int(m["is_default"]),
+                  json.dumps(m["reasoning_efforts"]) if "reasoning_efforts" in m else None)
+                 for i, m in enumerate(models)],
             )
             # An actual catalog change may make previously rejected models available.
             if etag != next_etag:

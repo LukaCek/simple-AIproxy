@@ -23,6 +23,7 @@ from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
 import background_jobs
+import reasoning_policy as reasoning
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.yml"
@@ -151,6 +152,10 @@ def init_database() -> None:
             "CREATE INDEX IF NOT EXISTS idx_provider_attempts_request_id "
             "ON ProviderAttempts(request_id, attempt_no)"
         )
+        attempt_columns = {row[1] for row in cursor.execute("PRAGMA table_info(ProviderAttempts)")}
+        for column, kind in zip(reasoning.ATTEMPT_FIELDS, ("TEXT", "TEXT", "INTEGER")):
+            if column not in attempt_columns:
+                cursor.execute(f"ALTER TABLE ProviderAttempts ADD COLUMN {column} {kind}")
         # Health is observational; indexes are shared with the existing audit.
         from provider_health import install_indexes
         install_indexes(conn)
@@ -166,12 +171,14 @@ def load_config() -> Dict[str, Any]:
         from routing_preferences import validate_config
         data = normalize_config_schema(data)
         validate_config(data)
+        reasoning.validate(data)
         return data
 
 
 def save_config(data: Dict[str, Any]) -> None:
     from routing_preferences import validate_config
     validate_config(data)
+    reasoning.validate(data)
     with config_lock:
         with open(CONFIG_PATH, "w", encoding="utf-8") as handle:
             yaml.safe_dump(data, handle, sort_keys=False)
@@ -833,7 +840,8 @@ def list_logs(limit: int = 200) -> List[Dict[str, Any]]:
             """
             SELECT id, api_key, api_key_name, request_id, requested_model, group_name, provider_name, provider_model,
                    status_code, started_at, first_response_at, ended_at, first_response_ms, total_ms,
-                   prompt, output, error, created_at, stream_outcome
+                   prompt, output, error, created_at, stream_outcome,
+            """ + reasoning.log_columns() + """
             FROM Logs ORDER BY id DESC LIMIT ?
             """,
             (limit,),
@@ -928,6 +936,9 @@ def insert_provider_attempt(
     total_ms: Optional[float],
     *,
     health_category: Optional[str] = None,
+    requested_reasoning_effort: Optional[str] = None,
+    sent_reasoning_effort: Optional[str] = None,
+    reasoning_tokens: Optional[int] = None,
 ) -> None:
     with get_db_connection() as conn:
         conn.execute(
@@ -935,8 +946,9 @@ def insert_provider_attempt(
             INSERT INTO ProviderAttempts (
                 request_id, attempt_no, requested_model, provider_name,
                 provider_model, status_code, action, error, started_at,
-                ended_at, total_ms, created_at, health_category
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ended_at, total_ms, created_at, health_category,
+                requested_reasoning_effort, sent_reasoning_effort, reasoning_tokens
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 request_id,
@@ -952,6 +964,9 @@ def insert_provider_attempt(
                 total_ms,
                 datetime.utcnow().isoformat(),
                 health_category if health_category in ("timeout", "network") else None,
+                reasoning.clean(requested_reasoning_effort),
+                reasoning.clean(sent_reasoning_effort),
+                reasoning_tokens if type(reasoning_tokens) is int and 0 <= reasoning_tokens <= 10**12 else None,
             ),
         )
         conn.commit()
@@ -1125,6 +1140,7 @@ def get_groups() -> List[Dict[str, Any]]:
                     "strategy": group.get("strategy", "round_robin"),
                     "members": members if isinstance(members, list) else [],
                     "routing_preferences": describe(config_data, group_name),
+                    **({"reasoning_policy": group["reasoning_policy"]} if group.get("reasoning_policy") else {}),
                     **({"codex_member_mode": "configured" if codex_group_has_explicit_members(group_name, group)
                         else "automatic"} if group_name == "codex" else {}),
                 }
@@ -1184,7 +1200,11 @@ def group_has_cycle(candidate_name: str, members: List[Dict[str, str]], groups: 
     return False
 
 
-def save_group(group_name: str, description: str, strategy: str, members: List[Dict[str, str]], original_name: Optional[str] = None) -> None:
+def save_group(
+    group_name: str, description: str, strategy: str, members: List[Dict[str, str]],
+    original_name: Optional[str] = None, *, reasoning_mode: Optional[str] = None,
+    reasoning_effort: Optional[str] = None,
+) -> None:
     clean_name = group_name.strip()
     if not clean_name:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Group name is required")
@@ -1221,6 +1241,12 @@ def save_group(group_name: str, description: str, strategy: str, members: List[D
             # used by the group picker, not the legacy models in config.yml.
             if model_name not in get_models_for_provider(provider_name):
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Model '{model_name}' is not available on provider '{provider_name}'")
+        previous = groups.get(original_name or clean_name) or {}
+        try:
+            policy = (previous.get("reasoning_policy") if reasoning_mode is None
+                      else reasoning.normalize(reasoning_mode, reasoning_effort))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
         if group_has_cycle(clean_name, members, groups):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Group '{clean_name}' cannot contain itself, directly or through another group")
         if original_name and original_name != clean_name:
@@ -1236,6 +1262,8 @@ def save_group(group_name: str, description: str, strategy: str, members: List[D
             "strategy": clean_strategy,
             "members": members,
         }
+        if policy:
+            groups[clean_name]["reasoning_policy"] = policy
         if clean_name == "codex":
             # A deliberate save opts this legacy built-in pool into explicit routing.
             groups[clean_name]["codex_use_configured_members"] = True
@@ -1923,7 +1951,7 @@ async def test_group_model(group_name: str, model_name: str, prompt: str, image_
     payload = {"model": group_name, "messages": build_playground_messages(prompt, image_data_url)}
     from routing_preferences import for_request
     import sys
-    if group_name == "codex" or for_request(sys.modules[__name__], group_name) is not None:
+    if group_name == "codex" or reasoning.read(sys.modules[__name__], group_name) or for_request(sys.modules[__name__], group_name) is not None:
         return await _test_routed_group(group_name, payload)
     prompt_text = truncate_text(prompt + ("\n[image attached]" if image_data_url else ""))
     started_monotonic = time.monotonic()
@@ -2787,6 +2815,10 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
     request_id = uuid.uuid4().hex
     import adaptive_router
     adaptive_router.observe(requested_model, endpoints, payload, request_id, preference=preference)
+    requested_effort = reasoning.requested(payload)
+    override_effort = reasoning.get_override(reasoning.read(sys.modules[__name__], requested_model), payload)
+    sent_effort = None
+    reasoning_skips = 0
     attempt_no = 0
     started_monotonic = time.monotonic()
     started_at = datetime.utcnow().isoformat()
@@ -2841,6 +2873,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
         health_category: Optional[str] = None,
     ) -> None:
         adaptive_router.outcome(request_id, provider_name, provider_model, action, status_code, health_category)
+        token_count = reasoning.token_count(quota_ticket)
         shadow_finish(action, status_code, error, health_category)
         attempt_ended_at = datetime.utcnow().isoformat()
         attempt_total_ms = (time.monotonic() - attempt_started_monotonic) * 1000
@@ -2857,6 +2890,9 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
             attempt_ended_at,
             attempt_total_ms,
             **({"health_category": health_category} if health_category else {}),
+            **({"requested_reasoning_effort": requested_effort} if requested_effort is not None else {}),
+            **({"sent_reasoning_effort": sent_effort} if sent_effort is not None else {}),
+            **({"reasoning_tokens": token_count} if token_count is not None else {}),
         )
 
     for endpoint_index, endpoint in enumerate(endpoints):
@@ -2864,7 +2900,17 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
             continue
         provider_name = str(endpoint.get("name", "unknown"))
         provider_model = str(endpoint.get("model") or "")
-        provider_payload = prepare_provider_chat_payload(payload, endpoint, provider_model)
+        sent_effort = None
+        if override_effort is not None and not reasoning.supports(endpoint, override_effort):
+            number, attempt_started_at, attempt_started_monotonic = begin_attempt()
+            reasoning_skips += 1
+            last_error = f"No eligible provider in this group supports reasoning effort '{override_effort}'"
+            record_attempt(number, provider_name, provider_model, None, "reasoning_skip",
+                           last_error, attempt_started_at, attempt_started_monotonic)
+            continue
+        provider_payload = prepare_provider_chat_payload(
+            reasoning.apply(payload, override_effort) if override_effort is not None else payload, endpoint, provider_model
+        )
         if endpoint.get("api_mode") == "compute_worker":
             # Validate request controls before the generic provider fallback
             # handler, so malformed think/budget fields return HTTP 400.
@@ -2931,7 +2977,8 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                 pooled_compute_indices.update(range(endpoint_index + 1, endpoint_index + len(pool)))
 
                 def selected(worker):
-                    nonlocal endpoint, provider_name, provider_model
+                    nonlocal endpoint, provider_name, provider_model, sent_effort
+                    sent_effort = reasoning.requested(provider_payload)
                     endpoint = worker
                     provider_name = str(worker.get("name", "unknown"))
                     provider_model = str(worker.get("model") or "")
@@ -2996,6 +3043,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                 return output
             if api_mode in {"openai_responses", "codex_responses"}:
                 quota_ticket = quota.observe_start(endpoint, provider_payload)
+                sent_effort = reasoning.requested(provider_payload)
                 response = await send_responses_adapter(endpoint, provider_payload)
                 quota.observe_response(quota_ticket, response)
                 shadow_retry_hint = shadow.response_hint(response)
@@ -3056,6 +3104,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
             target_url = resolve_endpoint_url(endpoint)
             request_obj = http_client.build_request("POST", target_url, json=provider_payload, headers=headers)
             quota_ticket = quota.observe_start(endpoint, provider_payload)
+            sent_effort = reasoning.requested(provider_payload)
             response = await http_client.send(request_obj, stream=True)
             quota.observe_response(quota_ticket, response)
             shadow_retry_hint = shadow.response_hint(response)
@@ -3103,8 +3152,6 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                             error_msg = "Upstream stream interrupted"
                             raise
                         finally:
-                            shadow_finish("success" if stream_outcome == "completed" else
-                                          "stream_error" if stream_outcome == "interrupted" else "stream_cancelled", 200)
                             await response.aclose()
                             if stream_outcome == "completed":
                                 clear_provider_cooldown(endpoint)
@@ -3218,13 +3265,14 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
     ended_at, first_ms, total_ms = timing(None)
     last_endpoint = endpoints[-1] if endpoints else {}
     queue_failed = last_queue_error is not None and last_error == str(last_queue_error.detail)
-    final_status = last_queue_error.status_code if queue_failed else 502
+    unsupported = reasoning_skips > 0 and reasoning_skips == attempt_no
+    final_status = 422 if unsupported else last_queue_error.status_code if queue_failed else 502
     insert_log(api_key_value, api_key_name, requested_model, requested_model, str(last_endpoint.get("name", "unknown")), str(last_endpoint.get("model", "unknown")), final_status, started_at, None, ended_at, first_ms, total_ms, prompt_text, None, last_error, request_id=request_id)
     if queue_failed:
         last_queue_error.headers={**(last_queue_error.headers or {}),"X-Request-ID":request_id,
                                   "X-Compute-Error":last_queue_error.reason}
         raise last_queue_error
-    raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=last_error or "All provider endpoints failed")
+    raise HTTPException(status_code=final_status, detail=last_error or "All provider endpoints failed")
 
 
 @app.get("/admin/keys", response_class=HTMLResponse, dependencies=[Depends(verify_admin)])
@@ -3242,6 +3290,20 @@ async def admin_keys_new(name: str = Form(...)) -> RedirectResponse:
 async def admin_keys_delete(key_id: int) -> RedirectResponse:
     delete_api_key(key_id)
     return RedirectResponse(url="/admin/keys", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@app.get("/admin/logs/attempts", dependencies=[Depends(verify_admin)])
+def admin_log_provider_attempts(request_id: str) -> JSONResponse:
+    if len(request_id) != 32 or any(ch not in "0123456789abcdef" for ch in request_id):
+        raise HTTPException(400, "Invalid request ID")
+    with get_db_connection() as conn:
+        rows = conn.execute(
+            "SELECT attempt_no, provider_name, provider_model, action, status_code, "
+            + ", ".join(reasoning.ATTEMPT_FIELDS)
+            + " FROM ProviderAttempts WHERE request_id=? ORDER BY attempt_no LIMIT 100",
+            (request_id,),
+        ).fetchall()
+    return JSONResponse({"attempts": [dict(row) for row in rows]}, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/admin/logs", response_class=HTMLResponse, dependencies=[Depends(verify_admin)])
@@ -3283,7 +3345,8 @@ def admin_groups(request: Request, message: Optional[str] = None) -> Any:
     return templates.TemplateResponse(
         request=request,
         name="groups.html",
-        context={"groups": get_groups(), "providers": providers, "message": message},
+        context={"groups": get_groups(), "providers": providers, "message": message,
+                 "reasoning_efforts": reasoning.EFFORTS},
     )
 
 
@@ -3312,9 +3375,12 @@ async def admin_groups_add(
     member_model: List[str] = Form(default=[]),
     member_type: List[str] = Form(default=[]),
     member_group: List[str] = Form(default=[]),
+    reasoning_mode: Optional[str] = Form(None),
+    reasoning_effort: Optional[str] = Form(None),
 ) -> RedirectResponse:
     members = normalize_group_members(member_provider, member_model, member_type, member_group)
-    save_group(name, description, strategy, members)
+    save_group(name, description, strategy, members,
+               reasoning_mode=reasoning_mode, reasoning_effort=reasoning_effort)
     return RedirectResponse(url=f"/admin/groups?message=Created+group:+{quote(name.strip())}", status_code=status.HTTP_303_SEE_OTHER)
 
 
@@ -3328,9 +3394,12 @@ async def admin_groups_save(
     member_model: List[str] = Form(default=[]),
     member_type: List[str] = Form(default=[]),
     member_group: List[str] = Form(default=[]),
+    reasoning_mode: Optional[str] = Form(None),
+    reasoning_effort: Optional[str] = Form(None),
 ) -> RedirectResponse:
     members = normalize_group_members(member_provider, member_model, member_type, member_group)
-    save_group(name, description, strategy, members, original_name=group_name)
+    save_group(name, description, strategy, members, original_name=group_name,
+               reasoning_mode=reasoning_mode, reasoning_effort=reasoning_effort)
     return RedirectResponse(url=f"/admin/groups?message=Saved+group:+{quote(name.strip())}", status_code=status.HTTP_303_SEE_OTHER)
 
 

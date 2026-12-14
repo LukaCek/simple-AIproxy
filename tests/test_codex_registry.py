@@ -70,6 +70,10 @@ def test_parse_discovery_catalog_strict_and_forward_compatible():
         {"slug": ""}, {"other": "invalid"},
     ]})
     assert models == [{"slug": "gpt-7", "display_name": "GPT 7", "is_default": True}]
+    actual = reg.parse_models({"models": [{
+        "slug": "test-astra", "supported_reasoning_levels": [{"effort": "xhigh"}, {"effort": "low"}, {"effort": "private text"}],
+    }]})
+    assert actual[0]["reasoning_efforts"] == ["low", "xhigh"]
     with pytest.raises(ValueError):
         reg.parse_models({"error": "not authenticated"})
 
@@ -330,10 +334,13 @@ def respond(request):
     wire_reasoning.append((payload.get("reasoning"), "reasoning_effort" in payload))
     return httpx.Response(200, headers={"content-type": "text/event-stream"},
         text='event: response.output_text.delta\\ndata: {"type":"response.output_text.delta","delta":"OK"}\\n\\n'
-        'event: response.completed\\ndata: {"type":"response.completed","response":{"status":"completed"}}\\n\\n')
+        'event: response.completed\\ndata: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":8,"output_tokens":5,"total_tokens":13,"output_tokens_details":{"reasoning_tokens":3}}}}\\n\\n')
 
 # Skip lifespan tasks: only the simulated account catalog and upstream are used.
 impl.http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+import quota_manager
+quota_manager._service.path = str(impl.DB_PATH)
+quota_manager._service.ready = True
 client = TestClient(full_entrypoint.app)
 auth = (impl.ADMIN_USERNAME, impl.ADMIN_PASSWORD)
 key = impl.create_api_key("test")
@@ -407,10 +414,65 @@ for _ in range(3):
     assert response.json()["choices"][0]["message"]["content"] == "OK", response.text
 assert set(calls) == {("Bearer fixture-codexLuka", astra),
                       ("Bearer fixture-codexMateja", astra), ("Bearer fixture-vid", "gpt-6-luna")}, calls
+# Preserve a known per-account capability, not a model-name guess.
+with registry._conn() as db:
+    db.execute("UPDATE CodexModels SET reasoning_efforts=? WHERE provider='codexMateja' AND slug=?",
+               (json.dumps(["low", "high", "xhigh"]), astra))
+    db.execute("UPDATE CodexModels SET reasoning_efforts=? WHERE provider='codexLuka' AND slug=?",
+               (json.dumps(["low"]), astra))
+assert registry.catalog_models("codexMateja")[1]["reasoning_efforts"] == ["low", "high", "xhigh"]
+
+from simpleai_mcp_tools import _logs, _attempts
+def reasoning_call(stream, extra):
+    return client.post("/v1/chat/completions", headers=headers, json={
+        "model": "codex", "stream": stream,
+        "messages": [{"role": "user", "content": "test"}], **extra,
+    })
+
+def save_policy(mode, effort):
+    response = client.post("/admin/groups/codex/save", auth=auth, follow_redirects=False, data={
+        "name": "codex", "strategy": "fallback", "member_provider": ["codexLuka", "codexMateja"],
+        "member_model": [astra, astra], "reasoning_mode": mode, "reasoning_effort": effort,
+    })
+    assert response.status_code == 303, response.text
+    impl.reload_config()
+
+for stream in (False, True):
+    save_policy("force", "xhigh")
+    response = reasoning_call(stream, {"reasoning_effort": "low", "reasoning": {"effort": "low"}})
+    assert response.status_code == 200 and "OK" in response.text, response.text
+    assert calls[-1] == ("Bearer fixture-codexMateja", astra)
+    assert wire_reasoning[-1] == ({"effort": "xhigh"}, False)
+    log = _logs(impl, {"model": "codex", "limit": 1})[0]
+    assert (log["api_key_label"], log["requested_reasoning_effort"], log["sent_reasoning_effort"],
+            log["reasoning_tokens"]) == ("test", "low", "xhigh", 3), log
+    details = client.get("/admin/logs/attempts", auth=auth, params={"request_id": log["request_id"]})
+    attempts = details.json()["attempts"]
+    assert attempts[0]["action"] == "reasoning_skip" and attempts[0]["sent_reasoning_effort"] is None, attempts
+    assert attempts[1]["provider_name"] == "codexMateja" and attempts[1]["sent_reasoning_effort"] == "xhigh", attempts
+    assert _attempts(impl, {"request_id": log["request_id"], "limit": 1})[0]["reasoning_tokens"] == 3
+
+    save_policy("default", "high")
+    assert reasoning_call(stream, {}).status_code == 200
+    assert calls[-1] == ("Bearer fixture-codexMateja", astra)
+    assert wire_reasoning[-1] == ({"effort": "high"}, False)
+    assert reasoning_call(stream, {"reasoning_effort": "low"}).status_code == 200
+    assert wire_reasoning[-1] == ({"effort": "low"}, False)
+
+    save_policy("force", "max")
+    before = len(calls)
+    response = reasoning_call(stream, {})
+    assert response.status_code == 422 and "supports reasoning effort" in response.text, response.text
+    assert len(calls) == before
+
+save_policy("passthrough", "")
+assert "reasoning_policy" not in impl.config_data["groups"]["codex"]
+assert reasoning_call(False, {}).status_code == 200
+assert wire_reasoning[-1] == (None, False)
 with registry._conn() as db:
     db.execute("DELETE FROM CodexModels WHERE provider='codexLuka' AND slug=?", (astra,))
 assert {(ep["name"], ep["model"]) for ep in impl.resolve_requested_model("codex")} == {
-    ("codexMateja", astra), ("vid", "gpt-6-luna"),
+    ("codexMateja", astra),
 }
 """
     result = subprocess.run(

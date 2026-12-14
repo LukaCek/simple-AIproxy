@@ -72,7 +72,13 @@ def usage_of(value):
         total = inp+out
     if total is None or total>10**12 or (inp is not None and out is not None and inp+out!=total):
         return None
-    return {"input_tokens":inp,"output_tokens":out,"total_tokens":total}
+    usage = {"input_tokens":inp,"output_tokens":out,"total_tokens":total}
+    details = raw.get("output_tokens_details", raw.get("completion_tokens_details"))
+    if isinstance(details, dict):
+        reasoning_tokens = number(details.get("reasoning_tokens"))
+        if reasoning_tokens is not None and (out is None or reasoning_tokens <= out):
+            usage["reasoning_tokens"] = reasoning_tokens
+    return usage
 
 
 class UsageReader:

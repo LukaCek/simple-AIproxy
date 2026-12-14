@@ -369,6 +369,7 @@ async def chat_completions(
     import adaptive_router
     adaptive_router.observe(requested_model, endpoints, payload, request_id, preference=preference)
     import reasoning_policy as reasoning
+    reasoning.observe_dispatch(request, request_id)
     requested_effort = reasoning.requested(payload)
     override_effort = reasoning.get_override(reasoning.read(_impl, requested_model), payload)
     sent_effort = None
@@ -454,6 +455,7 @@ async def chat_completions(
         provider_name = str(endpoint.get("name", "unknown"))
         provider_model = str(endpoint.get("model") or "")
         sent_effort = None
+        reasoning.observe_dispatch(request, request_id)
         if override_effort is not None and not reasoning.supports(endpoint, override_effort):
             number, attempt_started_at, attempt_started_monotonic = begin_attempt()
             reasoning_skips += 1
@@ -790,6 +792,7 @@ async def chat_completions(
                 last_error = f"{provider_name} returned HTML challenge: {error_msg}"
                 continue
 
+            reasoning.observe_dispatch(request, request_id, sent_effort, status=upstream_status)
             first_response_at: Optional[str] = None
             captured = bytearray()
             text_parts: list[str] = []

@@ -369,6 +369,7 @@ assert response.status_code == 200, response.text
 assert response.json()["choices"][0]["message"]["content"] == "OK", response.text
 assert calls == [("Bearer fixture-codexLuka", astra)], calls
 assert wire_reasoning == [(None, False)]
+assert not response.headers.get("x-simpleai-reasoning-effort")  # opt-in only
 for stream in (False, True):
     for options, effort in (
         ({"reasoning_effort": "high"}, "high"),
@@ -439,11 +440,17 @@ def save_policy(mode, effort):
 
 for stream in (False, True):
     save_policy("force", "xhigh")
-    response = reasoning_call(stream, {"reasoning_effort": "low", "reasoning": {"effort": "low"}})
+    response = client.post("/v1/chat/completions",
+        headers={**headers, "X-SimpleAI-Diagnostics": "reasoning"}, json={
+            "model": "codex", "stream": stream,
+            "messages": [{"role": "user", "content": "test"}], "reasoning_effort": "low",
+        })
+    assert response.headers["x-simpleai-reasoning-effort"] == "xhigh", response.headers
     assert response.status_code == 200 and "OK" in response.text, response.text
     assert calls[-1] == ("Bearer fixture-codexMateja", astra)
     assert wire_reasoning[-1] == ({"effort": "xhigh"}, False)
     log = _logs(impl, {"model": "codex", "limit": 1})[0]
+    assert response.headers["x-request-id"] == log["request_id"]
     assert (log["api_key_label"], log["requested_reasoning_effort"], log["sent_reasoning_effort"],
             log["reasoning_tokens"]) == ("test", "low", "xhigh", 3), log
     details = client.get("/admin/logs/attempts", auth=auth, params={"request_id": log["request_id"]})

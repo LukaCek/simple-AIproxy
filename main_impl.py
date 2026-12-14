@@ -2813,6 +2813,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
     api_key_name = api_key_record["name"] if "name" in api_key_record.keys() else None
     prompt_text = extract_prompt(payload)
     request_id = uuid.uuid4().hex
+    reasoning.observe_dispatch(request, request_id)
     import adaptive_router
     adaptive_router.observe(requested_model, endpoints, payload, request_id, preference=preference)
     requested_effort = reasoning.requested(payload)
@@ -2901,6 +2902,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
         provider_name = str(endpoint.get("name", "unknown"))
         provider_model = str(endpoint.get("model") or "")
         sent_effort = None
+        reasoning.observe_dispatch(request, request_id)
         if override_effort is not None and not reasoning.supports(endpoint, override_effort):
             number, attempt_started_at, attempt_started_monotonic = begin_attempt()
             reasoning_skips += 1
@@ -3045,6 +3047,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                 quota_ticket = quota.observe_start(endpoint, provider_payload)
                 sent_effort = reasoning.requested(provider_payload)
                 response = await send_responses_adapter(endpoint, provider_payload)
+                reasoning.observe_dispatch(request, request_id, sent_effort, status=response.status_code)
                 quota.observe_response(quota_ticket, response)
                 shadow_retry_hint = shadow.response_hint(response)
                 content = response.content
@@ -3129,6 +3132,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                         shadow_retry_hint = shadow.response_hint(response)
                         content_type = response.headers.get("content-type", "application/json")
             if response.status_code == 200:
+                reasoning.observe_dispatch(request, request_id, sent_effort, status=response.status_code)
                 if payload.get("stream"):
                     async def proxy_stream() -> Any:
                         first_response_at: Optional[str] = None

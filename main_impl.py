@@ -40,7 +40,7 @@ config_data: Dict[str, Any] = {}
 http_client: Optional[httpx.AsyncClient] = None
 watchdog_observer: Optional[Observer] = None
 oauth_state_store: Dict[str, Dict[str, Any]] = {}
-route_counters: Dict[str, int] = {}
+route_counters: Dict[str | tuple[str, str], int] = {}
 route_counters_lock = threading.Lock()
 provider_cooldowns: Dict[str, float] = {}
 provider_cooldowns_lock = threading.Lock()
@@ -1304,6 +1304,8 @@ def save_group(
         if not isinstance(groups, dict):
             groups = {}
             data["groups"] = groups
+        if clean_name in (data.get("transcription_groups") or {}):
+            raise HTTPException(409, "Name is already used by a transcription group")
         provider_map = {provider.get("name"): provider for provider in data.get("providers", []) if isinstance(provider, dict)}
         for member in members:
             nested_group = member.get("group")
@@ -3507,14 +3509,20 @@ async def admin_config_save(yaml_text: str = Form(...)) -> RedirectResponse:
 @app.get("/admin/groups", response_class=HTMLResponse, dependencies=[Depends(verify_admin)])
 def admin_groups(request: Request, message: Optional[str] = None) -> Any:
     from compute_catalog import CATALOG
+    from audio_transcriptions import AUDIO_MODE, transcription_groups
     # Group editing needs names and model IDs, never provider credentials.
-    providers = [{"name": p["name"], "models": p["models"]} for p in get_providers() if p["name"] != "compute"]
+    configured = get_providers()
+    providers = [{"name": p["name"], "models": p["models"]} for p in configured if p["name"] != "compute"]
+    speech_providers = [{"name": p["name"], "models": p["models"]} for p in configured
+                        if p.get("api_mode") == AUDIO_MODE]
     providers.append({"name": "compute", "models": ["local/" + mid for mid in CATALOG]})
     return templates.TemplateResponse(
         request=request,
         name="groups.html",
         context={"groups": get_groups(), "providers": providers, "message": message,
-                 "reasoning_efforts": reasoning.EFFORTS},
+                 "reasoning_efforts": reasoning.EFFORTS,
+                 "transcription_groups": transcription_groups(),
+                 "speech_providers": speech_providers},
     )
 
 

@@ -7,15 +7,17 @@ Providers opt in with ``api_mode: openai_audio_transcriptions``.
 
 from __future__ import annotations
 
+import copy
+import json
 import os
 import time
 from datetime import datetime
 from typing import Any, Optional
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urlencode, urlparse, urlunparse
 
 import httpx
-from fastapi import Depends, File, Form, HTTPException, UploadFile, status
-from fastapi.responses import Response
+from fastapi import Depends, File, Form, HTTPException, Request, UploadFile, status
+from fastapi.responses import RedirectResponse, Response
 
 import main_impl as _impl
 
@@ -47,8 +49,119 @@ def _live_provider(name: str) -> dict[str, Any] | None:
     return None
 
 
+AUDIO_MODE = "openai_audio_transcriptions"
+
+
+def transcription_groups():
+    with _impl.config_lock:
+        groups = copy.deepcopy(_impl.config_data.get("transcription_groups") or {})
+        for group in groups.values():
+            for member in group.get("members", []):
+                provider = _live_provider(member["provider"])
+                member["available"] = bool(
+                    provider and provider.get("api_mode") == AUDIO_MODE
+                    and member["model"] in provider.get("models", [])
+                )
+        return groups
+
+
+def _group_members(values, config):
+    providers = {
+        provider["name"]: provider for provider in config.get("providers", [])
+        if isinstance(provider, dict) and provider.get("name") and provider.get("api_mode") == AUDIO_MODE
+    }
+    members = []
+    for value in values:
+        try:
+            pair = json.loads(value)
+            if not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(v, str) for v in pair):
+                raise ValueError
+        except ValueError:
+            raise HTTPException(400, "Invalid transcription group member") from None
+        name, model = pair
+        if model not in providers.get(name, {}).get("models", []):
+            raise HTTPException(400, f"Transcription model '{model}' is not configured on '{name}'")
+        member = {"provider": name, "model": model}
+        if member not in members:
+            members.append(member)
+    if not members:
+        raise HTTPException(400, "At least one transcription model is required")
+    return members
+
+
+def _verify_admin_form(request: Request) -> None:
+    origin = request.headers.get("origin", "")
+    if not origin or urlparse(origin).netloc != request.url.netloc:
+        raise HTTPException(403, "Same-origin admin form required")
+
+
+@_impl.app.post("/admin/transcription-groups", dependencies=[Depends(_impl.verify_admin), Depends(_verify_admin_form)])
+async def save_transcription_group(
+    name: str = Form(...),
+    strategy: str = Form("fallback"),
+    member: list[str] = Form(default=[]),
+    update: bool = Form(False),
+) -> RedirectResponse:
+    name = name.strip()
+    if not name or len(name) > 120 or any(not c.isprintable() for c in name):
+        raise HTTPException(400, "Enter a group name of 1–120 printable characters")
+    if strategy not in {"fallback", "round_robin"}:
+        raise HTTPException(400, "Invalid transcription group strategy")
+    with _impl.config_lock:
+        config = copy.deepcopy(_impl.config_data)
+        groups = config.setdefault("transcription_groups", {})
+        if update != (name in groups):
+            raise HTTPException(409, "Group already exists" if not update else "Group no longer exists")
+        if not update and (
+            name in config.get("groups", {}) or any(
+                name in provider.get("models", []) for provider in config.get("providers", [])
+                if isinstance(provider, dict)
+            )
+        ):
+            raise HTTPException(409, "Name is already used by a model or chat group")
+        groups[name] = {"strategy": strategy, "members": _group_members(member, config)}
+        _impl.save_config(config)
+    return RedirectResponse("/admin/groups?" + urlencode({"message": f"Saved speech-to-text group: {name}"}), 303)
+
+
+@_impl.app.post("/admin/transcription-groups/delete", dependencies=[Depends(_impl.verify_admin), Depends(_verify_admin_form)])
+async def delete_transcription_group(name: str = Form(...)) -> RedirectResponse:
+    with _impl.config_lock:
+        config = copy.deepcopy(_impl.config_data)
+        if (config.get("transcription_groups") or {}).pop(name, None) is None:
+            raise HTTPException(404, "Transcription group does not exist")
+        _impl.save_config(config)
+    return RedirectResponse("/admin/groups?" + urlencode({"message": f"Deleted speech-to-text group: {name}"}), 303)
+
+
+def resolve_transcription_group(name: str) -> list[dict[str, Any]] | None:
+    with _impl.config_lock:
+        group = (_impl.config_data.get("transcription_groups") or {}).get(name)
+        if group is None:
+            return None
+        endpoints = []
+        for member in group.get("members", []):
+            provider = _live_provider(member["provider"])
+            model = member["model"]
+            if provider and provider.get("api_mode") == AUDIO_MODE and model in provider.get("models", []):
+                endpoints.append({**provider, "model": model})
+        strategy = group.get("strategy", "fallback")
+    if not endpoints:
+        raise HTTPException(503, f"Transcription group '{name}' has no available members")
+    if strategy == "round_robin" and len(endpoints) > 1:
+        key = ("transcription", name)
+        with _impl.route_counters_lock:
+            index = _impl.route_counters.get(key, 0) % len(endpoints)
+            _impl.route_counters[key] = (index + 1) % len(endpoints)
+        endpoints = endpoints[index:] + endpoints[:index]
+    return endpoints
+
+
 def resolve_audio_endpoints(model: str) -> list[dict[str, Any]]:
     """Resolve a client-facing model/group to transcription-capable providers."""
+    explicit = resolve_transcription_group(model)
+    if explicit is not None:
+        return explicit
     import routing_preferences as routing
     preference = routing.for_request(_impl, model)
     if preference is not None and preference.provider_selection == "worker_only":
@@ -65,7 +178,7 @@ def resolve_audio_endpoints(model: str) -> list[dict[str, Any]]:
         provider = _live_provider(str(endpoint.get("name") or ""))
         merged = dict(provider or {})
         merged.update(endpoint)
-        if str(merged.get("api_mode") or "") == "openai_audio_transcriptions":
+        if str(merged.get("api_mode") or "") == AUDIO_MODE:
             endpoints.append(merged)
 
     # Direct fallback also preserves provider-only fields such as api_key_env.
@@ -73,7 +186,7 @@ def resolve_audio_endpoints(model: str) -> list[dict[str, Any]]:
         for provider in _impl.config_data.get("providers", []):
             if not isinstance(provider, dict):
                 continue
-            if str(provider.get("api_mode") or "") != "openai_audio_transcriptions":
+            if str(provider.get("api_mode") or "") != AUDIO_MODE:
                 continue
             models = [str(value) for value in provider.get("models", []) if value is not None]
             if model in models:

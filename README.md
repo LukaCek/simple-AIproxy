@@ -388,7 +388,17 @@ curl -sS http://localhost:8000/v1/audio/transcriptions \
 
 The proxy accepts the common `language`, `prompt`, `response_format`, and
 `temperature` form fields and falls back across transcription-capable
-providers on retryable upstream failures. Server-side limits can be tuned with
+providers on retryable upstream failures.
+
+To keep the client configuration stable when changing models, open **Groups → Add
+speech-to-text group**. For example, create `PinME-stt` with Groq's
+`whisper-large-v3-turbo` first and an optional second transcription model. Set
+`model=PinME-stt` at `/v1/audio/transcriptions`. **Fallback** tries members in
+the saved order; **Round robin** rotates the first member. Only configured
+speech-to-text provider/model pairs are eligible. These aliases do not apply to
+chat or text-to-speech. Existing direct transcription model names still work.
+
+Server-side limits can be tuned with
 `AIPROXY_MAX_AUDIO_BYTES` (default 25 MiB) and
 `AIPROXY_AUDIO_TIMEOUT_SECONDS` (default 120 seconds).
 

@@ -274,3 +274,76 @@ async def test_chat_health_checks_skip_audio_providers(monkeypatch):
     result = await impl.test_all_provider_models()
     assert result["summary"] == {"total": 1, "passed": 1, "failed": 0}
     assert calls == [("chat", "text")]
+
+
+def test_admin_transcription_group_forwards_selected_models(tmp_path, monkeypatch):
+    setup_key_db(tmp_path, monkeypatch)
+    config_path = tmp_path / "config.yml"
+    config_path.write_text("providers: []\ngroups: {}\n")
+    monkeypatch.setattr(impl, "CONFIG_PATH", config_path)
+    fake = FakeAudioClient(fallback=True)
+    config = two_provider_config()
+    config["providers"][1]["models"] = ["backup-whisper"]
+    config["providers"].append({
+        "name": "chat", "api_mode": "openai_chat_completions", "models": ["text"],
+    })
+    admin = (impl.ADMIN_USERNAME, impl.ADMIN_PASSWORD)
+    origin = {"Origin": "http://testserver"}
+    with TestClient(impl.app) as client:
+        monkeypatch.setattr(impl, "http_client", fake)
+        impl.config_data = config
+        form = {
+            "name": "PinME-stt", "strategy": "fallback",
+            "member": ['["first","whisper-large-v3-turbo"]', '["second","backup-whisper"]'],
+        }
+        assert client.post("/admin/transcription-groups", auth=admin, data=form).status_code == 403
+        assert client.post("/admin/transcription-groups", auth=admin, data=form, headers={
+            "Origin": "https://unrelated.test",
+        }).status_code == 403
+        invalid = client.post("/admin/transcription-groups", auth=admin, headers=origin, data={
+            **form, "member": '["chat","text"]',
+        })
+        assert invalid.status_code == 400
+        created = client.post(
+            "/admin/transcription-groups", auth=admin, headers=origin,
+            data=form, follow_redirects=False,
+        )
+        assert created.status_code == 303
+        assert impl.load_config()["transcription_groups"]["PinME-stt"]["strategy"] == "fallback"
+        page = client.get("/admin/groups", auth=admin)
+        assert page.status_code == 200 and "PinME-stt" in page.text
+        assert "Speech-to-text groups" in page.text
+        with pytest.raises(impl.HTTPException) as no_chat:
+            impl.resolve_requested_model("PinME-stt")
+        assert no_chat.value.status_code == 404
+        response = client.post(
+            "/v1/audio/transcriptions",
+            headers={"Authorization": "Bearer proxy-key"},
+            files={"file": ("sample.webm", b"test-audio", "audio/webm")},
+            data={"model": "PinME-stt", "language": "it"},
+        )
+        assert response.status_code == 200
+        assert [r["data"] for r in fake.requests] == [
+            {"model": "whisper-large-v3-turbo", "language": "it"},
+            {"model": "backup-whisper", "language": "it"},
+        ]
+        assert client.post("/admin/transcription-groups", auth=admin, headers=origin, data={
+            **form, "strategy": "round_robin", "update": "true",
+        }, follow_redirects=False).status_code == 303
+        assert audio_transcriptions.resolve_audio_endpoints("PinME-stt")[0]["name"] == "first"
+        assert audio_transcriptions.resolve_audio_endpoints("PinME-stt")[0]["name"] == "second"
+        assert client.post("/admin/transcription-groups/delete", auth=admin, headers=origin, data={
+            "name": "PinME-stt",
+        }, follow_redirects=False).status_code == 303
+        assert impl.load_config()["transcription_groups"] == {}
+
+
+def test_empty_transcription_group_does_not_fall_through(monkeypatch):
+    config = one_provider_config()
+    config["transcription_groups"] = {
+        "voice-test-empty": {"members": [{"provider": "removed", "model": "whisper"}]},
+    }
+    monkeypatch.setattr(impl, "config_data", config)
+    with pytest.raises(impl.HTTPException) as unavailable:
+        audio_transcriptions.resolve_audio_endpoints("voice-test-empty")
+    assert unavailable.value.status_code == 503

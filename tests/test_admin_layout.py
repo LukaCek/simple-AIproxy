@@ -61,3 +61,19 @@ def test_log_list_uses_compact_time_and_keeps_full_id_in_details():
     assert row["request_id"] not in table
     assert row["request_id"] in remainder
     assert "Request ID" in remainder
+
+
+def test_quota_dashboard_renders_controls_and_cached_observer_link():
+    env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=select_autoescape())
+    request = SimpleNamespace(url=SimpleNamespace(path="/admin/quotas"))
+    html = env.get_template("quotas.html").render(request=request)
+    assert 'id="q-account-view"' in html
+    assert 'id="q-sort"' in html
+    assert 'id="q-provider-form"' in html
+    assert 'Read-only observation' in html
+    assert 'href="/admin/codex-usage"' in html
+    assert '/admin/api/quotas?' in html
+    assert 'Estimated unblock in' in html
+    request.url.path = "/admin/codex-usage"
+    live = env.get_template("codex_usage.html").render(request=request, providers=[])
+    assert 'href="/admin/quotas"' in live

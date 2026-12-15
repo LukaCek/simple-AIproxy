@@ -74,6 +74,7 @@ def init_schema() -> None:
             CREATE TABLE IF NOT EXISTS CodexBlocks (
                 provider TEXT NOT NULL, slug TEXT NOT NULL,
                 reason TEXT NOT NULL, until_at REAL NOT NULL,
+                observed_at REAL NOT NULL DEFAULT 0,
                 PRIMARY KEY (provider, slug)
             );
         """)
@@ -82,6 +83,8 @@ def init_schema() -> None:
         if "reasoning_efforts" not in {row["name"] for row in db.execute("PRAGMA table_info(CodexModels)")}:
             db.execute("ALTER TABLE CodexModels ADD COLUMN reasoning_efforts TEXT")
             db.execute("UPDATE CodexCatalogs SET etag=NULL")
+        if "observed_at" not in {row["name"] for row in db.execute("PRAGMA table_info(CodexBlocks)")}:
+            db.execute("ALTER TABLE CodexBlocks ADD COLUMN observed_at REAL NOT NULL DEFAULT 0")
 
 
 def _release_cache() -> tuple[str, float]:
@@ -200,19 +203,25 @@ def block_until(provider: str, model: str) -> float:
         return 0
 
 
+def _store_block(db, provider: str, model: str, reason: str, until_at: float, observed_at: float) -> None:
+    db.execute(
+        "INSERT INTO CodexBlocks(provider,slug,reason,until_at,observed_at) VALUES (?,?,?,?,?) "
+        "ON CONFLICT(provider,slug) DO UPDATE SET reason=CASE "
+        "WHEN excluded.reason='model_not_found' OR (CodexBlocks.reason!='model_not_found' "
+        "AND excluded.until_at>=CodexBlocks.until_at) THEN excluded.reason "
+        "ELSE CodexBlocks.reason END, "
+        "until_at=MAX(CodexBlocks.until_at,excluded.until_at), "
+        "observed_at=MAX(CodexBlocks.observed_at,excluded.observed_at)",
+        (provider, model, reason, until_at, observed_at),
+    )
+
+
 def record_block(provider: str, model: str, reason: str, until_at: float) -> None:
-    if until_at <= time.time():
+    observed_at = time.time()
+    if until_at <= observed_at:
         return
     with _conn() as db:
-        db.execute(
-            "INSERT INTO CodexBlocks(provider,slug,reason,until_at) VALUES (?,?,?,?) "
-            "ON CONFLICT(provider,slug) DO UPDATE SET reason=CASE "
-            "WHEN excluded.reason='model_not_found' OR (CodexBlocks.reason!='model_not_found' "
-            "AND excluded.until_at>=CodexBlocks.until_at) THEN excluded.reason "
-            "ELSE CodexBlocks.reason END, "
-            "until_at=MAX(CodexBlocks.until_at,excluded.until_at)",
-            (provider, model, reason, until_at),
-        )
+        _store_block(db, provider, model, reason, until_at, observed_at)
 
 
 def _error_info(text: str) -> tuple[str, dict[str, Any]]:
@@ -523,30 +532,63 @@ def usage_payload(provider: str) -> dict[str, Any]:
     return {"provider": provider, "plan_type": "unknown", "windows": [], "usage_error": "Not yet checked"}
 
 
+def _usage_confirms_capacity(data: dict[str, Any]) -> bool:
+    """An incomplete report does not override an inference 429."""
+    if data.get("allowed") is not True or data.get("limit_reached") is not False:
+        return False
+
+    def has_capacity(windows: Any) -> bool:
+        return isinstance(windows, list) and bool(windows) and all(
+            isinstance(window, dict)
+            and type(window.get("remaining_percent")) in (int, float)
+            and 0 < window["remaining_percent"] <= 100
+            for window in windows
+        )
+
+    additional = data.get("additional_rate_limits", [])
+    return has_capacity(data.get("windows")) and isinstance(additional, list) and all(
+        isinstance(pool, dict) and has_capacity(pool.get("windows")) for pool in additional
+    )
+
+
 async def refresh_usage(provider_name: str) -> None:
+    # A fetch already in flight must not override a later inference 429 or poll.
+    observed_at = time.time()
     try:
         data = await _original_usage_fetch(provider_name)
+        now = time.time()
+        quota_block = None
         if data.get("limit_reached"):
             windows = [w for w in data.get("windows", []) if isinstance(w, dict)]
             breached = [w for w in windows if (w.get("remaining_percent") is not None and w["remaining_percent"] <= 0)]
             resets = [float(w.get("reset_at") or 0) for w in (breached or windows)]
-            now = time.time()
             future = [ts for ts in resets if math.isfinite(ts) and ts > now]
             if future:
                 reason = "quota_reset_known" if breached and all(math.isfinite(ts) and ts > 0 for ts in resets) else "usage_limit_reached"
-                record_block(provider_name, "*", reason, max(future))
+                quota_block = (reason, max(future))
         with _conn() as db:
-            db.execute(
+            saved = db.execute(
                 "INSERT INTO CodexQuota(provider,payload,checked_at,error) VALUES (?,?,?,NULL) "
                 "ON CONFLICT(provider) DO UPDATE SET payload=excluded.payload,"
-                "checked_at=excluded.checked_at,error=NULL",
-                (provider_name, json.dumps(data), time.time()),
+                "checked_at=excluded.checked_at,error=NULL "
+                "WHERE excluded.checked_at>=CodexQuota.checked_at",
+                (provider_name, json.dumps(data), observed_at),
             )
+            if not saved.rowcount:
+                return
+            if quota_block:
+                _store_block(db, provider_name, "*", *quota_block, observed_at)
+            elif 0 <= now - observed_at <= USAGE_REFRESH_SECONDS and _usage_confirms_capacity(data):
+                db.execute(
+                    "DELETE FROM CodexBlocks WHERE provider=? AND slug='*' "
+                    "AND reason IN ('quota_reset_known','usage_limit_reached') AND observed_at<?",
+                    (provider_name, observed_at),
+                )
     except Exception as exc:
         with _conn() as db:
             db.execute(
-                "UPDATE CodexQuota SET error=? WHERE provider=?",
-                (f"{type(exc).__name__}: {str(exc)[:160]}", provider_name),
+                "UPDATE CodexQuota SET error=? WHERE provider=? AND checked_at<=?",
+                (f"{type(exc).__name__}: {str(exc)[:160]}", provider_name, observed_at),
             )
 
 

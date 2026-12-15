@@ -398,6 +398,12 @@ the saved order; **Round robin** rotates the first member. Only configured
 speech-to-text provider/model pairs are eligible. These aliases do not apply to
 chat or text-to-speech. Existing direct transcription model names still work.
 
+MCP `list_groups` returns these groups under `transcription_groups`. With
+operate scope, use `save_group` with `kind: transcription`, `confirm: true`,
+and provider/model members. Older clients that omit `kind` can still create an
+audio group by specifying only speech-to-text provider models; existing groups
+retain their type.
+
 Server-side limits can be tuned with
 `AIPROXY_MAX_AUDIO_BYTES` (default 25 MiB) and
 `AIPROXY_AUDIO_TIMEOUT_SECONDS` (default 120 seconds).

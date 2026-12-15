@@ -72,13 +72,10 @@ def _group_members(values, config):
     }
     members = []
     for value in values:
-        try:
-            pair = json.loads(value)
-            if not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(v, str) for v in pair):
-                raise ValueError
-        except ValueError:
-            raise HTTPException(400, "Invalid transcription group member") from None
-        name, model = pair
+        if (not isinstance(value, dict) or set(value) != {"provider", "model"}
+                or not all(isinstance(part, str) and part.strip() for part in value.values())):
+            raise HTTPException(400, "Invalid transcription group member")
+        name, model = value["provider"], value["model"]
         if model not in providers.get(name, {}).get("models", []):
             raise HTTPException(400, f"Transcription model '{model}' is not configured on '{name}'")
         member = {"provider": name, "model": model}
@@ -89,19 +86,28 @@ def _group_members(values, config):
     return members
 
 
+def _form_members(values: list[str]) -> list[dict[str, str]]:
+    members = []
+    for value in values:
+        try:
+            pair = json.loads(value)
+            if not isinstance(pair, list) or len(pair) != 2:
+                raise ValueError
+        except ValueError:
+            raise HTTPException(400, "Invalid transcription group member") from None
+        members.append({"provider": pair[0], "model": pair[1]})
+    return members
+
+
 def _verify_admin_form(request: Request) -> None:
     origin = request.headers.get("origin", "")
     if not origin or urlparse(origin).netloc != request.url.netloc:
         raise HTTPException(403, "Same-origin admin form required")
 
 
-@_impl.app.post("/admin/transcription-groups", dependencies=[Depends(_impl.verify_admin), Depends(_verify_admin_form)])
-async def save_transcription_group(
-    name: str = Form(...),
-    strategy: str = Form("fallback"),
-    member: list[str] = Form(default=[]),
-    update: bool = Form(False),
-) -> RedirectResponse:
+def store_transcription_group(
+    name: str, strategy: str, members: list[dict[str, str]], *, update: bool = False,
+) -> str:
     name = name.strip()
     if not name or len(name) > 120 or any(not c.isprintable() for c in name):
         raise HTTPException(400, "Enter a group name of 1–120 printable characters")
@@ -119,8 +125,19 @@ async def save_transcription_group(
             )
         ):
             raise HTTPException(409, "Name is already used by a model or chat group")
-        groups[name] = {"strategy": strategy, "members": _group_members(member, config)}
+        groups[name] = {"strategy": strategy, "members": _group_members(members, config)}
         _impl.save_config(config)
+    return name
+
+
+@_impl.app.post("/admin/transcription-groups", dependencies=[Depends(_impl.verify_admin), Depends(_verify_admin_form)])
+async def save_transcription_group(
+    name: str = Form(...),
+    strategy: str = Form("fallback"),
+    member: list[str] = Form(default=[]),
+    update: bool = Form(False),
+) -> RedirectResponse:
+    name = store_transcription_group(name, strategy, _form_members(member), update=update)
     return RedirectResponse("/admin/groups?" + urlencode({"message": f"Saved speech-to-text group: {name}"}), 303)
 
 

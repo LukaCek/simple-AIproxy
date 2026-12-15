@@ -473,3 +473,44 @@ def test_codex_status_exposes_cached_quota_without_new_tool_or_upstream_call(cli
     assert by_account["family"]["status"] == "stale"
     assert by_account["pending"]["status"] == "unavailable" and not by_account["pending"]["windows"]
     assert "PRIVATE_" not in json.dumps(response) and "SECRET_ACCESS" not in json.dumps(response)
+
+
+def test_mcp_transcription_groups_preserve_chat_and_credentials(client, monkeypatch):
+    chat_groups = {"PinME": {"strategy": "fallback", "members": [{"provider": "chat", "model": "luna"}]}}
+    monkeypatch.setattr(core, "config_data", {
+        "models": {}, "groups": chat_groups,
+        "providers": [{"name": "chat", "models": ["luna"]},
+                      {"name": "speech", "api_mode": "openai_audio_transcriptions",
+                       "models": ["whisper"], "api_key": "SECRET-VOICE"}],
+    })
+    monkeypatch.setattr(core, "save_config", lambda data: setattr(core, "config_data", data))
+    read = token(client)["token"]
+    operate = token(client, "operate")["token"]
+    params = {"name": "PinME-audio", "strategy": "fallback",
+              "members": [{"provider": "speech", "model": "whisper"}]}
+    assert call(client,read,"save_group",**params,confirm=True)["error"]["message"] == "This MCP key is read-only"
+    assert call(client,operate,"save_group",**params,confirm=False)["result"]["isError"]
+    assert call(client,operate,"save_group",**{**params,"name":"PinME"},kind="transcription",confirm=True)["result"]["isError"]
+    assert call(client,operate,"save_group",**params,kind="chat",confirm=True)["result"]["isError"]
+    assert call(client,operate,"save_group",**{**params,"members":[
+        *params["members"], {"provider":"chat","model":"luna"},
+    ]},confirm=True)["result"]["isError"]
+    implicit = call(client,operate,"save_group",**params,confirm=True)["result"]
+    assert not implicit["isError"], implicit
+    assert implicit["structuredContent"]["kind"] == "transcription"
+    assert core.config_data["groups"] == chat_groups
+    groups = call(client,read,"list_groups")["result"]
+    assert not groups["isError"]
+    assert groups["structuredContent"]["transcription_groups"] == [
+        {"name": "PinME-audio", "strategy": "fallback",
+         "members": [{"provider":"speech","model":"whisper","available":True}]},
+    ]
+    assert "SECRET-VOICE" not in json.dumps(groups)
+    assert "SECRET-VOICE" not in json.dumps(implicit)
+    invalid = call(client,operate,"save_group",**{**params,"members":[{"provider":"chat","model":"luna"}]},
+                   original_name="PinME-audio",kind="transcription",confirm=True)["result"]
+    assert invalid["isError"]
+    updated = call(client,operate,"save_group",**{**params,"strategy":"round_robin"},
+                   original_name="PinME-audio",kind="transcription",confirm=True)["result"]
+    assert not updated["isError"], updated
+    assert updated["structuredContent"]["transcription_groups"][0]["strategy"] == "round_robin"

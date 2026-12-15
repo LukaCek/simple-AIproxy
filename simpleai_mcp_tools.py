@@ -50,7 +50,7 @@ TOOLS = [
     spec("system_status", "Inspect proxy and database health, counts, workers and recent failure rates; secrets excluded.", {}),
     spec("ui_state", "Inspect the actual backend state powering the Compute Nodes, Groups, Providers and Playground pages; identify stale references and mismatches. Not a screenshot.", {}),
     spec("list_providers", "Read providers, Codex connection state, models and modes without keys, endpoints or OAuth credentials.", {}),
-    spec("list_groups", "Read all routing groups with strategies and members without credentials.", {}),
+    spec("list_groups", "Read chat and speech-to-text routing groups with strategies and members without credentials.", {}),
     spec("list_models", "Show provider, routing-group and dynamic GGUF model catalog, policy and real worker availability.", {}),
     spec("list_workers", "List all registered workers, current health, resource caps, model test outcomes and trust flags.", {}),
     spec("get_worker", "Inspect one worker's model tests, capabilities, hardware limits and online status.", {"node_id": string("Worker UUID, as returned by list_workers", maxlen=48)}, ("node_id",)),
@@ -122,12 +122,13 @@ TOOLS = [
           "action":{"type":"string","enum":["install","test","load","unload","delete"]},
           "confirm_delete":{"type":"boolean"},**CONFIRM},
          ("node_id","model","action","confirm"),write=True,destructive=True),
-    spec("save_group", "Create/update routing group; existing provider/model and cycle validation preserved.",
+    spec("save_group", "Create/update a chat or speech-to-text group. If kind is omitted, a new group made entirely of speech-to-text provider models is inferred as transcription.",
          {"name":string("Group name",maxlen=100),
           "description":string("Description",maxlen=300),
           "strategy":{"type":"string","enum":["round_robin","fallback"]},
           "members":{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":32},
-          "original_name":string("Existing group name if editing",maxlen=100),**CONFIRM},
+          "original_name":string("Existing group name if editing",maxlen=100),
+          "kind":{"type":"string","enum":["chat","transcription"]},**CONFIRM},
          ("name","strategy","members","confirm"),write=True),
     spec("run_playground", "Submit a bounded real private test through SimpleAI /v1/chat/completions; may consume provider credits. Never expose the temporary API key.",
          {"model":string("Model ID or routing group",maxlen=128),
@@ -289,6 +290,56 @@ def _groups(core) -> list[dict]:
                               if k in ("group", "provider", "model")}
                              for member in group.get("members", []) if isinstance(member, dict)]}
                 for name, group in entries.items() if isinstance(group, dict)]
+
+
+def _transcription_groups() -> list[dict]:
+    from audio_transcriptions import transcription_groups
+    return [{"name": _read_safe(name), "strategy": _read_safe(group.get("strategy"), 40),
+             "members": [{"provider": _read_safe(m["provider"]), "model": _read_safe(m["model"]),
+                          "available": m["available"]} for m in group.get("members", [])]}
+            for name, group in transcription_groups().items()]
+
+
+def _save_group(core, args: dict) -> dict:
+    from audio_transcriptions import AUDIO_MODE, store_transcription_group
+    _confirm(args)
+    members = args["members"]
+    if (not isinstance(members, list) or not 1 <= len(members) <= 32
+            or not all(isinstance(m, dict) and (set(m) == {"group"} or set(m) == {"provider", "model"})
+                       and all(isinstance(v, str) and v.strip() and len(v) <= 100 for v in m.values())
+                       for m in members)):
+        raise ValueError("Members must reference a single existing group or provider/model")
+    name = args["name"]
+    original = args.get("original_name") or None
+    kind = args.get("kind")
+    if kind not in (None, "chat", "transcription"):
+        raise ValueError("Kind must be chat or transcription")
+    if not isinstance(name, str) or (original is not None and not isinstance(original, str)):
+        raise ValueError("Invalid group name")
+    with core.config_lock:
+        audio_groups = core.config_data.get("transcription_groups") or {}
+        modes = {p["name"]: p.get("api_mode") for p in core.config_data.get("providers", [])
+                 if isinstance(p, dict) and p.get("name")}
+        audio_members = [modes.get(m.get("provider")) == AUDIO_MODE for m in members]
+        if kind is None:
+            if original:
+                kind = "transcription" if original in audio_groups else "chat"
+            elif all(audio_members):
+                kind = "transcription"
+            elif any(audio_members):
+                raise ValueError("Chat and speech-to-text providers must be in separate groups")
+            else:
+                kind = "chat"
+        if kind == "transcription":
+            if original and original != name.strip():
+                raise ValueError("Renaming is not supported for speech-to-text groups")
+            saved = store_transcription_group(name, args["strategy"], members, update=bool(original))
+            return {"saved": True, "name": _read_safe(saved), "kind": kind,
+                    "transcription_groups": _transcription_groups()}
+        if not original and any(audio_members):
+            raise ValueError("Choose transcription for speech-to-text providers")
+        core.save_group(name, args.get("description", ""), args["strategy"], members, original)
+        return {"saved": True, "name": _read_safe(name), "kind": kind, "groups": _groups(core)}
 
 
 def _providers(core) -> list[dict]:
@@ -599,7 +650,7 @@ async def execute(name: str, args: dict, app) -> dict:
                                             "latest_grant_at":latest["created_at"] if latest else None},
                 "mcp_access":"separate revocable scoped credentials; no secret export"}
     if name == "list_providers": return {"providers":_providers(core)}
-    if name == "list_groups": return {"groups":_groups(core)}
+    if name == "list_groups": return {"groups":_groups(core),"transcription_groups":_transcription_groups()}
     if name == "list_workers": return {"workers":_workers(core,compute)}
     if name == "get_worker":
         found=next((n for n in _workers(core,compute) if n["id"]==args.get("node_id")),None)
@@ -757,17 +808,7 @@ async def execute(name: str, args: dict, app) -> dict:
         return {"operation":result,"node_id":args.get("node_id"),
                 "model":args.get("model"),"action":action}
     if name == "save_group":
-        _confirm(args)
-        members=args.get("members")
-        if (not isinstance(members,list) or len(members)>32
-                or not all(isinstance(m,dict) and
-                           (set(m)=={"group"} or set(m)=={"provider","model"})
-                           and all(isinstance(v,str) and len(v)<=100 for v in m.values())
-                           for m in members)):
-            raise ValueError("Members must reference a single existing group or provider/model")
-        core.save_group(args["name"],args.get("description",""),
-                        args["strategy"],members,args.get("original_name") or None)
-        return {"saved":True,"name":args["name"],"groups":_groups(core)}
+        return _save_group(core, args)
     if name == "run_playground":
         return await _playground(core,app,args)
     raise ValueError("Unknown tool")

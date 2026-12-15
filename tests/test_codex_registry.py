@@ -161,6 +161,73 @@ def test_quota_retry_is_not_invented_when_reset_or_route_is_unknown(registry):
     assert registry.quota_retry_response("unknown-model", {}) is None
 
 
+def restored_usage():
+    return {"allowed": True, "limit_reached": False, "windows": [
+        {"remaining_percent": 100, "window_seconds": 18000},
+        {"remaining_percent": 100, "window_seconds": 604800},
+    ]}
+
+
+@pytest.mark.asyncio
+async def test_usage_recovery_releases_only_prior_account_quota(registry, monkeypatch):
+    for account in ("pro", "basic"):
+        put_models(registry, account, ["gpt-5.6-sol", "gpt-7"])
+    until = time.time() + 86400
+    with registry._conn() as db:
+        # Legacy production rows predate observation timestamps.
+        db.execute("INSERT INTO CodexBlocks(provider,slug,reason,until_at) VALUES (?,?,?,?)",
+                   ("pro", "*", "quota_reset_known", until))
+    registry.record_block("basic", "*", "quota_reset_known", until)
+    registry.record_block("pro", "gpt-7", "model_not_found", until)
+    assert registry.quota_retry_response("codex", {}) is not None
+
+    async def usage(account):
+        assert account == "pro"
+        return restored_usage()
+
+    monkeypatch.setattr(registry, "_original_usage_fetch", usage)
+    await registry.refresh_usage("pro")
+    assert [endpoint["name"] for endpoint in registry.resolve_requested_model("codex")] == ["pro"]
+    assert registry.quota_retry_response("codex", {}) is None
+    assert registry.block_until("basic", "gpt-5.6-sol") == until
+    assert registry.block_until("pro", "gpt-7") == until
+    assert {m["slug"]: m["status"] for m in registry.account_view("pro")["models"]} == {
+        "gpt-5.6-sol": "available", "gpt-7": "unsupported",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overrides", [
+    {"allowed": False}, {"allowed": None}, {"limit_reached": True}, {"windows": []},
+    {"windows": [{"remaining_percent": 0}]}, {"windows": [{"remaining_percent": None}]},
+    {"additional_rate_limits": [{"windows": [{"remaining_percent": 0}]}]},
+])
+async def test_no_quota_release_on_incomplete_or_depleted_usage(registry, monkeypatch, overrides):
+    until = time.time() + 86400
+    registry.record_block("pro", "*", "quota_reset_known", until)
+
+    async def usage(_):
+        return {**restored_usage(), **overrides}
+
+    monkeypatch.setattr(registry, "_original_usage_fetch", usage)
+    await registry.refresh_usage("pro")
+    assert registry.block_until("pro", "gpt-5.6-sol") == until
+
+
+@pytest.mark.asyncio
+async def test_in_flight_usage_cannot_clear_newer_inference_block(registry, monkeypatch):
+    until = time.time() + 86400
+
+    async def usage(_):
+        registry.note_error({"name": "pro", "model": "gpt-5.6-sol", "api_mode": "codex_responses"},
+                            429, json.dumps({"error": {"code": "usage_limit_reached", "resets_at": until}}))
+        return restored_usage()
+
+    monkeypatch.setattr(registry, "_original_usage_fetch", usage)
+    await registry.refresh_usage("pro")
+    assert registry.block_until("pro", "gpt-5.6-sol") == until
+
+
 def test_no_guessed_models_without_catalog(registry):
     with pytest.raises(HTTPException) as error:
         reg.resolve_requested_model("gpt-5.6-sol")
@@ -600,8 +667,14 @@ for path, fields in (
                 assert not attempts and not log["provider"]
             else:
                 assert len(attempts) == 2
-        with registry._conn() as db:
-            db.execute("UPDATE CodexBlocks SET until_at=? WHERE provider='codexMateja'", (time.time() - 1,))
+        async def restored(account):
+            assert account == "codexMateja"
+            return {"allowed": True, "limit_reached": False, "windows": [
+                {"remaining_percent": 100, "window_seconds": 18000},
+                {"remaining_percent": 100, "window_seconds": 604800},
+            ]}
+        registry._original_usage_fetch = restored
+        asyncio.run(registry.refresh_usage("codexMateja"))
         impl.http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
         resumed = client.post(path, headers=headers, json=body)
         assert resumed.status_code == 200 and calls[-1] == ("Bearer fixture-codexMateja", astra), resumed.text

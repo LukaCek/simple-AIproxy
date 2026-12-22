@@ -162,7 +162,7 @@
         });
         const item = unique.get(id);
         item.accounts.add(card.dataset.provider);
-        if (model.status === 'available' && !data.limit_reached) {
+        if (model.status === 'available' && data.account_status === 'available') {
           item.availableAccounts.add(card.dataset.provider);
         }
         if (!item.pricing && model.pricing) item.pricing = model.pricing;
@@ -353,10 +353,22 @@
 
   function render(card, data) {
     const status = card.querySelector('.status');
-    status.textContent = data.limit_reached ? 'Limit reached' : 'Available';
-    status.className = data.limit_reached
-      ? 'status rounded-full bg-rose-100 px-3 py-1 text-xs font-semibold text-rose-800'
-      : 'status rounded-full bg-emerald-100 px-3 py-1 text-xs font-semibold text-emerald-800';
+    const state = data.account_status || (data.needs_reauth ? 'needs_reauth'
+      : data.limit_reached ? 'limit_reached' : 'usage_unavailable');
+    const statusLabels = {
+      needs_reauth: 'Sign in required', limit_reached: 'Limit reached',
+      available: 'Available', usage_stale: 'Usage stale', usage_unavailable: 'Usage unavailable'
+    };
+    status.textContent = statusLabels[state] || 'Usage unavailable';
+    status.className = 'status rounded-full px-3 py-1 text-xs font-semibold ' +
+      (state === 'available' ? 'bg-emerald-100 text-emerald-800'
+        : state === 'needs_reauth' || state === 'limit_reached' ? 'bg-rose-100 text-rose-800'
+        : 'bg-amber-100 text-amber-800');
+    const accountWarning = state === 'needs_reauth'
+      ? '<div class="mb-4 rounded-2xl bg-rose-50 p-4 text-rose-900">Sign in again in <a class="font-semibold underline" href="/admin/providers">Providers</a>. Any usage below is last known, not current.</div>'
+      : state === 'usage_stale'
+        ? '<p class="mb-4 text-xs text-amber-700">Last known usage; the latest check was unavailable or is stale.</p>'
+        : '';
 
     const windows = (data.windows || []).map(windowCard).join('');
     const credits = data.credits || {};
@@ -382,7 +394,8 @@
     const modelRows = models.map(model => {
       const status = model.status || 'unknown';
       const label = status === 'available' ? 'text-emerald-700'
-        : status === 'unsupported' ? 'text-rose-700' : 'text-amber-700';
+        : status === 'unsupported' || status === 'needs_reauth' ? 'text-rose-700' : 'text-amber-700';
+      const statusLabel = status === 'needs_reauth' ? 'Sign in required' : status;
       const retry = model.available_after ? ' · retry ' + formatReset(model.available_after) : '';
       const pricing = model.pricing;
       const value = estimate(pricing, tokenExample);
@@ -402,7 +415,7 @@
       return '<div class="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 py-3">' +
         '<div class="min-w-0 flex-1"><b class="text-slate-900">' + escapeHtml(model.display_name) + '</b>' +
         '<div class="text-xs text-slate-500 break-all">' + escapeHtml(model.slug) + '</div>' +
-        '<span class="mt-1 block text-xs ' + label + '">' + escapeHtml(status + retry) + '</span>' + benchmarkLine + '</div>' +
+        '<span class="mt-1 block text-xs ' + label + '">' + escapeHtml(statusLabel + retry) + '</span>' + benchmarkLine + '</div>' +
         '<div class="min-w-0 text-right"><b class="text-slate-900">' + escapeHtml(amount) + '</b>' +
         detail + '</div></div>';
     }).join('');
@@ -424,6 +437,7 @@
       '</section>';
 
     card.querySelector('.usage-body').innerHTML = `
+      ${accountWarning}
       <div class="mb-4 flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-500">
         <span>Plan: <strong class="text-slate-700">${data.plan_type || 'unknown'}</strong></span>
         ${creditsText ? `<span>${creditsText}</span>` : ''}
@@ -431,11 +445,12 @@
       <div class="space-y-3">${windows || '<div class="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-amber-900">No aggregate rate-limit windows returned.</div>'}</div>${modelsHtml}`;
   }
 
-  function renderError(card, error) {
+  function renderError(card, error, needsSignIn = false) {
     const status = card.querySelector('.status');
-    status.textContent = 'Error';
+    status.textContent = needsSignIn ? 'Sign in required' : 'Error';
     status.className = 'status rounded-full bg-rose-100 px-3 py-1 text-xs font-semibold text-rose-800';
-    card.querySelector('.usage-body').innerHTML = `<div class="rounded-2xl border border-rose-200 bg-rose-50 p-4 text-rose-900">${error}</div>`;
+    const body = card.querySelector('.usage-body');
+    body.textContent = needsSignIn ? 'Sign in again in Providers.' : error;
   }
 
   async function refreshCard(card) {
@@ -445,7 +460,12 @@
     try {
       const response = await fetch(`/admin/codex-usage/${encodeURIComponent(provider)}.json`, {cache: 'no-store'});
       const data = await response.json();
-      if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`);
+      if (!response.ok) {
+        card._latestData = null;
+        renderError(card, data.detail || `HTTP ${response.status}`, response.status === 401 || response.status === 403);
+        renderComparison();
+        return;
+      }
       render(card, data);
       renderComparison();
     } catch (error) {

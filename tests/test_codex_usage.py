@@ -184,3 +184,28 @@ def test_public_usage_endpoint_keeps_partial_failures(tmp_path, monkeypatch):
             "message": "Codex profile 'codex-partner' requires reauthentication",
         },
     }
+
+
+def test_usage_401_does_not_invalidate_replaced_credentials(monkeypatch):
+    import asyncio
+    import httpx
+
+    profile = {"name": "test", "oauth": True, "api_mode": "codex_responses",
+               "access_token": "old-token", "account_id": "test-account"}
+    monkeypatch.setattr(main, "config_data", {"providers": [profile]})
+    marked = []
+    monkeypatch.setattr(main, "mark_provider_reauth_required", lambda name, reason: marked.append(name))
+
+    class Client:
+        async def get(self, url, **kwargs):
+            profile["access_token"] = "new-token"
+            return httpx.Response(401, request=httpx.Request("GET", url), json={"error": "Unauthorized"})
+
+    monkeypatch.setattr(main, "http_client", Client())
+    try:
+        asyncio.run(usage.fetch_codex_usage("test"))
+    except HTTPException as error:
+        assert error.status_code == 401
+    else:
+        raise AssertionError("Expected failed authentication")
+    assert marked == []

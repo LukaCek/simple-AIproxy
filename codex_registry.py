@@ -237,6 +237,22 @@ def _error_info(text: str) -> tuple[str, dict[str, Any]]:
         return "", {}
 
 
+def _mark_auth_failure(endpoint: dict[str, Any]) -> bool:
+    """Do not invalidate credentials replaced while the request was in flight."""
+    name = str(endpoint.get("name") or "")
+    token = str(endpoint.get("api_key") or endpoint.get("access_token") or "")
+    with _impl.config_lock:
+        live = _impl.find_provider(name)
+        if (live and live.get("oauth") and live.get("api_mode") == "codex_responses"
+                and str(live.get("api_key") or live.get("access_token") or "") == token):
+            if not live.get("oauth_reauth_required"):
+                _impl.mark_provider_reauth_required(
+                    name, "Codex authentication failed (HTTP 401). Reauthenticate this profile."
+                )
+            return True
+    return False
+
+
 def note_error(endpoint: dict[str, Any], status_code: int, body: str) -> bool:
     """Return True only when a 400 is safely retryable on another account."""
     if endpoint.get("api_mode") != "codex_responses":
@@ -244,6 +260,8 @@ def note_error(endpoint: dict[str, Any], status_code: int, body: str) -> bool:
     name = str(endpoint.get("name") or "")
     model = str(endpoint.get("model") or "")
     code, err = _error_info(body)
+    if status_code == 401:
+        _mark_auth_failure(endpoint)
     if status_code == 400 and code == "model_not_found":
         record_block(name, model, "model_not_found", time.time() + REJECTED_MODEL_SECONDS)
         return True
@@ -290,7 +308,7 @@ def _model_candidates(name: str, *, include_blocked: bool = False) -> list[dict[
         if p is None:
             return []
         if p.get("api_mode") == "codex_responses":
-            if model not in discovered.get(provider_name, set()) or p.get("oauth_reauth_required"):
+            if model not in discovered.get(provider_name, set()) or (p.get("oauth") and not _impl.oauth_provider_connected(p)):
                 return []
             if not include_blocked and block_until(provider_name, model) > time.time():
                 return []
@@ -484,6 +502,9 @@ async def refresh_catalog(provider_name: str) -> None:
                     (checked, checked, provider_name, client_version, etag),
                 )
             return
+        if response.status_code == 401 and not _mark_auth_failure(endpoint):
+            # A late rejection of old credentials must not poison a new login.
+            return
         response.raise_for_status()
         models = parse_models(response.json())
         next_etag = response.headers.get("ETag") or ""
@@ -612,6 +633,29 @@ def account_view(provider_name: str) -> dict[str, Any]:
                 "WHERE provider=? AND until_at>?", (provider_name, time.time())
             ).fetchall()
         }
+    # A cached quota/catalog is historical data, never proof of a valid login.
+    provider = _impl.find_provider(provider_name)
+    catalog_error = str(result["catalog"].get("error") or "")
+    # Recognize the legacy persisted httpx error as well as the live OAuth flag.
+    # A fresh login clears the old catalog and quota via update_codex_profile.
+    catalog_unauthorized = bool(re.match(r"HTTPStatusError: Client error ['\"]401(?:\s|['\"])", catalog_error))
+    needs_reauth = bool(provider and provider.get("oauth") and
+                        (not _impl.oauth_provider_connected(provider) or catalog_unauthorized))
+    checked = result.get("usage_checked_at")
+    if needs_reauth:
+        account_status = "needs_reauth"
+    elif not checked or not result.get("windows"):
+        account_status = "usage_unavailable"
+    elif result.get("usage_error") or time.time() - checked > 3 * USAGE_REFRESH_SECONDS:
+        account_status = "usage_stale"
+    elif result.get("limit_reached") or result.get("allowed") is False:
+        account_status = "limit_reached"
+    elif result.get("allowed") is True:
+        account_status = "available"
+    else:
+        account_status = "usage_unavailable"
+    result["account_status"] = account_status
+    result["needs_reauth"] = needs_reauth
     result["models"] = []
     result["pricing_meta"] = codex_pricing.public_meta()
     result["benchmark_meta"] = codex_benchmarks.benchmark_metadata()
@@ -621,10 +665,11 @@ def account_view(provider_name: str) -> dict[str, Any]:
             **m,
             "pricing": codex_pricing.price_for_model(m["slug"]),
             "benchmarks": codex_benchmarks.model_benchmarks(m["slug"]),
-            "status": ("unsupported" if block and block["reason"] == "model_not_found"
+            "status": ("needs_reauth" if needs_reauth
+                       else "unsupported" if block and block["reason"] == "model_not_found"
                        else "limited" if block else "available"),
-            "available_after": block["until_at"] if block else None,
-            "reason": block["reason"] if block else None,
+            "available_after": block["until_at"] if block and not needs_reauth else None,
+            "reason": "authentication_required" if needs_reauth else block["reason"] if block else None,
         })
     return result
 

@@ -184,6 +184,8 @@ async def fetch_codex_usage(provider_name: str) -> dict[str, Any]:
     provider = _impl.find_provider(provider_name) or provider
     access_token = str(provider.get("access_token") or provider.get("api_key") or "").strip()
     if not access_token:
+        if provider.get("oauth"):
+            _impl.mark_provider_reauth_required(provider_name, "Codex profile has no access token. Reauthenticate this profile.")
         raise HTTPException(status_code=401, detail="Codex profile is not authenticated")
     account_id = codex_account_id(provider)
     if not account_id:
@@ -223,7 +225,12 @@ async def fetch_codex_usage(provider_name: str) -> dict[str, Any]:
             continue
         text = response.text[:1000]
         if response.status_code in {401, 403}:
-            _impl.mark_provider_reauth_required(provider_name, f"Codex usage authentication failed ({response.status_code}). Reauthenticate this profile.")
+            # A request authenticated with old credentials must not invalidate a
+            # profile that was reauthenticated while this poll was in flight.
+            with _impl.config_lock:
+                live = _impl.find_provider(provider_name)
+                if live and str(live.get("access_token") or live.get("api_key") or "").strip() == access_token:
+                    _impl.mark_provider_reauth_required(provider_name, f"Codex usage authentication failed ({response.status_code}). Reauthenticate this profile.")
         raise HTTPException(status_code=response.status_code, detail=text or f"Codex usage request failed ({response.status_code})")
     raise HTTPException(status_code=502, detail=last_error or "Codex usage endpoint is unavailable")
 

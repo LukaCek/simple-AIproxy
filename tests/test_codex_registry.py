@@ -692,3 +692,87 @@ assert {(ep["name"], ep["model"]) for ep in impl.resolve_requested_model("codex"
         cwd=root, capture_output=True, text=True, timeout=30,
     )
     assert result.returncode == 0, result.stderr[-4000:]
+
+@pytest.mark.asyncio
+async def test_auth_failure_overrides_cached_available_quota_and_models(registry, monkeypatch):
+    from fastapi.testclient import TestClient
+    import codex_usage_entrypoint as usage
+
+    put_models(registry, "pro", ["gpt-5.6-sol"])
+    put_models(registry, "basic", ["gpt-5.6-sol"])
+
+    async def current_usage(_):
+        return restored_usage()
+
+    monkeypatch.setattr(registry, "_original_usage_fetch", current_usage)
+    monkeypatch.setattr(main, "save_config", lambda _: None)
+    await registry.refresh_usage("pro")
+    await registry.refresh_usage("basic")
+    assert registry.account_view("pro")["account_status"] == "available"
+
+    class RejectedCatalog:
+        async def get(self, url, **kwargs):
+            return httpx.Response(401, request=httpx.Request("GET", url), json={"error": "Unauthorized"})
+
+    monkeypatch.setattr(main, "http_client", RejectedCatalog())
+    await registry.refresh_catalog("pro")
+    assert main.find_provider("pro")["oauth_reauth_required"]
+    assert not main.oauth_provider_connected(main.find_provider("pro"))
+    # Exercise the actual dashboard JSON route with the production cache adapter.
+    monkeypatch.setattr(usage, "fetch_codex_usage", registry.cached_usage)
+    usage.app.dependency_overrides[main.verify_admin] = lambda: None
+    try:
+        # Synchronous TestClient starts its own thread for the request.
+        response = await asyncio.to_thread(TestClient(usage.app).get, "/admin/codex-usage/pro.json")
+    finally:
+        usage.app.dependency_overrides.pop(main.verify_admin, None)
+    assert response.status_code == 200
+    view = response.json()
+    assert view["account_status"] == "needs_reauth" and view["needs_reauth"]
+    assert view["windows"][0]["remaining_percent"] == 100
+    assert view["models"][0]["status"] == "needs_reauth"
+    assert registry.account_view("basic")["account_status"] == "available"
+    assert [endpoint["name"] for endpoint in registry.resolve_requested_model("codex")] == ["basic"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_catalog_401_and_unknown_usage_do_not_look_available(registry, monkeypatch):
+    put_models(registry, "pro", ["gpt-5.6-sol"])
+    assert registry.account_view("pro")["account_status"] == "usage_unavailable"
+
+    async def current_usage(_):
+        return restored_usage()
+
+    monkeypatch.setattr(registry, "_original_usage_fetch", current_usage)
+    await registry.refresh_usage("pro")
+    with registry._conn() as db:
+        db.execute("UPDATE CodexCatalogs SET error=? WHERE provider='pro'",
+                   ("HTTPStatusError: Client error '401 Unauthorized' for url 'https://example.test/models'",))
+    assert registry.account_view("pro")["account_status"] == "needs_reauth"
+    with registry._conn() as db:
+        db.execute("UPDATE CodexCatalogs SET error=NULL WHERE provider='pro'")
+        db.execute("UPDATE CodexQuota SET error='TimeoutError' WHERE provider='pro'")
+    assert registry.account_view("pro")["account_status"] == "usage_stale"
+
+
+@pytest.mark.asyncio
+async def test_plain_inference_401_only_invalidates_current_credentials(registry, monkeypatch):
+    put_models(registry, "pro", ["gpt-5.6-sol"])
+    monkeypatch.setattr(main, "save_config", lambda _: None)
+    endpoint = main.provider_to_endpoint(main.find_provider("pro"))
+    main.find_provider("pro")["access_token"] = "new-token"
+    registry.note_error(endpoint, 401, "{}")
+    assert not main.find_provider("pro").get("oauth_reauth_required")
+    endpoint = main.provider_to_endpoint(main.find_provider("pro"))
+    registry.note_error(endpoint, 401, '{"error":{"message":"Unauthorized"}}')
+    assert registry.account_view("pro")["account_status"] == "needs_reauth"
+    # Sign-in replaces credentials and clears the reauth flag; cached data isn't
+    # enough until the next successful usage check after the real cache reset.
+    main.find_provider("pro").pop("oauth_reauth_required")
+    main.find_provider("pro").pop("oauth_error")
+    assert registry.account_view("pro")["account_status"] == "usage_unavailable"
+    async def current_usage(_):
+        return restored_usage()
+    monkeypatch.setattr(registry, "_original_usage_fetch", current_usage)
+    await registry.refresh_usage("pro")
+    assert registry.account_view("pro")["account_status"] == "available"

@@ -239,6 +239,35 @@
 </details>
 
 <details class="provider-fold provider-panel rounded-3xl border border-slate-200 bg-white">
+  <summary class="provider-summary"><span><strong>Text-to-speech</strong><small>Optional OpenAI-compatible speech synthesis</small></span></summary>
+  <div class="provider-fold-body">
+    <p class="text-sm text-slate-500 mb-3">Configured speech models are listed at <code>/v1/audio/speech/models</code> (authenticated). Synthesis uses <code>/v1/audio/speech</code>. No automatic probes, charges or chat routing changes. Voice and language support are operator declarations, not tested quality.</p>
+    {% for provider in synthesis_providers %}
+    <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border p-3 mb-2">
+      <div class="min-w-0"><strong class="break-all">{{ provider.name }}</strong><p class="text-xs break-all">{{ provider.models | join(', ') }}</p><small>{{ 'Configured (not verified)' if provider.ready else 'Credential unavailable' }}</small></div>
+      <form method="post" action="/admin/providers/audio-speech/remove" onsubmit="return confirm('Remove this speech provider?');">
+        <input type="hidden" name="name" value="{{ provider.name | e }}" />
+        <button type="submit" class="rounded-lg border px-3 py-2 text-sm text-rose-700">Remove</button>
+      </form>
+    </div>
+    {% else %}<p class="mb-3 text-sm">No speech synthesis provider configured.</p>{% endfor %}
+    <form action="/admin/providers/audio-speech" method="post" class="space-y-4">
+      <div><label class="mb-2 block text-sm font-medium" for="tts-name">Name</label><input id="tts-name" name="name" required class="w-full" placeholder="my-speech-provider" /></div>
+      <div><label class="mb-2 block text-sm font-medium" for="tts-url">Speech synthesis URL</label><input id="tts-url" type="url" name="base_url" required class="w-full" placeholder="https://api.example.com/v1/audio/speech" /></div>
+      <div><label class="mb-2 block text-sm font-medium" for="tts-model">Exact model ID</label><input id="tts-model" name="model" required class="w-full" placeholder="Provider's documented model ID" /></div>
+      <div><label class="mb-2 block text-sm font-medium" for="tts-voices">Voices and declared languages</label><textarea id="tts-voices" name="voices" required rows="3" class="w-full" placeholder="voice-id: sl,it,en"></textarea><p class="mt-1 text-xs text-slate-500">One documented voice ID per line, followed by colon and supported language codes. Add only known capabilities.</p></div>
+      <div><label class="mb-2 block text-sm font-medium" for="tts-formats">Response formats</label><input id="tts-formats" name="formats" required value="mp3" class="w-full" /><p class="mt-1 text-xs text-slate-500">Enter mp3, wav, or mp3,wav if your provider supports both.</p></div>
+      <label class="flex items-center gap-2 text-sm"><input type="checkbox" name="supports_speed" value="true" /> Provider supports speed parameter</label>
+      <div><label class="mb-2 block text-sm font-medium" for="tts-key">Provider API key</label><input id="tts-key" name="api_key" type="password" autocomplete="new-password" class="w-full" /></div>
+      <div><label class="mb-2 block text-sm font-medium" for="tts-env">OR server-side credential variable</label><input id="tts-env" name="api_key_env" class="w-full" placeholder="SPEECH_API_KEY" /></div>
+      <label class="flex items-center gap-2 text-sm"><input type="checkbox" name="no_auth" value="true" /> OR explicitly use a backend without authentication</label>
+      <div><label class="mb-2 block text-sm font-medium" for="tts-description">Comment (optional)</label><input id="tts-description" name="description" class="w-full" /></div>
+      <button type="submit" class="inline-flex items-center rounded-2xl bg-slate-900 px-4 py-3 text-sm font-semibold text-white">Add speech provider</button>
+    </form>
+  </div>
+</details>
+
+<details class="provider-fold provider-panel rounded-3xl border border-slate-200 bg-white">
   <summary class="provider-summary"><span><strong>Ollama</strong><small>Connect a local or remote server</small></span></summary>
   <div class="provider-fold-body">
       <div>

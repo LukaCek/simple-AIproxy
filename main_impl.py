@@ -185,6 +185,8 @@ def load_config() -> Dict[str, Any]:
         from routing_preferences import validate_config
         data = normalize_config_schema(data)
         validate_config(data)
+        from speech_config import validate_config as validate_speech_config
+        validate_speech_config(data)
         reasoning.validate(data)
         return data
 
@@ -192,6 +194,8 @@ def load_config() -> Dict[str, Any]:
 def save_config(data: Dict[str, Any]) -> None:
     from routing_preferences import validate_config
     validate_config(data)
+    from speech_config import validate_config as validate_speech_config
+    validate_speech_config(data)
     reasoning.validate(data)
     with config_lock:
         with open(CONFIG_PATH, "w", encoding="utf-8") as handle:
@@ -3587,6 +3591,7 @@ async def admin_groups_delete(group_name: str) -> RedirectResponse:
 
 @app.get("/admin/providers", response_class=HTMLResponse, dependencies=[Depends(verify_admin)])
 def admin_providers(request: Request, message: Optional[str] = None) -> Any:
+    from audio_speech import public_providers
     providers = get_providers()
     return templates.TemplateResponse(
         request=request,
@@ -3596,6 +3601,7 @@ def admin_providers(request: Request, message: Optional[str] = None) -> Any:
             "message": message,
             "reasoning_efforts": reasoning.EFFORTS,
             "codex_exists": any(provider.get("name") == "codex" for provider in providers),
+            "synthesis_providers": public_providers(),
         },
     )
 

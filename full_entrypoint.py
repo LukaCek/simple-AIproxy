@@ -19,6 +19,9 @@ import codex_pricing as _codex_pricing  # noqa: F401
 # Register OpenAI-compatible speech-to-text proxying on the shared app.
 import audio_transcriptions as _audio_transcriptions  # noqa: F401
 
+# Speech synthesis is opt-in and separate from chat and transcription pools.
+import audio_speech as _audio_speech  # noqa: F401
+
 # Finally attach the dynamic free-model registry to the shared base application.
 import free_model_registry as _free_registry
 import main_impl as _impl

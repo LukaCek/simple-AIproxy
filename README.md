@@ -559,3 +559,45 @@ The test suite covers the base proxy and production extensions, including:
 - Prefer deployment-only `config.yml`, mounted secrets, or environment-managed config.
 - Set `ADMIN_USERNAME` and `ADMIN_PASSWORD` in production.
 - The in-memory round-robin counter and provider cooldown state reset on process restart. If you run multiple worker processes and need exact global balancing/circuit state, move that shared state to SQLite/Redis.
+
+### Optional text-to-speech (speech synthesis)
+
+There is no enabled default speech synthesis provider, no automatic probe, and no
+automatic fallback to a paid service. A proxy administrator may add an existing
+OpenAI-compatible TTS backend in **Providers → Add a provider → Text-to-speech**,
+with the provider's documented model ID, voice IDs and languages (`sl`, `it`, `en`,
+for example). The language list is an operator declaration, not a quality check.
+Specify only formats and speed control your chosen provider actually implements.
+The server can read an upstream credential from an environment variable or an
+administrator-supplied key; never put the upstream key into a client. Only choose
+unauthenticated mode for an intentionally unauthenticated backend you control.
+
+The equivalent optional configuration section is separate from all chat and
+transcription routing, for example (placeholder IDs, not supported models):
+
+```yaml
+speech_providers:
+  - name: my-speech-backend
+    url: https://speech.example.invalid/v1/audio/speech
+    api_key_env: SPEECH_API_KEY
+    models:
+      - id: documented-model-id
+        voices:
+          - id: documented-voice-id
+            languages: [it, sl, en]
+        formats: [mp3, wav]
+        supports_speed: false
+```
+
+Using the existing proxy API Bearer token, `GET /v1/audio/speech/models` returns
+`{"object":"list","data":[{"id":"…","object":"model","voices":[{"id":"…","languages":["it"]}],"formats":["mp3"],"supports_speed":false}]}`.
+The list is empty when there is no configured ready provider; it contains no
+provider keys or URLs. A voice is considered configured, not verified by a live
+paid request. `POST /v1/audio/speech` accepts JSON `model`, `voice`, `input`,
+`response_format` (`mp3` by default, or `wav` if enabled), and optional `speed`
+(only if the model supports it). The response is binary audio. JSON and audio
+sizes are bounded; the proxy does not retry synthesis automatically. The request
+is forwarded to the chosen upstream, so lesson text sent for cloud synthesis
+will leave the client and may be processed by that provider. Proxy audio logs
+keep timing, status, model and provider only, not text, audio, upstream error
+bodies or credentials. Existing chat and transcription routing are unchanged.

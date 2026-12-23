@@ -1,0 +1,211 @@
+import json
+import sqlite3
+import struct
+import sys
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import audio_speech
+import main_impl as impl
+import speech_config
+
+KEY = "client-secret"
+UPSTREAM = "upstream-secret"
+PRIVATE_TEXT = "private lesson vorrei Živjo"
+ADMIN = (impl.ADMIN_USERNAME, impl.ADMIN_PASSWORD)
+ORIGIN = {"Origin": "http://testserver"}
+AUTH = {"Authorization": f"Bearer {KEY}"}
+MP3 = b"ID3" + bytes(32)
+WAV = b"RIFF" + struct.pack("<I", 36) + b"WAVE" + bytes(32)
+
+
+def good_provider():
+    return {"name": "test-tts", "url": "https://speech.example.invalid/v1", "api_key": UPSTREAM,
+            "models": [{"id": "tts-model", "voices": [{"id": "voice-a", "languages": ["sl", "it", "en"]}],
+                        "formats": ["mp3", "wav"], "supports_speed": True}]}
+
+
+def payload(**changes):
+    out = {"model": "tts-model", "voice": "voice-a", "input": PRIVATE_TEXT}
+    out.update(changes)
+    return out
+
+
+@pytest.fixture
+def speech_client(tmp_path, monkeypatch):
+    db_path = tmp_path / "app.db"
+    config_path = tmp_path / "config.yml"
+    config_path.write_text("providers:\n  - name: chat\n    models: [chat-model]\n    url: https://chat.example.invalid/v1\ngroups: {}\n")
+    monkeypatch.setattr(impl, "DB_PATH", db_path)
+    monkeypatch.setattr(impl, "CONFIG_PATH", config_path)
+    impl.init_database()
+    with sqlite3.connect(db_path) as db:
+        db.execute("INSERT INTO API_Keys (name, key, created_at) VALUES (?, ?, ?)", ("pinme", KEY, "now"))
+    with TestClient(impl.app) as client:
+        calls = []
+        def handler(request):
+            calls.append(request)
+            if json.loads(request.content).get("response_format") == "wav":
+                return httpx.Response(200, headers={"Content-Type": "audio/wav"}, content=WAV)
+            return httpx.Response(200, headers={"Content-Type": "audio/mpeg"}, content=MP3)
+        fake = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        monkeypatch.setattr(impl, "http_client", fake)
+        # Don't modify the actual configured providers or credentials on disk.
+        impl.config_data = impl.load_config()
+        yield client, calls, db_path
+
+
+def configure():
+    impl.config_data[speech_config.KEY] = [good_provider()]
+
+
+def test_requires_existing_proxy_key_and_empty_default(speech_client):
+    client, calls, _ = speech_client
+    for path in ("/v1/audio/speech/models", "/v1/audio/speech"):
+        response = client.get(path) if path.endswith("models") else client.post(path, json=payload())
+        assert response.status_code == 401
+    assert client.get("/v1/audio/speech/models", headers=AUTH).json() == {"object": "list", "data": []}
+    assert client.post("/v1/audio/speech", headers=AUTH, json=payload()).status_code == 404
+    assert not calls
+
+
+def test_discovery_only_configured_models_and_voices(speech_client):
+    client, calls, _ = speech_client
+    configure()
+    res = client.get("/v1/audio/speech/models", headers=AUTH)
+    assert res.status_code == 200 and res.headers["Cache-Control"] == "no-store"
+    assert res.json()["data"] == [{"id": "tts-model", "object": "model", "voices": [{"id":"voice-a", "languages":["sl","it","en"]}], "formats":["mp3","wav"], "supports_speed":True}]
+    assert UPSTREAM not in res.text and "speech.example" not in res.text
+    assert not calls
+    # The speech model never joins general chat model resolution/discovery.
+    chat = client.get("/v1/models", headers=AUTH)
+    assert chat.status_code == 200
+    assert "tts-model" not in chat.text
+
+
+def test_success_upstream_headers_exact_payload_and_private_logs(speech_client):
+    client, calls, db_path = speech_client
+    configure()
+    form = payload(response_format="wav", speed=0.85)
+    res = client.post("/v1/audio/speech", headers=AUTH, json=form)
+    assert res.status_code == 200 and res.content == WAV
+    assert res.headers["Content-Type"] == "audio/wav"
+    assert res.headers["Cache-Control"] == "no-store" and res.headers["X-Request-ID"]
+    assert len(calls) == 1 and str(calls[0].url) == "https://speech.example.invalid/v1/audio/speech"
+    assert calls[0].headers["Authorization"] == "Bearer " + UPSTREAM
+    assert json.loads(calls[0].content) == form
+    assert KEY not in str(calls[0].headers)
+    with sqlite3.connect(db_path) as db:
+        row = db.execute("SELECT api_key,api_key_name,prompt,output,error,status_code,total_ms FROM Logs").fetchone()
+    assert row[:6] == (None, "pinme", "[speech synthesis]", "", None, 200)
+    assert row[6] >= 0
+
+
+@pytest.mark.parametrize("changes,code", [
+    ({"voice":"unknown"},400), ({"model":"unknown"},404), ({"input":""},400),
+    ({"input":"x"*4097},413), ({"response_format":"json"},400), ({"speed": 9},400),
+    ({"speed": True},400), ({"voice": []},400), ({"input": {"text":"secret"}},400),
+    ({"extra":PRIVATE_TEXT},400), ({"response_format":[]},400),
+])
+def test_rejected_payload_never_sent_or_echoed(speech_client, changes, code):
+    client, calls, _ = speech_client
+    configure()
+    res = client.post("/v1/audio/speech", headers=AUTH, json=payload(**changes))
+    assert res.status_code == code
+    assert PRIVATE_TEXT not in res.text and not calls
+
+
+def test_missing_env_key_discovery_empty_and_no_requests(speech_client, monkeypatch):
+    client, calls, _ = speech_client
+    configure()
+    provider = impl.config_data[speech_config.KEY][0]
+    provider.pop("api_key")
+    provider["api_key_env"] = "TEST_UNSET_SPEECH_KEY"
+    monkeypatch.delenv("TEST_UNSET_SPEECH_KEY", raising=False)
+    assert client.get("/v1/audio/speech/models", headers=AUTH).json()["data"] == []
+    assert client.post("/v1/audio/speech", headers=AUTH, json=payload()).status_code == 503
+    assert not calls
+    monkeypatch.setenv("TEST_UNSET_SPEECH_KEY", "env-token")
+    assert client.post("/v1/audio/speech", headers=AUTH, json=payload()).status_code == 200
+    assert calls[0].headers["Authorization"] == "Bearer env-token"
+
+
+def test_unsupported_speed_and_format_no_requests(speech_client):
+    client, calls, _ = speech_client
+    configure()
+    model = impl.config_data[speech_config.KEY][0]["models"][0]
+    model.update(supports_speed=False, formats=["mp3"])
+    assert client.post("/v1/audio/speech", headers=AUTH, json=payload(speed=0.8)).status_code == 400
+    assert client.post("/v1/audio/speech", headers=AUTH, json=payload(response_format="wav")).status_code == 400
+    assert not calls
+    assert client.post("/v1/audio/speech", headers=AUTH, json=payload(speed=1)).status_code == 200
+    assert "speed" not in json.loads(calls[0].content)
+
+
+@pytest.mark.parametrize("provider_status,provider_type,content,expected", [
+    (429,"application/json",PRIVATE_TEXT.encode(),429),
+    (302,"text/html",PRIVATE_TEXT.encode(),502),
+    (401,"application/json",UPSTREAM.encode(),502),
+    (200,"application/json",PRIVATE_TEXT.encode(),502),
+    (200,"audio/mpeg",PRIVATE_TEXT.encode(),502),
+])
+def test_upstream_errors_are_sanitized_and_never_retried(speech_client, monkeypatch, provider_status,provider_type,content,expected):
+    client, calls, db_path = speech_client
+    configure()
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(provider_status, headers={"Content-Type":provider_type,"Location":"https://redirect.invalid"}, content=content)
+    monkeypatch.setattr(impl,"http_client",httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    res = client.post("/v1/audio/speech", headers=AUTH,json=payload())
+    assert res.status_code == expected and len(calls) == 1
+    assert PRIVATE_TEXT not in res.text and UPSTREAM not in res.text
+    with sqlite3.connect(db_path) as db:
+        logs = str(db.execute("SELECT api_key,prompt,output,error FROM Logs").fetchall())
+    assert PRIVATE_TEXT not in logs and UPSTREAM not in logs and KEY not in logs
+
+
+def test_response_limit(speech_client, monkeypatch):
+    client, calls, _ = speech_client
+    configure()
+    monkeypatch.setattr(audio_speech,"MAX_OUTPUT_BYTES",4)
+    res = client.post("/v1/audio/speech",headers=AUTH,json=payload())
+    assert res.status_code == 502 and len(calls) == 1
+
+
+def test_admin_form_is_opt_in_authenticated_same_origin_and_no_probe(speech_client):
+    client, calls, _ = speech_client
+    form = {"name":"test-tts","base_url":"https://speech.example.invalid/v1","model":"tts-model",
+            "voices":"voice-a: sl,it,en","api_key":UPSTREAM,"formats":"mp3,wav","supports_speed":"true"}
+    route = "/admin/providers/audio-speech"
+    assert client.post(route,data=form).status_code == 401
+    assert client.post(route,data=form,auth=ADMIN).status_code == 403
+    html = client.get("/admin/providers",auth=ADMIN)
+    assert html.status_code == 200 and f'action="{route}"' in html.text
+    assert client.post(route,data=form,auth=ADMIN,headers=ORIGIN,follow_redirects=False).status_code == 303
+    assert client.post(route,data=form,auth=ADMIN,headers=ORIGIN,follow_redirects=False).status_code == 400
+    assert UPSTREAM not in client.get("/admin/providers",auth=ADMIN).text
+    assert not calls
+    assert [p["name"] for p in impl.config_data["providers"]] == ["chat"]
+    assert client.get("/v1/audio/speech/models",headers=AUTH).json()["data"][0]["id"] == "tts-model"
+    assert client.post(route+"/remove",data={"name":"test-tts"},auth=ADMIN,headers=ORIGIN,follow_redirects=False).status_code == 303
+    assert client.get("/v1/audio/speech/models",headers=AUTH).json()["data"] == []
+
+
+@pytest.mark.parametrize("url", ["file:///etc/passwd", "https://user:pass@example.com/v1", "https://example.com/v1?x=y", "https://example.com/v1/audio/transcriptions", "https://example.com/v1#foo"])
+def test_reject_unsafe_or_wrong_urls(url):
+    with pytest.raises(ValueError):
+        speech_config.speech_url(url)
+
+
+def test_full_entrypoint_registers_speech_routes():
+    import subprocess
+    script = """import full_entrypoint
+routes = {(r.path, method) for r in full_entrypoint.app.routes if hasattr(r, 'methods') for method in r.methods}
+assert ('/v1/audio/speech', 'POST') in routes
+assert ('/v1/audio/speech/models', 'GET') in routes
+"""
+    subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[1], check=True)

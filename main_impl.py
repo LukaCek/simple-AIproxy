@@ -1677,7 +1677,7 @@ def resolve_requested_model(model_name: str) -> List[Dict[str, Any]]:
     return route_endpoints(model_name, endpoints)
 
 
-def build_playground_messages(prompt: str, image_data_url: str = "") -> List[Dict[str, Any]]:
+def build_playground_messages(prompt: str, image_data_url: str = "", history=None) -> List[Dict[str, Any]]:
     if image_data_url:
         content: Any = [
             {"type": "text", "text": prompt},
@@ -1685,7 +1685,7 @@ def build_playground_messages(prompt: str, image_data_url: str = "") -> List[Dic
         ]
     else:
         content = prompt
-    return [{"role": "user", "content": content}]
+    return list(history or []) + [{"role": "user", "content": content}]
 
 
 def extract_chat_message_text(response_text: str) -> str:
@@ -1776,7 +1776,7 @@ def playground_reasoning_fields(effort: str = "", *, compute: bool = False) -> D
     return {"reasoning_effort": effort}
 
 
-def build_playground_curl_for_target(target: str, model_name: str, prompt: str, image_data_url: str = "", proxy_url: str = "/v1/chat/completions", visibility: str = "private", reasoning_effort: str = "") -> str:
+def build_playground_curl_for_target(target: str, model_name: str, prompt: str, image_data_url: str = "", proxy_url: str = "/v1/chat/completions", visibility: str = "private", reasoning_effort: str = "", history=None) -> str:
     target_type, target_name = parse_playground_target(target)
     if target_type == "compute":
         if target_name != "local" or model_name not in compute_playground_models():
@@ -1784,7 +1784,7 @@ def build_playground_curl_for_target(target: str, model_name: str, prompt: str, 
         if image_data_url:
             raise HTTPException(status_code=400, detail="CPU compute models in this catalog do not support images")
         payload = {"model": model_name, "stream": False, **playground_reasoning_fields(reasoning_effort, compute=True), "max_tokens": 512 if reasoning_effort == "on" else 128,
-                   "messages": build_playground_messages(prompt)}
+                   "messages": build_playground_messages(prompt, history=history)}
         if visibility == "public":
             payload["aiproxy_visibility"] = "public"
         return build_curl_command(proxy_url, payload, True)
@@ -1802,7 +1802,7 @@ def build_playground_curl_for_target(target: str, model_name: str, prompt: str, 
         if not model_name or model_name not in get_models_for_provider(target_name):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Model '{model_name}' is not configured for provider '{target_name}'")
         payload_model = model_name
-    payload = {"model": payload_model, "messages": build_playground_messages(prompt, image_data_url), "stream": True,
+    payload = {"model": payload_model, "messages": build_playground_messages(prompt, image_data_url, history), "stream": True,
                **playground_reasoning_fields(reasoning_effort)}
     return build_curl_command(proxy_url, payload, True)
 
@@ -1828,9 +1828,9 @@ def prune_playground_jobs(max_age_seconds: int = 3600) -> None:
                 playground_jobs.pop(job_id, None)
 
 
-async def run_playground_job(job_id: str, target: str, model: str, prompt: str, image_data_url: str, visibility: str = "private", reasoning_effort: str = "") -> None:
+async def run_playground_job(job_id: str, target: str, model: str, prompt: str, image_data_url: str, visibility: str = "private", reasoning_effort: str = "", history=None) -> None:
     try:
-        response = await test_playground_target(target, model, prompt, image_data_url=image_data_url, visibility=visibility, reasoning_effort=reasoning_effort)
+        response = await test_playground_target(target, model, prompt, image_data_url=image_data_url, visibility=visibility, reasoning_effort=reasoning_effort, **({"history": history} if history else {}))
         set_playground_job(job_id, {
             "status": "done",
             "success": bool(response.get("success")),
@@ -1858,9 +1858,11 @@ async def run_playground_job(job_id: str, target: str, model: str, prompt: str, 
         })
 
 
-async def test_playground_target(target: str, model_name: str, prompt: str, image_data_url: str = "", visibility: str = "private", reasoning_effort: str = "") -> Dict[str, Any]:
+async def test_playground_target(target: str, model_name: str, prompt: str, image_data_url: str = "", visibility: str = "private", reasoning_effort: str = "", history=None) -> Dict[str, Any]:
     target_type, target_name = parse_playground_target(target)
     fields = {"reasoning_effort": reasoning_effort} if reasoning_effort else {}
+    if history:
+        fields["history"] = history
     if target_type == "compute":
         return await test_compute_playground_model(target_name, model_name, prompt, image_data_url, visibility, **fields)
     if target_type == "group":
@@ -1869,7 +1871,7 @@ async def test_playground_target(target: str, model_name: str, prompt: str, imag
 
 
 async def test_compute_playground_model(target: str, model: str, prompt: str,
-                                        image: str = "", visibility: str = "private", reasoning_effort: str = "") -> Dict[str, Any]:
+                                        image: str = "", visibility: str = "private", reasoning_effort: str = "", history=None) -> Dict[str, Any]:
     """Use existing WSS compute plane; never bypass per-node trust checks."""
     if target != "local" or model not in compute_playground_models():
         raise HTTPException(404, "Compute model is not ready on a connected worker")
@@ -1881,7 +1883,7 @@ async def test_compute_playground_model(target: str, model: str, prompt: str,
     from compute_scheduler import order_candidates
 
     payload = {"model": model, "stream": False, **playground_reasoning_fields(reasoning_effort, compute=True), "max_tokens": 512 if reasoning_effort == "on" else 128,
-               "messages": build_playground_messages(prompt)}
+               "messages": build_playground_messages(prompt, history=history)}
     if visibility == "public":
         payload["aiproxy_visibility"] = "public"
     candidates = (automatic_endpoints(payload) if model == "local/auto"
@@ -1910,11 +1912,11 @@ async def test_compute_playground_model(target: str, model: str, prompt: str,
     raise HTTPException(503, "Compute workers unavailable: " + "; ".join(failures[-3:]))
 
 
-async def test_provider_model(provider_name: str, model_name: str, prompt: str, image_data_url: str = "", reasoning_effort: str = "") -> Dict[str, Any]:
+async def test_provider_model(provider_name: str, model_name: str, prompt: str, image_data_url: str = "", reasoning_effort: str = "", history=None) -> Dict[str, Any]:
     from quota_manager import UsageReader
     provider = find_provider(provider_name)
     fields = playground_reasoning_fields(reasoning_effort)
-    payload = {"model": model_name, "messages": build_playground_messages(prompt, image_data_url), **fields}
+    payload = {"model": model_name, "messages": build_playground_messages(prompt, image_data_url, history), **fields}
     request_id = uuid.uuid4().hex
     usage = UsageReader()
     sent_effort = None
@@ -2082,11 +2084,11 @@ async def _test_routed_group(group_name: str, payload: Dict[str, Any]) -> Dict[s
             conn.execute("DELETE FROM API_Keys WHERE key=?", (key,))
 
 
-async def test_group_model(group_name: str, model_name: str, prompt: str, image_data_url: str = "", reasoning_effort: str = "") -> Dict[str, Any]:
+async def test_group_model(group_name: str, model_name: str, prompt: str, image_data_url: str = "", reasoning_effort: str = "", history=None) -> Dict[str, Any]:
     if model_name != group_name:
         message = f"Group playground model must be '{group_name}'"
         return {"success": False, "provider": f"group:{group_name}", "target_type": "group", "status_code": 400, "response": message, "assistant_text": message}
-    payload = {"model": group_name, "messages": build_playground_messages(prompt, image_data_url),
+    payload = {"model": group_name, "messages": build_playground_messages(prompt, image_data_url, history),
                **playground_reasoning_fields(reasoning_effort)}
     from routing_preferences import for_request
     import sys
@@ -3842,13 +3844,42 @@ async def admin_providers_delete_post(name: str) -> RedirectResponse:
     return RedirectResponse(url=f"/admin/providers?message=Deleted+provider:+{quote(name)}", status_code=status.HTTP_303_SEE_OTHER)
 
 
+def playground_chat_targets():
+    from audio_transcriptions import AUDIO_MODE
+    return [{"name": p["name"], "models": p["models"]} for p in get_providers()
+            if p.get("api_mode") != AUDIO_MODE and p["models"] and not p.get("oauth_needs_reauth")]
+
+
+def parse_playground_history(raw: str):
+    if not raw:
+        return []
+    if len(raw.encode("utf-8")) > 128000:
+        raise HTTPException(413, "Conversation context too large; start a new chat")
+    try:
+        messages = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise HTTPException(400, "Invalid conversation context") from None
+    if not isinstance(messages, list) or len(messages) > 20 or len(messages) % 2:
+        raise HTTPException(400, "Conversation must contain at most 10 complete text exchanges")
+    count = 0
+    for i, item in enumerate(messages):
+        if (not isinstance(item, dict) or set(item) != {"role", "content"}
+                or item["role"] != ("user" if i % 2 == 0 else "assistant")
+                or not isinstance(item["content"], str) or not item["content"].strip()):
+            raise HTTPException(400, "Invalid conversation role or content")
+        count += len(item["content"])
+    if count > 32000:
+        raise HTTPException(413, "Conversation text exceeds limit; start a new chat")
+    return messages
+
+
 @app.get("/admin/playground", response_class=HTMLResponse, dependencies=[Depends(verify_admin)])
 def admin_playground(request: Request, result: Optional[str] = None, provider: Optional[str] = None, status_code: Optional[int] = None, error: Optional[str] = None) -> Any:
     return templates.TemplateResponse(
         request=request,
         name="playground.html",
         context={
-            "providers": get_providers(),
+            "providers": playground_chat_targets(),
             "groups": get_groups(),
             "compute_models": compute_playground_models(),
             "reasoning_efforts": reasoning.EFFORTS,
@@ -3871,9 +3902,11 @@ async def admin_playground_run_async(
     image: Optional[UploadFile] = File(None),
     aiproxy_visibility: str = Form("private"),
     reasoning_effort: str = Form(""),
+    history: str = Form(""),
 ) -> JSONResponse:
     if aiproxy_visibility not in ("private", "public"):
         raise HTTPException(400, "Invalid compute prompt visibility")
+    conversation = parse_playground_history(history)
     prune_playground_jobs()
     image_data_url, image_filename = await image_upload_to_data_url(image)
     curl_command = build_playground_curl_for_target(
@@ -3884,6 +3917,7 @@ async def admin_playground_run_async(
         proxy_url=build_aiproxy_chat_completions_url(request),
         visibility=aiproxy_visibility,
         reasoning_effort=reasoning_effort,
+        history=conversation,
     )
     job_id = uuid.uuid4().hex
     with playground_jobs_lock:
@@ -3905,7 +3939,7 @@ async def admin_playground_run_async(
             "created_at": datetime.utcnow().isoformat(),
             "updated_at": datetime.utcnow().isoformat(),
         }
-    background_tasks.add_task(run_playground_job, job_id, provider, model, prompt, image_data_url, aiproxy_visibility, reasoning_effort)
+    background_tasks.add_task(run_playground_job, job_id, provider, model, prompt, image_data_url, aiproxy_visibility, reasoning_effort, conversation)
     return JSONResponse({
         "ok": True,
         "pending": True,
@@ -3958,7 +3992,7 @@ async def admin_playground_run(
         request=request,
         name="playground.html",
         context={
-            "providers": get_providers(),
+            "providers": playground_chat_targets(),
             "groups": get_groups(),
             "compute_models": compute_playground_models(),
             "reasoning_efforts": reasoning.EFFORTS,

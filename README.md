@@ -651,3 +651,18 @@ other projects, or other charges, so dedicate this credential/project to the
 proxy, monitor billing and never rely on alerts as a hard cap. Do not delete or
 reset the persistent database. At the limit the API returns HTTP 429 so PinME
 can fall back to local speech. Saving the provider is not a paid request.
+
+
+### Playground
+
+The authenticated admin Playground offers Chat, Text to speech and Speech to
+text. Chat uses the existing direct-provider/group/compute routing and supports
+up to ten prior text message pairs per conversation. Previous images are not
+resent. Audio models are loaded only from the configured provider catalog;
+synthesis uses the same quota and validation rules as the public API, and
+transcription uses the existing configured models/groups. Audio is not
+automatically generated or uploaded. Microphone recording is optional, local
+until submitted, and limited to two minutes. TTS responses include measured
+server elapsed time, playback/download; STT returns a transcript with measured
+elapsed time. Audio playground diagnostic logs do not include transcript text
+or uploaded filename.

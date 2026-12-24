@@ -239,18 +239,31 @@
 </details>
 
 <details class="provider-fold provider-panel rounded-3xl border border-slate-200 bg-white">
-  <summary class="provider-summary"><span><strong>Text-to-speech</strong><small>Optional OpenAI-compatible speech synthesis</small></span></summary>
+  <summary class="provider-summary"><span><strong>Text-to-speech</strong><small>Microsoft Azure Speech or OpenAI-compatible backend</small></span></summary>
   <div class="provider-fold-body">
     <p class="text-sm text-slate-500 mb-3">Configured speech models are listed at <code>/v1/audio/speech/models</code> (authenticated). Synthesis uses <code>/v1/audio/speech</code>. No automatic probes, charges or chat routing changes. Voice and language support are operator declarations, not tested quality.</p>
     {% for provider in synthesis_providers %}
     <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border p-3 mb-2">
-      <div class="min-w-0"><strong class="break-all">{{ provider.name }}</strong><p class="text-xs break-all">{{ provider.models | join(', ') }}</p><small>{{ 'Configured (not verified)' if provider.ready else 'Credential unavailable' }}</small></div>
+      <div class="min-w-0"><strong class="break-all">{{ provider.name }}</strong><p class="text-xs break-all">{{ provider.models | join(', ') }}{% if provider.kind == "azure" %} · Azure Speech{% endif %}</p><small>{{ 'Configured (not verified)' if provider.ready else 'Credential unavailable' }}</small></div>
       <form method="post" action="/admin/providers/audio-speech/remove" onsubmit="return confirm('Remove this speech provider?');">
         <input type="hidden" name="name" value="{{ provider.name | e }}" />
         <button type="submit" class="rounded-lg border px-3 py-2 text-sm text-rose-700">Remove</button>
       </form>
     </div>
     {% else %}<p class="mb-3 text-sm">No speech synthesis provider configured.</p>{% endfor %}
+    <h3 class="font-semibold mt-5 mb-2">Microsoft Azure Speech (standard neural)</h3>
+    <p class="text-sm text-slate-500 mb-3">Create a Speech resource in the <a href="https://portal.azure.com/" target="_blank" rel="noopener noreferrer">Azure portal</a> and choose Free F0 (500,000 standard neural characters/month, subject to Azure limits and availability). Copy a resource key and the region from Keys and Endpoint. Do not select S0 or enable paid services if you only want free usage. The proxy cannot independently verify the pricing tier or remaining quota. See <a href="https://azure.microsoft.com/en-us/pricing/details/speech/" target="_blank" rel="noopener noreferrer">Microsoft pricing</a>.</p>
+    <form action="/admin/providers/audio-speech/azure" method="post" class="space-y-4">
+      <div><label class="mb-2 block text-sm font-medium" for="azure-tts-name">Name</label><input id="azure-tts-name" name="name" required value="azure-speech" class="w-full" /></div>
+      <div><label class="mb-2 block text-sm font-medium" for="azure-tts-region">Azure region code</label><input id="azure-tts-region" name="region" required class="w-full" placeholder="westeurope" /></div>
+      <div><label class="mb-2 block text-sm font-medium" for="azure-tts-resource">Resource subdomain (optional)</label><input id="azure-tts-resource" name="resource" class="w-full" placeholder="my-resource" /><p class="mt-1 text-xs text-slate-500">Leave blank for the normal regional endpoint. For a custom resource endpoint, enter just its subdomain before .cognitiveservices.azure.com.</p></div>
+      <div><label class="mb-2 block text-sm font-medium" for="azure-tts-key">Azure Speech resource key</label><input id="azure-tts-key" name="api_key" type="password" autocomplete="new-password" class="w-full" /></div>
+      <div><label class="mb-2 block text-sm font-medium" for="azure-tts-env">OR server-side credential variable</label><input id="azure-tts-env" name="api_key_env" class="w-full" placeholder="AZURE_SPEECH_KEY" /></div>
+      <p class="text-sm">Model: azure-standard-neural. Preset standard voices: Slovenian Petra/Rok, Italian Irma/Lisandro/Palmira/Rinaldo, English Jenny/Davis/Emma/Brian. MP3 only.</p>
+      <label class="flex items-center gap-2 text-sm"><input type="checkbox" name="free_tier_confirmed" value="true" required /> I selected an Azure Speech Free F0 resource</label>
+      <button type="submit" class="inline-flex items-center rounded-2xl bg-slate-900 px-4 py-3 text-sm font-semibold text-white">Add Azure Speech</button>
+    </form>
+    <h3 class="font-semibold mt-6 mb-2">OpenAI-compatible speech backend</h3>
     <form action="/admin/providers/audio-speech" method="post" class="space-y-4">
       <div><label class="mb-2 block text-sm font-medium" for="tts-name">Name</label><input id="tts-name" name="name" required class="w-full" placeholder="my-speech-provider" /></div>
       <div><label class="mb-2 block text-sm font-medium" for="tts-url">Speech synthesis URL</label><input id="tts-url" type="url" name="base_url" required class="w-full" placeholder="https://api.example.com/v1/audio/speech" /></div>

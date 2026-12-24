@@ -14,6 +14,16 @@ KEY = "speech_providers"
 FORMATS = {"mp3", "wav"}
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}\Z")
 _LANG = re.compile(r"[a-z]{2,3}\Z")
+AZURE_MODEL = "azure-standard-neural"
+AZURE_VOICES = {
+    "sl-SI-PetraNeural": "sl", "sl-SI-RokNeural": "sl",
+    "it-IT-IrmaNeural": "it", "it-IT-LisandroNeural": "it",
+    "it-IT-PalmiraNeural": "it", "it-IT-RinaldoNeural": "it",
+    "en-US-JennyNeural": "en", "en-US-DavisNeural": "en",
+    "en-US-EmmaNeural": "en", "en-US-BrianNeural": "en",
+}
+_AZURE_REGION = re.compile(r"[a-z][a-z0-9]{1,39}\Z")
+_AZURE_RESOURCE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 _ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
 
 
@@ -45,6 +55,28 @@ def speech_url(value):
     return urlunparse(parsed._replace(path=path))
 
 
+def azure_url(region, resource=""):
+    """Never send a resource key to an arbitrary host or accept an injected URL."""
+    if not isinstance(region, str) or not _AZURE_REGION.fullmatch(region):
+        raise ValueError("Enter an Azure region code, e.g. westeurope")
+    if not isinstance(resource, str) or (resource and not _AZURE_RESOURCE.fullmatch(resource)):
+        raise ValueError("Enter only the optional Azure resource subdomain name")
+    if resource:
+        return f"https://{resource}.cognitiveservices.azure.com/tts/cognitiveservices/v1"
+    return f"https://{region}.tts.speech.microsoft.com/cognitiveservices/v1"
+
+
+def azure_models():
+    return [{"id": AZURE_MODEL,
+             "voices": [{"id": voice, "languages": [language]} for voice, language in AZURE_VOICES.items()],
+             "formats": ["mp3"], "supports_speed": True}]
+
+
+def azure_provider(name, region, resource, api_key, api_key_env):
+    return {"name": name, "kind": "azure", "region": region, "resource": resource,
+            "api_key": api_key, "api_key_env": api_key_env, "models": azure_models()}
+
+
 def credential(provider):
     if provider.get("api_key_env"):
         return os.environ.get(provider["api_key_env"], "").strip()
@@ -61,14 +93,26 @@ def validate_config(config):
         raise ValueError("speech_providers must be a list")
     provider_ids, model_ids = set(), set()
     for provider in entries:
-        fields = {"name", "url", "api_key", "api_key_env", "no_auth", "description", "models"}
+        fields = {"name", "url", "api_key", "api_key_env", "no_auth", "description", "models", "kind", "region", "resource"}
         if not isinstance(provider, dict) or set(provider) - fields:
             raise ValueError("Invalid speech provider fields")
         name = provider.get("name")
         if not valid_id(name) or name in provider_ids:
             raise ValueError("Speech provider names must be valid and unique")
         provider_ids.add(name)
-        speech_url(provider.get("url"))
+        kind = provider.get("kind", "openai")
+        if kind == "azure":
+            if "url" in provider or provider.get("no_auth"):
+                raise ValueError("Azure uses an official endpoint and resource key")
+            azure_url(provider.get("region"), provider.get("resource", ""))
+            if provider.get("models") != azure_models():
+                raise ValueError("Azure only supports the configured standard neural voice catalog")
+        elif kind == "openai":
+            if "region" in provider or "resource" in provider:
+                raise ValueError("Azure region and resource are only valid for Azure")
+            speech_url(provider.get("url"))
+        else:
+            raise ValueError("Unknown speech provider mode")
         key = provider.get("api_key", "")
         env = provider.get("api_key_env", "")
         unauthenticated = provider.get("no_auth", False)

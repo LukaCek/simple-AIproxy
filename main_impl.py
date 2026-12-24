@@ -81,6 +81,8 @@ def get_db_connection() -> sqlite3.Connection:
 def init_database() -> None:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     background_jobs.init_job_schema(DB_PATH)
+    from google_speech import init_ledger
+    init_ledger(DB_PATH)
     with get_db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(

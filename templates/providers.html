@@ -239,18 +239,28 @@
 </details>
 
 <details class="provider-fold provider-panel rounded-3xl border border-slate-200 bg-white">
-  <summary class="provider-summary"><span><strong>Text-to-speech</strong><small>Microsoft Azure Speech or OpenAI-compatible backend</small></span></summary>
+  <summary class="provider-summary"><span><strong>Text-to-speech</strong><small>Google Chirp 3 HD, Azure Speech or OpenAI-compatible backend</small></span></summary>
   <div class="provider-fold-body">
     <p class="text-sm text-slate-500 mb-3">Configured speech models are listed at <code>/v1/audio/speech/models</code> (authenticated). Synthesis uses <code>/v1/audio/speech</code>. No automatic probes, charges or chat routing changes. Voice and language support are operator declarations, not tested quality.</p>
     {% for provider in synthesis_providers %}
     <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border p-3 mb-2">
-      <div class="min-w-0"><strong class="break-all">{{ provider.name }}</strong><p class="text-xs break-all">{{ provider.models | join(', ') }}{% if provider.kind == "azure" %} · Azure Speech{% endif %}</p><small>{{ 'Configured (not verified)' if provider.ready else 'Credential unavailable' }}</small></div>
+      <div class="min-w-0"><strong class="break-all">{{ provider.name }}</strong><p class="text-xs break-all">{{ provider.models | join(', ') }}{% if provider.kind == "azure" %} · Azure Speech{% elif provider.kind == "google" %} · Google Chirp 3 HD{% endif %}</p><small>{{ 'Configured (not verified)' if provider.ready else 'Credential unavailable' }}</small>{% if provider.kind == "google" %}<p class="text-xs">Free-usage guard: {{ provider.usage if provider.usage is not none else 'ledger unavailable' }} / 900,000 reserved UTF-8 bytes over rolling 32 days (all Google speech providers).</p>{% endif %}</div>
       <form method="post" action="/admin/providers/audio-speech/remove" onsubmit="return confirm('Remove this speech provider?');">
         <input type="hidden" name="name" value="{{ provider.name | e }}" />
         <button type="submit" class="rounded-lg border px-3 py-2 text-sm text-rose-700">Remove</button>
       </form>
     </div>
     {% else %}<p class="mb-3 text-sm">No speech synthesis provider configured.</p>{% endfor %}
+    <h3 class="font-semibold mt-5 mb-2">Google Cloud Chirp 3 HD</h3>
+    <p class="text-sm text-slate-500 mb-3">Enable Cloud Text-to-Speech on a dedicated Google Cloud project, use a service account with permission for synthesis and Service Usage Consumer, and supply its JSON credential. <a href="https://cloud.google.com/text-to-speech/pricing" target="_blank" rel="noopener noreferrer">Google pricing</a> currently includes 1 million Chirp 3 HD characters per month with billing enabled. This proxy reserves a conservative maximum of 900,000 UTF-8 bytes across all Google TTS calls in a rolling 32-day window, including uncertain or failed calls. Requests elsewhere are not tracked; don't reuse the credential or share the free allowance with other projects. Google may charge for unrelated services or usage beyond its actual free allowance. Keep billing alerts and monitor usage.</p>
+    <form action="/admin/providers/audio-speech/google" method="post" class="space-y-4">
+      <div><label class="mb-2 block text-sm font-medium" for="google-tts-name">Name</label><input id="google-tts-name" name="name" required value="google-chirp3" class="w-full" /></div>
+      <div><label class="mb-2 block text-sm font-medium" for="google-tts-project">Google Cloud project ID</label><input id="google-tts-project" name="project" required class="w-full" placeholder="ai-proxy" /></div>
+      <div><label class="mb-2 block text-sm font-medium" for="google-tts-key">Service account JSON (secret)</label><textarea id="google-tts-key" name="service_account_json" autocomplete="off" rows="3" class="w-full" style="font-family:monospace;-webkit-text-security:disc" spellcheck="false"></textarea><p class="mt-1 text-xs text-slate-500">Paste only in this authenticated admin page; prefer a server-side secret variable if available. The saved key is not displayed.</p></div>
+      <div><label class="mb-2 block text-sm font-medium" for="google-tts-env">OR server-side variable containing JSON</label><input id="google-tts-env" name="service_account_env" class="w-full" placeholder="GOOGLE_TTS_SERVICE_ACCOUNT_JSON" /></div>
+      <label class="flex items-center gap-2 text-sm"><input type="checkbox" name="free_limit_confirmed" value="true" required /> I understand the free limit and will use this dedicated credential only through the proxy</label>
+      <button type="submit" class="inline-flex items-center rounded-2xl bg-slate-900 px-4 py-3 text-sm font-semibold text-white">Add Google Chirp 3 HD</button>
+    </form>
     <h3 class="font-semibold mt-5 mb-2">Microsoft Azure Speech (standard neural)</h3>
     <p class="text-sm text-slate-500 mb-3">Create a Speech resource in the <a href="https://portal.azure.com/" target="_blank" rel="noopener noreferrer">Azure portal</a> and choose Free F0 (500,000 standard neural characters/month, subject to Azure limits and availability). Copy a resource key and the region from Keys and Endpoint. Do not select S0 or enable paid services if you only want free usage. The proxy cannot independently verify the pricing tier or remaining quota. See <a href="https://azure.microsoft.com/en-us/pricing/details/speech/" target="_blank" rel="noopener noreferrer">Microsoft pricing</a>.</p>
     <form action="/admin/providers/audio-speech/azure" method="post" class="space-y-4">

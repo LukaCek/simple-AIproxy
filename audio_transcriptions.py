@@ -245,6 +245,8 @@ def _safe_insert_log(
     try:
         ended_at = datetime.utcnow().isoformat()
         total_ms = (time.monotonic() - started_monotonic) * 1000
+        if isinstance(api_key_record, dict) and api_key_record.get("playground"):
+            filename, output, error = "[playground]", None, "[transcription failed]" if error else None
         api_key_value = api_key_record["key"]
         api_key_name = api_key_record["name"] if "name" in api_key_record.keys() else None
         _impl.insert_log(

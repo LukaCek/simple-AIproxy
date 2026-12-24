@@ -1,344 +1,96 @@
 {% extends "layout.html" %}
 {% block content %}
-<div class="space-y-6">
-  <section class="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
-    <div class="flex items-center justify-between gap-4">
-      <div>
-        <h2 class="text-xl font-semibold text-slate-900">Playground</h2>
-        <p class="mt-1 text-sm text-slate-500">Select a provider or group, send a chat-style request, optionally attach an image, and copy the matching curl.</p>
-      </div>
-    </div>
-
-    <div class="mt-6 grid gap-6 lg:grid-cols-[minmax(0,1fr)_380px]">
-      <div class="space-y-4">
-        <form id="playgroundForm" action="/admin/playground" method="post" enctype="multipart/form-data" class="space-y-5 rounded-3xl border border-slate-200 bg-slate-50 p-4">
-          <div class="grid gap-4 md:grid-cols-2">
-            <div>
-              <label class="mb-2 block text-sm font-medium text-slate-700" for="provider">Provider or group</label>
-              <select id="provider" name="provider" required onchange="updateModels()" class="w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-900 outline-none focus:border-slate-400 focus:ring-2 focus:ring-slate-200">
-                <option value="">Select a provider or group</option>
-                <optgroup label="Providers">
-                  {% for provider in providers %}
-                  <option value="provider:{{ provider.name }}" {% if selected_provider == 'provider:' ~ provider.name or selected_provider == provider.name %}selected{% endif %}>Provider: {{ provider.name }}</option>
-                  {% endfor %}
-                </optgroup>
-                <optgroup label="Groups">
-                  {% for group in groups %}
-                  <option value="group:{{ group.name }}" {% if selected_provider == 'group:' ~ group.name %}selected{% endif %}>Group: {{ group.name }}</option>
-                  {% endfor %}
-                </optgroup>
-                {% if compute_models %}
-                <optgroup label="Local Compute Workers">
-                  <option value="compute:local" {% if selected_provider == 'compute:local' %}selected{% endif %}>Compute Workers (CPU)</option>
-                </optgroup>
-                {% endif %}
-              </select>
-            </div>
-            <div>
-              <label class="mb-2 block text-sm font-medium text-slate-700" for="model">Model</label>
-              <select id="model" name="model" required class="w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-900 outline-none focus:border-slate-400 focus:ring-2 focus:ring-slate-200">
-                <option value="">Select a model</option>
-              </select>
-            </div>
-          </div>
-
-          <div>
-            <label for="reasoning-effort" class="mb-2 block text-sm font-medium text-slate-700">Reasoning effort</label>
-            <select id="reasoning-effort" name="reasoning_effort" class="w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm">
-              <option value="">Default</option>
-              <option value="on" data-compute-only {% if selected_reasoning == 'on' %}selected{% endif %}>Thinking on</option>
-              {% for effort in reasoning_efforts %}
-              <option value="{{ effort }}" {% if effort != "none" %}data-effort-level{% endif %}
-                {% if selected_reasoning == effort %}selected{% endif %}>
-                {{ {'xhigh': 'Extra High', 'none': 'Off (none)'}.get(effort, effort|capitalize) }}
-              </option>
-              {% endfor %}
-            </select>
-            <p id="reasoning-help" class="mt-1 text-xs text-slate-500">The selected provider must support the effort. A forced group setting still wins.</p>
-          </div>
-
-          <div id="compute-visibility" class="hidden rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
-            <label class="flex items-start gap-2">
-              <input id="compute-public" type="checkbox" name="aiproxy_visibility" value="public" class="mt-1" />
-              <span>Mark this test prompt as <strong>public</strong> to allow untrusted compute workers to process it. The remote worker operator can read the prompt. Leave unchecked for private prompts.</span>
-            </label>
-          </div>
-          <div class="rounded-3xl border border-slate-200 bg-white p-4">
-            <div class="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-900">
-              <span class="inline-flex h-8 w-8 items-center justify-center rounded-full bg-slate-900 text-white">U</span>
-              <span>User message</span>
-            </div>
-            <textarea id="prompt" name="prompt" rows="6" required class="w-full rounded-3xl border border-slate-200 bg-slate-50 p-4 text-sm text-slate-900 outline-none focus:border-slate-400 focus:ring-2 focus:ring-slate-200" placeholder="Write the message you want to send to the selected model">{{ prompt or '' }}</textarea>
-            <div class="mt-4">
-              <label class="mb-2 block text-sm font-medium text-slate-700" for="image">Attach image (optional)</label>
-              <input id="image" name="image" type="file" accept="image/*" onchange="previewImage(event)" class="block w-full cursor-pointer rounded-2xl border border-dashed border-slate-300 bg-slate-50 px-4 py-3 text-sm text-slate-700 file:mr-4 file:rounded-xl file:border-0 file:bg-slate-900 file:px-3 file:py-2 file:text-sm file:font-semibold file:text-white hover:bg-slate-100" />
-              <div id="imagePreview" class="mt-3 hidden items-center gap-3 rounded-2xl border border-slate-200 bg-white p-3 text-sm text-slate-700">
-                <img id="imagePreviewThumb" alt="Selected image preview" class="h-16 w-16 rounded-xl object-cover" />
-                <div>
-                  <p id="imagePreviewName" class="font-medium text-slate-900"></p>
-                  <p class="text-xs text-slate-500">The playground sends it as an OpenAI-style image_url data URL.</p>
-                </div>
-              </div>
-              {% if image_filename %}
-              <p class="mt-2 text-xs text-slate-500">Last submitted image: {{ image_filename }}</p>
-              {% endif %}
-            </div>
-          </div>
-
-          <button id="playgroundSubmit" type="submit" class="inline-flex items-center justify-center rounded-2xl bg-slate-900 px-5 py-3 text-sm font-semibold text-white transition hover:bg-slate-700">Send message</button>
-        </form>
-
-        <div id="asyncPlaygroundResult" class="hidden space-y-4"></div>
-
-        {% if result %}
-        <div class="space-y-4 rounded-3xl border border-slate-200 bg-white p-4 shadow-sm">
-          <div class="flex flex-wrap items-center gap-3 text-xs text-slate-500">
-            <span class="rounded-full bg-slate-100 px-3 py-1">Provider: <strong class="text-slate-800">{{ provider or '-' }}</strong></span>
-            <span class="rounded-full bg-slate-100 px-3 py-1">Model: <strong class="text-slate-800">{{ selected_model or '-' }}</strong></span>
-            <span class="rounded-full bg-slate-100 px-3 py-1">Status: <strong class="text-slate-800">{{ status_code or '-' }}</strong></span>
-            <span class="rounded-full bg-slate-100 px-3 py-1">Requested reasoning: {{ selected_reasoning or "Default" }}</span>
-            {% if sent_reasoning_effort %}<span class="rounded-full bg-slate-100 px-3 py-1">Sent reasoning: {{ sent_reasoning_effort }}</span>{% endif %}
-          </div>
-
-          <div class="space-y-3">
-            <div class="flex justify-end">
-              <div class="max-w-[85%] rounded-3xl rounded-br-md bg-slate-900 px-4 py-3 text-sm text-white shadow-sm">
-                <p class="whitespace-pre-wrap break-words">{{ prompt or '' }}</p>
-                {% if image_filename %}
-                <p class="mt-2 text-xs text-slate-300">📎 {{ image_filename }}</p>
-                {% endif %}
-              </div>
-            </div>
-            <div class="flex justify-start">
-              <div class="max-w-[85%] rounded-3xl rounded-bl-md border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-900 shadow-sm">
-                <p class="mb-1 text-xs font-semibold uppercase tracking-wide text-slate-500">Assistant</p>
-                <p class="whitespace-pre-wrap break-words">{{ assistant_text or result }}</p>
-              </div>
-            </div>
-          </div>
-
-          <details class="rounded-2xl border border-slate-200 bg-slate-50 p-3 text-sm text-slate-900">
-            <summary class="cursor-pointer font-medium">Raw response JSON/text</summary>
-            <pre class="mt-3 max-h-96 overflow-auto whitespace-pre-wrap break-words text-xs">{{ result }}</pre>
-          </details>
-        </div>
-        {% endif %}
-
-        {% if curl_command %}
-        <div class="rounded-3xl border border-slate-200 bg-slate-950 p-4 text-sm text-slate-100 shadow-sm">
-          <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 class="font-semibold">Matching curl request</h3>
-              <p class="text-xs text-slate-400">Same JSON body sent through this AI proxy. Replace API_KEY with an AI proxy API key before running it.</p>
-            </div>
-            <button type="button" onclick="copyCurl()" class="rounded-xl bg-white/10 px-3 py-2 text-xs font-semibold text-white hover:bg-white/20">Copy</button>
-          </div>
-          <pre id="curlCommand" class="max-h-[32rem] overflow-auto whitespace-pre-wrap break-words text-xs leading-5">{{ curl_command }}</pre>
-        </div>
-        {% endif %}
-
-        {% if error and not result %}
-        <div class="rounded-3xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-900">
-          {{ error }}
-        </div>
-        {% endif %}
-      </div>
-
-      <aside class="rounded-3xl border border-slate-200 bg-slate-50 p-6 shadow-sm">
-        <h3 class="text-lg font-semibold text-slate-900">Configured Targets</h3>
-        <p class="mt-2 text-sm text-slate-500">Select a provider for direct testing or a group to test its routing/fallback chain.</p>
-        <div class="mt-4 space-y-4">
-          {% for provider in providers %}
-          <div class="rounded-3xl border border-slate-200 bg-white p-4">
-            <h4 class="font-semibold text-slate-900">Provider: {{ provider.name }}</h4>
-            <p class="mt-1 break-all text-sm text-slate-500">{{ provider.url }}</p>
-            <p class="mt-3 text-sm text-slate-700">Models: {{ provider.models | join(', ') }}</p>
-          </div>
-          {% endfor %}
-          {% if compute_models %}
-          <div class="rounded-3xl border border-emerald-200 bg-emerald-50 p-4">
-            <h4 class="font-semibold text-emerald-950">Local Compute Workers</h4>
-            <p class="mt-1 text-sm text-emerald-800">Verified, approved models available from connected CPU workers.</p>
-            <p class="mt-2 text-xs text-emerald-900">{{ compute_models | join(', ') }}</p>
-          </div>
-          {% endif %}
-          {% for group in groups %}
-          <div class="rounded-3xl border border-sky-200 bg-sky-50 p-4">
-            <h4 class="font-semibold text-sky-950">Group: {{ group.name }}</h4>
-            <p class="mt-1 text-sm text-sky-800">Strategy: {{ group.strategy }}</p>
-            <p class="mt-3 text-sm text-sky-900">Model alias: {{ group.name }}</p>
-          </div>
-          {% endfor %}
-          {% if not providers and not groups %}
-          <p class="text-sm text-slate-500">No providers or groups configured yet. Add providers in the admin panel.</p>
-          {% endif %}
-        </div>
-      </aside>
-    </div>
-  </section>
+<style>
+.pg{--pg-surface:#191919;--pg-raised:#232323;--pg-accent:#f0f0f0;min-width:0;max-width:1120px;margin:0 auto}
+.pg [hidden]{display:none!important}.pg-top{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-bottom:24px}.pg-title{font-size:26px;font-weight:650;letter-spacing:-.04em;margin:0}.pg-kicker{font-size:12px;color:var(--muted);margin:5px 0}.pg-tabs{display:flex;gap:4px;padding:4px;border:1px solid var(--line);border-radius:14px;background:var(--pg-surface)}.pg-tab{padding:10px 15px;border:0;border-radius:10px;background:transparent;color:var(--muted);font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap;display:flex;align-items:center;gap:7px}.pg-tab[aria-selected=true]{background:var(--pg-raised);color:var(--ink)}.pg-tab svg,.pg-icon{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}.pg-tab:hover{color:var(--ink)}
+.pg-shell{min-height:calc(100dvh - 200px);display:flex;flex-direction:column;border:1px solid var(--line);border-radius:20px;overflow:hidden;background:var(--canvas)}.pg-bar{padding:14px 20px;display:flex;align-items:end;gap:10px;flex-wrap:wrap;border-bottom:1px solid var(--line);background:var(--pg-surface)}.pg-field{display:flex;flex-direction:column;gap:6px;min-width:0;flex:1}.pg-field label,.pg-label{font-size:12px;color:var(--muted);font-weight:550}.pg select,.pg input:not([type=checkbox]),.pg textarea{border:1px solid var(--line);border-radius:11px;padding:10px 12px;width:100%;font-size:14px}.pg select{min-height:42px}.pg-button{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:42px;padding:10px 14px;border:1px solid var(--line);border-radius:11px;background:var(--pg-raised);color:var(--ink);font-weight:600;font-size:13px;cursor:pointer;text-decoration:none}.pg-button:hover{background:#333}.pg-button:disabled{opacity:.45}.pg-primary{background:var(--pg-accent);color:#171717;border-color:transparent}.pg-primary:hover{background:#dedede}.pg-reset{flex:none}.pg-settings{padding:10px 20px;color:var(--muted);font-size:12px;border-bottom:1px solid var(--line)}.pg-settings summary{cursor:pointer}.pg-settings-body{display:flex;align-items:end;gap:12px;padding-top:12px;flex-wrap:wrap}.pg-settings-body .pg-field{max-width:230px}.pg-conversation{flex:1;min-height:320px;max-height:58dvh;overflow-y:auto;scrollbar-width:thin;padding:30px clamp(14px,4vw,48px);display:flex;flex-direction:column;gap:26px}.pg-welcome{margin:auto;max-width:540px;text-align:center;padding:24px 0}.pg-orb{display:grid;place-items:center;width:52px;height:52px;border:1px solid var(--line);border-radius:50%;margin:0 auto 20px;color:#f98a8d;background:#251c1e}.pg-orb svg{width:27px;height:27px}.pg-welcome h2{font-size:28px;font-weight:600;letter-spacing:-.035em;margin:0 0 14px}.pg-welcome p{font-size:14px;color:var(--muted);line-height:1.65;margin:0}.pg-message{display:flex;gap:10px;align-items:flex-start;max-width:100%;animation:pg-in .18s ease-out}.pg-message-user{justify-content:flex-end}.pg-bubble{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65;font-size:15px;max-width:min(100%,760px);min-width:0}.pg-message-user .pg-bubble{max-width:85%;background:var(--pg-raised);border-radius:18px 18px 4px 18px;padding:11px 16px}.pg-avatar{width:30px;height:30px;border-radius:50%;display:grid;place-items:center;background:#321f25;color:#ff9da7;flex:none;font-size:12px;font-weight:700}.pg-assistant-body{min-width:0;flex:1}.pg-meta{font-size:11px;color:var(--muted);display:flex;flex-wrap:wrap;gap:10px;margin-top:12px}.pg-meta button{background:none;border:0;color:var(--muted);text-decoration:underline;cursor:pointer}.pg-fail{color:#ffadb4}.pg-debug{font-size:12px;color:var(--muted);margin-top:12px}.pg-debug summary{cursor:pointer}.pg-debug pre{padding:12px;border-radius:10px;background:var(--pg-raised);white-space:pre-wrap;overflow-wrap:anywhere;max-height:250px;overflow:auto;color:var(--ink)}.pg-composer-wrap{padding:12px 20px 20px;background:var(--canvas)}.pg-composer{max-width:800px;margin:auto;border:1px solid var(--line-strong);background:var(--pg-raised);border-radius:20px;padding:10px 12px}.pg .pg-composer textarea{border:0;background:transparent;resize:vertical;min-height:65px;max-height:220px;padding:12px 8px;outline:none}.pg-actions{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}.pg-file{font-size:12px;color:var(--muted);max-width:100%;word-break:break-word}.pg-file input{max-width:230px;font-size:12px;padding:4px!important;border:0!important}.pg-note{text-align:center;font-size:11px;color:var(--muted);line-height:1.5;margin:10px 0 0}.pg-audio{padding:clamp(18px,4vw,42px);max-width:850px;margin:auto;width:100%}.pg-audio h2{font-size:26px;font-weight:600;letter-spacing:-.035em;margin:0 0 10px}.pg-audio>p{color:var(--muted);font-size:14px;line-height:1.6;margin:0 0 28px}.pg-audio-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px;margin-bottom:18px}.pg-audio-form{display:grid;gap:18px}.pg-audio textarea{min-height:145px;resize:vertical;line-height:1.6}.pg-result{border-top:1px solid var(--line);margin-top:28px;padding-top:22px}.pg-result audio{width:100%;margin:16px 0}.pg-status{color:var(--muted);font-size:13px;min-height:20px;line-height:1.5}.pg-status.bad{color:#ffadb4}.pg-transcript{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65;font-size:15px}.pg-upload{border:1px dashed var(--line-strong);border-radius:16px;padding:20px;display:grid;gap:12px}.pg-upload input{width:100%}.pg-rec-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.pg-rec{color:#fda0a8}.pg-attachment{font-size:12px;color:var(--muted);margin-top:4px}.pg-rec[aria-pressed=true]{background:#722d3c;color:white}.pg-count{font-size:12px;color:var(--muted);text-align:right}.pg-spinner{width:12px;height:12px;border:2px solid #999;border-top-color:transparent;border-radius:50%;display:inline-block;animation:pg-spin .7s linear infinite}@keyframes pg-spin{to{transform:rotate(360deg)}}@keyframes pg-in{from{opacity:0;transform:translateY(3px)}to{opacity:1;transform:none}}@media(prefers-reduced-motion:reduce){.pg *{animation:none!important}}@media(max-width:620px){.pg-top{margin-bottom:14px}.pg-tabs{width:100%}.pg-tab{flex:1;justify-content:center;padding:10px 7px;font-size:12px}.pg-bar{padding:12px;align-items:stretch}.pg-field{min-width:115px}.pg-reset{width:100%}.pg-conversation{padding:20px 12px;max-height:50dvh;min-height:260px}.pg-composer-wrap{padding:12px}.pg-audio-grid{grid-template-columns:1fr}.pg-audio{padding:20px 14px}.pg-welcome h2{font-size:23px}.pg-title{font-size:23px}.pg-shell{min-height:calc(100dvh - 230px)}}
+</style>
+<div class="pg">
+<header class="pg-top"><div><h1 class="pg-title">Playground</h1><p class="pg-kicker">Explore your models, voices and audio.</p></div>
+<nav class="pg-tabs" role="tablist" aria-label="Playground mode">
+<button class="pg-tab" role="tab" id="tab-chat" aria-selected="true" aria-controls="panel-chat" data-mode="chat"><svg viewBox="0 0 24 24"><path d="M20 11.5a8 8 0 0 1-8 8H5l1-4a8 8 0 1 1 14-4Z"/></svg>Chat</button>
+<button class="pg-tab" role="tab" id="tab-tts" aria-selected="false" aria-controls="panel-tts" data-mode="tts"><svg viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9H4zm13-1a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/></svg>Text to speech</button>
+<button class="pg-tab" role="tab" id="tab-stt" aria-selected="false" aria-controls="panel-stt" data-mode="stt"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2m-7 9v3"/></svg>Speech to text</button>
+</nav></header>
+<section class="pg-shell" id="panel-chat" role="tabpanel" aria-labelledby="tab-chat">
+<form id="playgroundForm" action="/admin/playground" method="post" enctype="multipart/form-data" style="display:contents">
+<div class="pg-bar">
+<div class="pg-field"><label for="provider">Provider or group</label><select id="provider" name="provider" required>
+<option value="">Select a target</option>
+{% for provider in providers %}<option value="provider:{{ provider.name }}" {% if selected_provider == 'provider:' ~ provider.name or selected_provider == provider.name %}selected{% endif %}>Provider: {{ provider.name }}</option>{% endfor %}
+{% for group in groups %}<option value="group:{{ group.name }}" {% if selected_provider == 'group:' ~ group.name %}selected{% endif %}>Group: {{ group.name }}</option>{% endfor %}
+{% if compute_models %}<option value="compute:local" {% if selected_provider == 'compute:local' %}selected{% endif %}>Local Compute Workers</option>{% endif %}</select></div>
+<div class="pg-field"><label for="model">Model</label><select name="model" id="model" required></select></div>
+<button type="button" class="pg-button pg-reset" id="newChat">＋ New chat</button>
 </div>
-
+<details class="pg-settings"><summary>Model settings & privacy</summary><div class="pg-settings-body"><div class="pg-field"><label for="reasoning-effort">Reasoning effort</label><select id="reasoning-effort" name="reasoning_effort">
+<option value="">Default</option><option value="on" data-compute-only {% if selected_reasoning == 'on' %}selected{% endif %}>Thinking on</option>
+{% for effort in reasoning_efforts %}<option value="{{ effort }}" {% if effort != "none" %}data-effort-level{% endif %} {% if selected_reasoning == effort %}selected{% endif %}>{{ {'xhigh':'Extra High','none':'Off (none)'}.get(effort,effort|capitalize) }}</option>{% endfor %}</select></div>
+<p id="reasoning-help" style="max-width:340px"></p><label id="compute-visibility" hidden><input id="compute-public" type="checkbox" name="aiproxy_visibility" value="public"/> Allow untrusted worker to process public prompts. Leave off for private prompts.</label></div></details>
+<div class="pg-conversation" id="conversation" role="log" aria-live="polite">
+<div class="pg-welcome" id="welcome" {% if result %}hidden{% endif %}><div class="pg-orb"><svg class="pg-icon" viewBox="0 0 24 24"><path d="m13 2-9 12h7l-1 8 10-12h-7l1-8z"/></svg></div><h2>What would you like to try?</h2><p>Select a model and start a conversation. You can compare providers, try reasoning settings or attach an image.</p></div>
+{% if result %}<div class="pg-message pg-message-user"><div class="pg-bubble">{{ prompt or '' }}{% if image_filename %}<p class="pg-attachment">{{ image_filename }}</p>{% endif %}</div></div><div class="pg-message"><span class="pg-avatar">AI</span><div class="pg-assistant-body"><div class="pg-bubble">{{ assistant_text or result }}</div><div class="pg-meta">{{ provider or '' }} · {{ status_code or '' }}</div><details class="pg-debug"><summary>Raw response</summary><pre>{{ result }}</pre></details>{% if curl_command %}<details class="pg-debug"><summary>Matching curl request</summary><pre id="curlCommand">{{ curl_command }}</pre></details>{% endif %}</div></div>{% endif %}
+</div>
+<div class="pg-composer-wrap"><div class="pg-composer"><label class="sr-only" for="prompt">User message</label><textarea id="prompt" name="prompt" rows="2" required placeholder="Message your model…"></textarea>
+<div class="pg-actions"><label class="pg-file">＋ Attach image <input id="image" name="image" type="file" accept="image/*"/></label><button type="submit" class="pg-button pg-primary" id="playgroundSubmit" aria-label="Send message">Send <svg class="pg-icon" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button></div></div><p class="pg-note">Follow-up sends up to 10 previous text exchanges to the selected model. Images are sent only with their original message. Requests may incur provider usage.</p></div>
+</form>
+</section>
+<section class="pg-shell" id="panel-tts" role="tabpanel" aria-labelledby="tab-tts" hidden>
+<div class="pg-audio"><div class="pg-orb" style="margin-left:0"><svg viewBox="0 0 24 24" class="pg-icon"><path d="M4 9v6h4l5 4V5L8 9H4zm13-1a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/></svg></div><h2>Give your text a voice</h2><p>Choose an available voice, write something to say, and listen. Uses the same provider and free-usage guard as the API.</p>
+<form class="pg-audio-form" id="ttsForm">
+<div class="pg-audio-grid"><div class="pg-field"><label for="ttsModel">Model</label><select id="ttsModel" required></select></div><div class="pg-field"><label for="ttsLang">Language</label><select id="ttsLang"></select></div><div class="pg-field"><label for="ttsVoice">Voice</label><select id="ttsVoice" required></select></div><div class="pg-field"><label for="ttsFormat">Output format</label><select id="ttsFormat"></select></div></div>
+<div class="pg-field"><label for="ttsSpeed">Speaking speed <output id="ttsSpeedValue">1.00×</output></label><input id="ttsSpeed" type="range" min="0.5" max="2" step="0.05" value="1"/></div>
+<div class="pg-field"><label for="ttsText">Text to speak</label><textarea id="ttsText" maxlength="4096" required placeholder="Ciao! Come stai oggi?"></textarea><p class="pg-count" id="ttsCount">0 characters · 0 UTF-8 bytes</p></div>
+<button class="pg-button pg-primary" type="submit" id="ttsSubmit">Generate audio</button>
+<p class="pg-status" id="ttsStatus" role="status"></p></form>
+<div class="pg-result" id="ttsResult" hidden><h3>Generated speech</h3><audio id="ttsPlayer" controls preload="metadata"></audio><a id="ttsDownload" class="pg-button" download="speech.mp3">Download audio</a></div>
+</div></section>
+<section class="pg-shell" id="panel-stt" role="tabpanel" aria-labelledby="tab-stt" hidden>
+<div class="pg-audio"><div class="pg-orb" style="margin-left:0"><svg class="pg-icon" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2m-7 9v3"/></svg></div><h2>Turn audio into text</h2><p>Upload an audio file or record a short sample. Recording stays on your device until you press Transcribe.</p>
+<form class="pg-audio-form" id="sttForm"><div class="pg-audio-grid"><div class="pg-field"><label for="sttModel">Model or transcription group</label><select id="sttModel" required></select></div><div class="pg-field"><label for="sttLang">Language hint</label><select id="sttLang"><option value="">Auto-detect</option><option value="sl">Slovenian</option><option value="it">Italian</option><option value="en">English</option></select></div></div>
+<div class="pg-upload"><label class="pg-label" for="sttFile">Audio file (up to 25 MiB)</label><input id="sttFile" type="file" accept="audio/*,.wav,.mp3,.m4a,.webm,.ogg,.flac,.mp4"/><div class="pg-rec-row"><button type="button" class="pg-button pg-rec" id="record" aria-pressed="false">● Record microphone</button><span class="pg-status" id="recordStatus" role="status"></span></div><audio id="sttPreview" controls hidden></audio></div>
+<button class="pg-button pg-primary" type="submit" id="sttSubmit">Transcribe</button><p class="pg-status" id="sttStatus" role="status"></p></form>
+<div class="pg-result" id="sttResult" hidden><h3>Transcript</h3><p class="pg-transcript" id="transcript"></p><button class="pg-button" type="button" id="copyTranscript">Copy text</button></div>
+</div></section>
+</div>
 <script>
-  const providerModels = {
-    {% for provider in providers %}
-    "provider:{{ provider.name }}": {{ provider.models | tojson }},
-    "{{ provider.name }}": {{ provider.models | tojson }},
-    {% endfor %}
-    {% for group in groups %}
-    "group:{{ group.name }}": [{{ group.name | tojson }}],
-    {% endfor %}
-    "compute:local": {{ compute_models | default([]) | tojson }},
-  };
-
-  function setSelectedModel() {
-    const selectedProvider = "{{ selected_provider | default('') }}";
-    const selectedModel = "{{ selected_model | default('') }}";
-    const modelSelect = document.getElementById('model');
-    modelSelect.innerHTML = '<option value="">Select a model</option>';
-    if (selectedProvider && providerModels[selectedProvider]) {
-      providerModels[selectedProvider].forEach(model => {
-        const option = document.createElement('option');
-        option.value = model;
-        option.textContent = model;
-        if (selectedModel === model) option.selected = true;
-        modelSelect.appendChild(option);
-      });
-    }
-  }
-
-  function updateReasoning(compute) {
-    const reasoning = document.getElementById('reasoning-effort');
-    for (const option of reasoning.options) {
-      option.disabled = (compute && option.hasAttribute('data-effort-level'))
-        || (!compute && option.hasAttribute('data-compute-only'));
-      option.hidden = option.disabled;
-    }
-    if (reasoning.selectedOptions[0]?.disabled) reasoning.value = '';
-    document.getElementById('reasoning-help').textContent = compute
-      ? 'Local workers support thinking on/off. Default is off for a short test.'
-      : 'The selected provider must support the effort. A forced group setting still wins.';
-
-  }
-
-  function updateModels() {
-    const providerSelect = document.getElementById('provider');
-    const compute = providerSelect.value === 'compute:local';
-    updateReasoning(compute);
-    document.getElementById('compute-visibility').classList.toggle('hidden', !compute);
-    document.getElementById('compute-public').disabled = !compute;
-    if (!compute) document.getElementById('compute-public').checked = false;
-    const modelSelect = document.getElementById('model');
-    const models = providerModels[providerSelect.value] || [];
-    modelSelect.innerHTML = '<option value="">Select a model</option>';
-    models.forEach(model => {
-      const option = document.createElement('option');
-      option.value = model;
-      option.textContent = model;
-      modelSelect.appendChild(option);
-    });
-  }
-
-  function previewImage(event) {
-    const file = event.target.files && event.target.files[0];
-    const wrapper = document.getElementById('imagePreview');
-    const thumb = document.getElementById('imagePreviewThumb');
-    const name = document.getElementById('imagePreviewName');
-    if (!file) {
-      wrapper.classList.add('hidden');
-      wrapper.classList.remove('flex');
-      thumb.removeAttribute('src');
-      name.textContent = '';
-      return;
-    }
-    thumb.src = URL.createObjectURL(file);
-    name.textContent = file.name;
-    wrapper.classList.remove('hidden');
-    wrapper.classList.add('flex');
-  }
-
-  async function copyCurl() {
-    const el = document.getElementById('curlCommand') || document.getElementById('asyncCurlCommand');
-    if (!el) return;
-    await navigator.clipboard.writeText(el.textContent);
-  }
-
-  function escapeHtml(value) {
-    return String(value || '').replace(/[&<>'"]/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[char]));
-  }
-
-  function renderPlaygroundState(data) {
-    const box = document.getElementById('asyncPlaygroundResult');
-    if (!box) return;
-    box.classList.remove('hidden');
-    const pending = data.pending || data.status === 'pending';
-    const failed = data.status === 'error' || data.success === false;
-    const assistant = data.assistant_text || data.result || (pending ? 'Waiting for provider response…' : '');
-    box.innerHTML = `
-      <div class="space-y-4 rounded-3xl border ${failed ? 'border-rose-200 bg-rose-50' : 'border-slate-200 bg-white'} p-4 shadow-sm">
-        <div class="flex flex-wrap items-center gap-3 text-xs text-slate-500">
-          <span class="rounded-full bg-slate-100 px-3 py-1">Provider: <strong class="text-slate-800">${escapeHtml(data.provider || '-')}</strong></span>
-          <span class="rounded-full bg-slate-100 px-3 py-1">Model: <strong class="text-slate-800">${escapeHtml(data.selected_model || '-')}</strong></span>
-          <span class="rounded-full bg-slate-100 px-3 py-1">Requested reasoning: <strong class="text-slate-800">${escapeHtml(data.selected_reasoning || 'Default')}</strong></span>
-          ${data.sent_reasoning_effort ? `<span class="rounded-full bg-slate-100 px-3 py-1">Sent reasoning: <strong class="text-slate-800">${escapeHtml(data.sent_reasoning_effort)}</strong></span>` : ''}
-          ${typeof data.reasoning_tokens === 'number' ? `<span class="rounded-full bg-slate-100 px-3 py-1">Reasoning tokens: ${escapeHtml(data.reasoning_tokens)}</span>` : ''}
-
-          <span class="rounded-full bg-slate-100 px-3 py-1">Status: <strong class="text-slate-800">${escapeHtml(data.status_code || (pending ? 'pending' : '-'))}</strong></span>
-        </div>
-        <div class="space-y-3">
-          <div class="flex justify-end"><div class="max-w-[85%] rounded-3xl rounded-br-md bg-slate-900 px-4 py-3 text-sm text-white shadow-sm"><p class="whitespace-pre-wrap break-words">${escapeHtml(data.prompt || '')}</p>${data.image_filename ? `<p class="mt-2 text-xs text-slate-300">📎 ${escapeHtml(data.image_filename)}</p>` : ''}</div></div>
-          <div class="flex justify-start"><div class="max-w-[85%] rounded-3xl rounded-bl-md border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-900 shadow-sm"><p class="mb-1 text-xs font-semibold uppercase tracking-wide text-slate-500">Assistant</p><p class="whitespace-pre-wrap break-words">${pending ? '⏳ ' : ''}${escapeHtml(assistant)}</p></div></div>
-        </div>
-        ${data.result ? `<details class="rounded-2xl border border-slate-200 bg-slate-50 p-3 text-sm text-slate-900"><summary class="cursor-pointer font-medium">Raw response JSON/text</summary><pre class="mt-3 max-h-96 overflow-auto whitespace-pre-wrap break-words text-xs">${escapeHtml(data.result)}</pre></details>` : ''}
-      </div>
-      ${data.curl_command ? `<div class="rounded-3xl border border-slate-200 bg-slate-950 p-4 text-sm text-slate-100 shadow-sm"><div class="mb-3 flex flex-wrap items-center justify-between gap-2"><div><h3 class="font-semibold">Matching curl request</h3><p class="text-xs text-slate-400">Same JSON body sent through this AI proxy. Replace API_KEY with an AI proxy API key before running it.</p></div><button type="button" onclick="copyCurl()" class="rounded-xl bg-white/10 px-3 py-2 text-xs font-semibold text-white hover:bg-white/20">Copy</button></div><pre id="asyncCurlCommand" class="max-h-[32rem] overflow-auto whitespace-pre-wrap break-words text-xs leading-5">${escapeHtml(data.curl_command)}</pre></div>` : ''}
-    `;
-  }
-
-  async function pollPlaygroundJob(jobId) {
-    for (;;) {
-      const response = await fetch(`/admin/playground/jobs/${jobId}`, {headers: {'Accept': 'application/json'}});
-      const data = await response.json();
-      renderPlaygroundState(data);
-      if (data.status !== 'pending') break;
-      await new Promise(resolve => setTimeout(resolve, 1500));
-    }
-  }
-
-  function installAsyncPlaygroundForm() {
-    const form = document.getElementById('playgroundForm');
-    const button = document.getElementById('playgroundSubmit');
-    if (!form) return;
-    form.addEventListener('submit', async event => {
-      event.preventDefault();
-      if (button) {
-        button.disabled = true;
-        button.textContent = 'Sending…';
-      }
-      try {
-        const response = await fetch('/admin/playground/run', {method: 'POST', body: new FormData(form), headers: {'Accept': 'application/json'}});
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.detail || data.error || JSON.stringify(data));
-        renderPlaygroundState(data);
-        await pollPlaygroundJob(data.job_id);
-      } catch (error) {
-        renderPlaygroundState({status: 'error', success: false, assistant_text: error.message, result: error.message});
-      } finally {
-        if (button) {
-          button.disabled = false;
-          button.textContent = 'Send message';
-        }
-      }
-    });
-  }
-
-  document.addEventListener('DOMContentLoaded', () => {
-    setSelectedModel();
-    document.getElementById('compute-visibility').classList.toggle('hidden',
-      document.getElementById('provider').value !== 'compute:local');
-    document.getElementById('compute-public').disabled =
-      document.getElementById('provider').value !== 'compute:local';
-    updateReasoning(document.getElementById('provider').value === 'compute:local');
-    installAsyncPlaygroundForm();
-  });
+const providerModels = {
+{% for provider in providers %}{{ ('provider:' ~ provider.name)|tojson }}: {{ provider.models|tojson }},{{ provider.name|tojson }}: {{ provider.models|tojson }},{% endfor %}
+{% for group in groups %}{{ ('group:' ~ group.name)|tojson }}: [{{ group.name|tojson }}],{% endfor %}
+"compute:local": {{ compute_models|default([])|tojson }}
+};
+const selectedModel = {{ selected_model|default('')|tojson }};
+const $=id=>document.getElementById(id);
+let history=[],chatBusy=false,ttsBusy=false,sttBusy=false,catalog=null,ttsURL=null,sttURL=null,recorded=null,recorder=null,recordStream=null,recordTimer=null;
+const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
+function options(select,values,placeholder){select.replaceChildren();if(!values.length)select.append(new Option(placeholder||'No models configured',''));for(const v of values)select.append(new Option(v.label||v.id,v.id));select.disabled=!values.length;}
+function updateModels(){const target=$('provider').value,compute=target==='compute:local';options($('model'),(providerModels[target]||[]).map(id=>({id})),'Select a model');$('compute-visibility').hidden=!compute;$('compute-public').disabled=!compute;if(!compute)$('compute-public').checked=false;for(const opt of $('reasoning-effort').options){opt.disabled=(compute&&opt.hasAttribute('data-effort-level'))||(!compute&&opt.hasAttribute('data-compute-only'));opt.hidden=opt.disabled}if($('reasoning-effort').selectedOptions[0]?.disabled)$('reasoning-effort').value='';$('reasoning-help').textContent=compute?'Local workers support thinking on/off.':'Provider support varies; a forced group setting still wins.'}
+$('provider').addEventListener('change',updateModels);if(!$('provider').value&&$('provider').options.length>1)$('provider').selectedIndex=1;updateModels();if(selectedModel)$('model').value=selectedModel;
+function status(id,text,bad=false){$(id).textContent=text;$(id).classList.toggle('bad',bad)}
+function copy(text,button){navigator.clipboard.writeText(text).then(()=>{const old=button.textContent;button.textContent='Copied';setTimeout(()=>button.textContent=old,1200)}).catch(()=>button.textContent='Copy unavailable')}
+function scrollChat(){$('conversation').scrollTop=$('conversation').scrollHeight}
+function message(text,user,filename=''){let row=el('div','pg-message'+(user?' pg-message-user':'')),bubble=el('div','pg-bubble',text);if(user){row.append(bubble);if(filename)bubble.append(el('div','pg-attachment',filename))}else{row.append(el('span','pg-avatar','AI'));let body=el('div','pg-assistant-body');body.append(bubble);row.append(body)}$('welcome').hidden=true;$('conversation').append(row);scrollChat();return {row,bubble,body:row.lastElementChild}}
+function debug(body,title,value,copyable=false){if(!value)return;const d=el('details','pg-debug'),s=el('summary','',title),p=el('pre','',String(value));d.append(s,p);if(copyable){const b=el('button','pg-button','Copy curl');b.type='button';b.onclick=()=>copy(String(value),b);d.append(b)}body.append(d)}
+function failure(data){return typeof data?.detail==='string'?data.detail:'Request failed'}
+async function poll(job){for(;;){let response=await fetch('/admin/playground/jobs/'+encodeURIComponent(job),{headers:{Accept:'application/json'},cache:'no-store'});let d=await response.json();if(!response.ok)throw Error(failure(d));if(d.status!=='pending')return d;await new Promise(r=>setTimeout(r,1500))}}
+$('newChat').onclick=()=>{if(chatBusy)return;history=[];$('conversation').replaceChildren($('welcome'));$('welcome').hidden=false;$('prompt').value='';$('image').value='';$('prompt').focus()};
+$('playgroundForm').addEventListener('submit',async e=>{e.preventDefault();if(chatBusy)return;let text=$('prompt').value.trim();if(!text||!$('model').value)return;let form=new FormData(e.target);form.set('prompt',text);form.set('history',JSON.stringify(history.slice(-20)));let file=$('image').files[0];message(text,true,file?.name);let responseMsg=message('Working…',false);$('prompt').value='';$('image').value='';chatBusy=true;$('newChat').disabled=true;$('playgroundSubmit').disabled=true;const start=performance.now();try{let res=await fetch('/admin/playground/run',{method:'POST',body:form,headers:{Accept:'application/json'}});let queued=await res.json();if(!res.ok)throw Error(failure(queued));let d=await poll(queued.job_id),answer=d.assistant_text||d.result||'Empty response';responseMsg.bubble.textContent=answer;if(!d.success)responseMsg.bubble.classList.add('pg-fail');else{history.push({role:'user',content:text},{role:'assistant',content:answer});while(history.length>20||history.reduce((n,x)=>n+x.content.length,0)>32000)history.splice(0,2)}let meta=el('div','pg-meta');meta.append(el('span','',String(d.provider||d.target||'Model')),el('span','',String(d.status_code||'')+' · '+((performance.now()-start)/1000).toFixed(2)+' s'));if(d.sent_reasoning_effort)meta.append(el('span','','Reasoning: '+d.sent_reasoning_effort));if(typeof d.reasoning_tokens==='number')meta.append(el('span','',d.reasoning_tokens+' reasoning tokens'));let b=el('button','','Copy');b.type='button';b.onclick=()=>copy(answer,b);meta.append(b);responseMsg.body.append(meta);debug(responseMsg.body,'Raw response',d.result);debug(responseMsg.body,'Matching curl request',d.curl_command||queued.curl_command,true)}catch(err){responseMsg.bubble.textContent=err.message;responseMsg.bubble.classList.add('pg-fail')}finally{chatBusy=false;$('newChat').disabled=false;$('playgroundSubmit').disabled=false;scrollChat();$('prompt').focus()}});
+$('prompt').addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();$('playgroundForm').requestSubmit()}});
+async function loadCatalog(){try{const res=await fetch('/admin/playground/audio/models',{cache:'no-store'});if(!res.ok)throw Error('Could not load audio models');catalog=await res.json();options($('ttsModel'),catalog.tts.map(m=>({id:m.id})));options($('sttModel'),catalog.stt.map(id=>({id})));updateTTS();$('sttSubmit').disabled=!catalog.stt.length;status('sttStatus',catalog.stt.length?'':'No transcription models configured. Add one under Providers.')}catch(e){status('ttsStatus',e.message,true);status('sttStatus',e.message,true);$('ttsSubmit').disabled=true;$('sttSubmit').disabled=true}}
+const languageNames={sl:'Slovenian',it:'Italian',en:'English'};
+function modelTTS(){return catalog?.tts.find(m=>m.id===$('ttsModel').value)}
+function updateTTS(){const m=modelTTS();options($('ttsLang'),[...new Set((m?.voices||[]).flatMap(v=>v.languages))].map(id=>({id,label:languageNames[id]||id})));options($('ttsFormat'),(m?.formats||[]).map(id=>({id,label:id.toUpperCase()})));$('ttsSpeed').disabled=!m?.supports_speed;$('ttsSpeed').value=1;$('ttsSpeedValue').value='1.00×';updateVoices();$('ttsSubmit').disabled=!m||ttsBusy;status('ttsStatus',m?'':'No speech models configured. Add one under Providers.')}
+function updateVoices(){options($('ttsVoice'),(modelTTS()?.voices||[]).filter(v=>v.languages.includes($('ttsLang').value)).map(v=>({id:v.id})))}
+$('ttsModel').onchange=updateTTS;$('ttsLang').onchange=updateVoices;$('ttsSpeed').oninput=()=>{$('ttsSpeedValue').value=Number($('ttsSpeed').value).toFixed(2)+'×'};$('ttsText').oninput=()=>{$('ttsCount').textContent=Array.from($('ttsText').value).length.toLocaleString()+' characters · '+new TextEncoder().encode($('ttsText').value).length.toLocaleString()+' UTF-8 bytes'};
+$('ttsForm').onsubmit=async e=>{e.preventDefault();if(ttsBusy||!modelTTS())return;ttsBusy=true;$('ttsSubmit').disabled=true;$('ttsResult').hidden=true;status('ttsStatus','Generating speech…');try{let m=modelTTS(),format=$('ttsFormat').value,payload={model:m.id,voice:$('ttsVoice').value,input:$('ttsText').value,response_format:format};if(m.supports_speed)payload.speed=Number($('ttsSpeed').value);let res=await fetch('/admin/playground/audio/speech',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!res.ok)throw Error(failure(await res.json()));let blob=await res.blob();if(ttsURL)URL.revokeObjectURL(ttsURL);ttsURL=URL.createObjectURL(blob);$('ttsPlayer').src=ttsURL;$('ttsDownload').href=ttsURL;$('ttsDownload').download='speech.'+format;$('ttsResult').hidden=false;let elapsed=res.headers.get('X-Elapsed-MS');status('ttsStatus','Ready'+(elapsed?' · '+(Number(elapsed)/1000).toFixed(2)+' s':'')+' · '+Math.round(blob.size/1024)+' KB')}catch(err){status('ttsStatus',err.message,true)}finally{ttsBusy=false;$('ttsSubmit').disabled=!modelTTS()}};
+function previewAudio(file){if(sttURL)URL.revokeObjectURL(sttURL);sttURL=file?URL.createObjectURL(file):null;if(sttURL)$('sttPreview').src=sttURL;else $('sttPreview').removeAttribute('src');$('sttPreview').hidden=!file}
+$('sttFile').onchange=()=>{recorded=null;previewAudio($('sttFile').files[0]);status('recordStatus','')};
+function stopRecording(){if(recorder&&recorder.state==='recording')recorder.stop();clearTimeout(recordTimer);if(recordStream)recordStream.getTracks().forEach(t=>t.stop());recordStream=null}
+$('record').onclick=async()=>{if(recorder?.state==='recording'){stopRecording();return}if(!navigator.mediaDevices?.getUserMedia||!window.MediaRecorder){status('recordStatus','Microphone recording unavailable; upload a file.',true);return}try{recordStream=await navigator.mediaDevices.getUserMedia({audio:true});let mime=['audio/webm;codecs=opus','audio/ogg;codecs=opus','audio/mp4'].find(x=>MediaRecorder.isTypeSupported(x));recorder=new MediaRecorder(recordStream,mime?{mimeType:mime}:{});let parts=[],size=0;recorder.ondataavailable=e=>{if(e.data.size){parts.push(e.data);size+=e.data.size;if(size>25*1024*1024)stopRecording()}};recorder.onstop=()=>{let type=recorder.mimeType||'audio/webm',ext=type.includes('ogg')?'ogg':type.includes('mp4')?'m4a':'webm';recorded=new File(parts,'recording.'+ext,{type});$('sttFile').value='';previewAudio(recorded);$('record').textContent='● Record microphone';$('record').setAttribute('aria-pressed','false');$('sttSubmit').disabled=!catalog?.stt.length;status('recordStatus',size>25*1024*1024?'Recording too large':'Recording ready');};recorder.start(500);recordTimer=setTimeout(stopRecording,120000);$('record').setAttribute('aria-pressed','true');$('record').textContent='■ Stop recording';$('sttSubmit').disabled=true;status('recordStatus','Recording locally · maximum 2 minutes')}catch(e){stopRecording();status('recordStatus','Microphone access unavailable. Upload a file instead.',true)}};
+$('sttForm').onsubmit=async e=>{e.preventDefault();if(sttBusy)return;let file=recorded||$('sttFile').files[0];if(!file||file.size>25*1024*1024){status('sttStatus','Choose an audio file smaller than 25 MiB.',true);return}sttBusy=true;$('sttSubmit').disabled=true;$('sttResult').hidden=true;status('sttStatus','Transcribing…');try{let form=new FormData();form.append('file',file);form.append('model',$('sttModel').value);form.append('language',$('sttLang').value);let res=await fetch('/admin/playground/audio/transcriptions',{method:'POST',body:form});let data=await res.json();if(!res.ok)throw Error(failure(data));$('transcript').textContent=data.text;$('sttResult').hidden=false;status('sttStatus','Ready · '+(data.elapsed_ms/1000).toFixed(2)+' s')}catch(e){status('sttStatus',e.message,true)}finally{sttBusy=false;$('sttSubmit').disabled=!catalog?.stt.length}};
+$('copyTranscript').onclick=()=>copy($('transcript').textContent,$('copyTranscript'));
+for(const tab of document.querySelectorAll('.pg-tab')){tab.onclick=()=>{let mode=tab.dataset.mode;for(const t of document.querySelectorAll('.pg-tab')){let active=t===tab;t.setAttribute('aria-selected',String(active));$('panel-'+t.dataset.mode).hidden=!active}if(mode!=='stt')stopRecording();if(mode!=='chat'&&!catalog)loadCatalog()};tab.onkeydown=e=>{if(['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();let tabs=[...document.querySelectorAll('.pg-tab')],next=tabs[(tabs.indexOf(tab)+(e.key==='ArrowRight'?1:tabs.length-1))%tabs.length];next.focus();next.click()}}}
+window.addEventListener('pagehide',()=>{stopRecording();if(ttsURL)URL.revokeObjectURL(ttsURL);if(sttURL)URL.revokeObjectURL(sttURL)});
+$('ttsSubmit').disabled=true;$('sttSubmit').disabled=true;
 </script>
 {% endblock %}

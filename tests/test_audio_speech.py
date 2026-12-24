@@ -440,3 +440,66 @@ def test_google_oauth_assertion_real_offline_signing():
     assert payload["aud"] == "https://oauth2.googleapis.com/token"
     assert payload["scope"] == gs.SCOPE
     assert payload["exp"] - payload["iat"] == 3600
+
+
+def test_playground_audio_entrypoints_reuse_proxy_and_hide_credentials(speech_client, monkeypatch):
+    import playground_audio
+    client,calls,db_path = speech_client
+    configure()
+    impl.config_data["providers"].append({"name":"stt","api_mode":"openai_audio_transcriptions","url":"https://stt.example.invalid/v1","api_key":"stt-private","models":["whisper-fixture"]})
+    route="/admin/playground/audio"
+    assert client.get(route+"/models").status_code == 401
+    result=client.get(route+"/models",auth=ADMIN)
+    assert result.status_code==200 and result.json()["stt"]==["whisper-fixture"]
+    assert result.json()["tts"][0]["id"]=="tts-model" and UPSTREAM not in result.text and "stt-private" not in result.text
+    page=client.get("/admin/playground",auth=ADMIN)
+    assert page.status_code==200 and all(x in page.text for x in ("Text to speech","Speech to text","New chat","Record microphone"))
+    assert 'value="provider:stt"' not in page.text and UPSTREAM not in page.text
+    assert client.post(route+"/speech",json=payload(),auth=ADMIN).status_code==403
+    assert client.post(route+"/speech",json=payload(),headers=ORIGIN).status_code==401
+    assert not calls
+    response=client.post(route+"/speech",json=payload(),headers=ORIGIN,auth=ADMIN)
+    assert response.status_code==200 and response.content==MP3 and int(response.headers["X-Elapsed-MS"])>=0
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(200,json={"text":"test transcript"})
+    monkeypatch.setattr(impl,"http_client",httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    response=client.post(route+"/transcriptions",data={"model":"whisper-fixture","language":"it"},
+                         files={"file":("fixture.wav",WAV,"audio/wav")},headers=ORIGIN,auth=ADMIN)
+    assert response.status_code==200 and response.json()["text"]=="test transcript" and response.json()["elapsed_ms"]>=0
+    assert str(calls[-1].url)=="https://stt.example.invalid/v1/audio/transcriptions"
+    with sqlite3.connect(db_path) as db:
+        logs=str(db.execute("SELECT api_key,api_key_name,prompt,output,error FROM Logs").fetchall())
+    assert "test transcript" not in logs and "fixture.wav" not in logs and UPSTREAM not in logs
+    before=len(calls)
+    assert client.post(route+"/transcriptions",data={"model":"chat-model"},files={"file":("x.wav",WAV,"audio/wav")},headers=ORIGIN,auth=ADMIN).status_code==400
+    assert len(calls)==before
+
+
+def test_playground_google_cap_not_bypassed(speech_client,monkeypatch):
+    import playground_audio
+    import google_speech as gs
+    client,calls,db_path=speech_client
+    configure_google()
+    async def token(*args):return "TEMP_TEST_TOKEN"
+    monkeypatch.setattr(gs,"access_token",token)
+    monkeypatch.setattr(gs,"MONTH_LIMIT",1)
+    response=client.post("/admin/playground/audio/speech",json=google_payload(),headers=ORIGIN,auth=ADMIN)
+    assert response.status_code == 429 and not calls
+
+
+def test_playground_multi_turn_context_passes_exact_wire_messages(speech_client,monkeypatch):
+    client,calls,_=speech_client
+    context=[{"role":"user","content":"My name is Luka"},{"role":"assistant","content":"Hello, Luka!"}]
+    async def fake_provider(name,model,prompt,image_data_url="",history=None):
+        assert history==context
+        return {"success":True,"provider":name,"status_code":200,"assistant_text":"Luka","response":"Luka"}
+    monkeypatch.setattr(impl,"test_provider_model",fake_provider)
+    data={"provider":"provider:chat","model":"chat-model","prompt":"What's my name?","history":json.dumps(context)}
+    response=client.post("/admin/playground/run",auth=ADMIN,data=data)
+    assert response.status_code==200,response.text
+    assert "My name is Luka" in response.json()["curl_command"]
+    done=client.get("/admin/playground/jobs/"+response.json()["job_id"],auth=ADMIN).json()
+    assert done["success"] and done["assistant_text"]=="Luka"
+    invalid=[{"role":"system","content":"bad"}]
+    assert client.post("/admin/playground/run",auth=ADMIN,data={**data,"history":json.dumps(invalid)}).status_code==400

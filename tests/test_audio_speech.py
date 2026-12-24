@@ -295,3 +295,148 @@ def test_azure_custom_resource_endpoint_and_locale():
         assert url == "https://test-speech.cognitiveservices.azure.com/tts/cognitiveservices/v1"
         assert ('xml:lang="'+locale+'"').encode() in kwargs["content"]
         assert headers["Ocp-Apim-Subscription-Key"] == UPSTREAM
+
+
+def google_secret(**updates):
+    info = {"type":"service_account", "project_id":"ai-proxy", "client_email":"pinme@ai-proxy.iam.gserviceaccount.com",
+            "token_uri":"https://oauth2.googleapis.com/token", "private_key":"-----BEGIN PRIVATE KEY-----\nPRIVATE_TEST_TOKEN\n-----END PRIVATE KEY-----"}
+    info.update(updates)
+    return json.dumps(info)
+
+
+def google_payload(**updates):
+    values = {"model":"google-chirp3-hd","voice":"sl-SI-Chirp3-HD-Achernar","input":"Živjo, ciao!"}
+    values.update(updates)
+    return values
+
+
+def configure_google():
+    impl.config_data[speech_config.KEY] = [speech_config.google_provider("google-tts","ai-proxy",google_secret(),"")]
+
+
+def test_google_admin_and_native_rest_and_budget(speech_client, monkeypatch):
+    import base64
+    import google_speech as gs
+    client,calls,db_path = speech_client
+    route = "/admin/providers/audio-speech/google"
+    form = {"name":"google-tts","project":"ai-proxy","service_account_json":google_secret(),"free_limit_confirmed":"true"}
+    assert client.post(route,data=form).status_code == 401
+    assert client.post(route,data=form,auth=ADMIN).status_code == 403
+    assert client.post(route,data={**form,"free_limit_confirmed":"false"},auth=ADMIN,headers=ORIGIN).status_code == 400
+    assert client.post(route,data=form,auth=ADMIN,headers=ORIGIN,follow_redirects=False).status_code == 303
+    html = client.get("/admin/providers",auth=ADMIN).text
+    assert "Add Google Chirp 3 HD" in html and "PRIVATE_TEST_TOKEN" not in html and not calls
+    models = client.get("/v1/audio/speech/models",headers=AUTH).json()["data"]
+    assert models[0]["id"] == "google-chirp3-hd" and {v["languages"][0] for v in models[0]["voices"]} == {"sl","it","en"}
+    async def token(*args):
+        return "TEMP_TEST_TOKEN"
+    monkeypatch.setattr(gs,"access_token",token)
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(200,headers={"Content-Type":"application/json"},
+                              json={"audioContent":base64.b64encode(MP3).decode()})
+    monkeypatch.setattr(impl,"http_client",httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    form = google_payload(speed=.85)
+    response = client.post("/v1/audio/speech",headers=AUTH,json=form)
+    assert response.status_code == 200 and response.content == MP3 and len(calls) == 1
+    req = calls[0]
+    assert str(req.url) == gs.URL and req.headers["authorization"] == "Bearer TEMP_TEST_TOKEN"
+    assert req.headers["x-goog-user-project"] == "ai-proxy" and KEY not in str(req.headers)
+    assert json.loads(req.content) == {"input":{"text":form["input"]},"voice":{"languageCode":"sl-SI","name":form["voice"]},
+                                      "audioConfig":{"audioEncoding":"MP3","speakingRate":.85}}
+    assert gs.usage(db_path) == len(form["input"].encode("utf-8"))
+    with sqlite3.connect(db_path) as db:
+        assert "Živjo" not in str(db.execute("SELECT prompt,output,error FROM Logs").fetchall())
+    monkeypatch.setattr(gs,"MONTH_LIMIT",gs.usage(db_path))
+    response = client.post("/v1/audio/speech",headers=AUTH,json=form)
+    assert response.status_code == 429 and len(calls) == 1
+
+
+@pytest.mark.parametrize("changes",[{"token_uri":"https://evil.invalid"}, {"project_id":"other-project"},
+                                    {"client_email":"someone@other-project.iam.gserviceaccount.com"},
+                                    {"universe_domain":"evil.invalid"}, {"type":"authorized_user"}])
+def test_google_rejects_wrong_credential_metadata(speech_client, changes):
+    client,calls,_ = speech_client
+    response = client.post("/admin/providers/audio-speech/google",data={"project":"ai-proxy","service_account_json":google_secret(**changes),
+                    "free_limit_confirmed":"true"},auth=ADMIN,headers=ORIGIN)
+    assert response.status_code == 400 and "PRIVATE_TEST_TOKEN" not in response.text and not calls
+
+
+def test_google_failed_calls_reserved_and_never_retried(speech_client, monkeypatch):
+    import google_speech as gs
+    client,calls,db_path = speech_client
+    configure_google()
+    async def token(*args):
+        return "TEMP_TEST_TOKEN"
+    monkeypatch.setattr(gs,"access_token",token)
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(429,json={"error":"SECRET_ERROR"})
+    monkeypatch.setattr(impl,"http_client",httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    form = google_payload()
+    response = client.post("/v1/audio/speech",headers=AUTH,json=form)
+    assert response.status_code == 429 and "SECRET_ERROR" not in response.text and len(calls) == 1
+    assert gs.usage(db_path) == len(form["input"].encode())
+    assert client.post("/v1/audio/speech",headers=AUTH,json=google_payload(response_format="wav")).status_code == 400
+    assert client.post("/v1/audio/speech",headers=AUTH,json=google_payload(input="ž"*2501)).status_code == 413
+    assert len(calls) == 1
+
+
+def test_google_atomic_rolling_cap_and_missing_db(tmp_path, monkeypatch):
+    import concurrent.futures
+    from fastapi import HTTPException
+    import google_speech as gs
+    p = tmp_path / "ledger.db"
+    gs.init_ledger(p); monkeypatch.setattr(gs,"MONTH_LIMIT",100)
+    ts = 2_000_000_000
+    def run(i):
+        try:
+            gs.reserve(p,"ai-proxy" if i%2 else "new-project","renamed-"+str(i),10,now=ts)
+            return True
+        except HTTPException as e:
+            assert e.status_code == 429
+            return False
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        assert sum(pool.map(run,range(40))) == 10
+    with pytest.raises(HTTPException) as exc:
+        gs.reserve(p,"new-project","renamed",1,now=ts+31*86400)
+    assert exc.value.status_code == 429
+    gs.reserve(p,"new-project","renamed",1,now=ts+32*86400)
+    p.unlink()
+    with pytest.raises(HTTPException) as exc:
+        gs.reserve(p,"ai-proxy","renamed",1)
+    assert exc.value.status_code == 503 and not p.exists()
+
+
+@pytest.mark.asyncio
+async def test_google_token_exchange_is_bounded_and_cached(monkeypatch):
+    import google_speech as gs
+    gs.TOKEN_CACHE.clear()
+    monkeypatch.setattr(gs,"_jwt_assertion",lambda p:"signed-test-assertion")
+    calls=[]
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(200,json={"access_token":"TEMP_TEST_TOKEN","expires_in":3600})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        info=speech_config.google_service_account(google_secret(),"ai-proxy")
+        assert await gs.access_token(client,info) == "TEMP_TEST_TOKEN"
+        assert await gs.access_token(client,info) == "TEMP_TEST_TOKEN"
+    assert len(calls)==1 and str(calls[0].url)=="https://oauth2.googleapis.com/token"
+    assert b"signed-test-assertion" in calls[0].content and b"PRIVATE_TEST_TOKEN" not in calls[0].content
+    gs.TOKEN_CACHE.clear()
+
+
+def test_google_oauth_assertion_real_offline_signing():
+    jwt = pytest.importorskip("google.auth.jwt")
+    serialization = pytest.importorskip("cryptography.hazmat.primitives.serialization")
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    import google_speech as gs
+    key = rsa.generate_private_key(public_exponent=65537,key_size=2048)
+    pem = key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption()).decode()
+    info = speech_config.google_service_account(google_secret(private_key=pem),"ai-proxy")
+    assertion = gs._jwt_assertion(info)
+    payload = jwt.decode(assertion,verify=False)
+    assert payload["iss"] == info["client_email"]
+    assert payload["aud"] == "https://oauth2.googleapis.com/token"
+    assert payload["scope"] == gs.SCOPE
+    assert payload["exp"] - payload["iat"] == 3600

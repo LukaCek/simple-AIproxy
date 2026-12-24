@@ -624,3 +624,30 @@ billing or verify the tier, and saving the configuration sends no synthesis
 request. There are no HD/custom voices or automatic paid-service fallbacks.
 [REST reference](https://learn.microsoft.com/en-us/azure/ai-services/speech-service/rest-text-to-speech)
 and [voice catalog](https://learn.microsoft.com/en-us/azure/ai-services/speech-service/language-support).
+
+
+### Google Cloud Chirp 3 HD (optional)
+
+In Google Cloud use a dedicated project, enable Cloud Text-to-Speech, and use
+a service account with the necessary synthesis and Service Usage permissions.
+In **Providers → Add a provider → Text-to-speech → Google Cloud Chirp 3 HD**,
+enter the exact project ID and either the service-account JSON in the protected
+admin form or a server-side secret environment variable containing that JSON.
+The adapter accepts only service-account credentials belonging to the configured
+project and sends OAuth assertions to the official Google token endpoint,
+then plain text to the official Google TTS endpoint using short-lived tokens.
+Discovery exposes `google-chirp3-hd`, curated Slovenian, Italian and English
+voices, MP3 and pace control. Responses are buffered, matching PinME's existing
+download contract.
+
+Google currently lists a 1 million character monthly free Chirp 3 HD allowance
+with billing enabled ([pricing](https://cloud.google.com/text-to-speech/pricing)).
+A durable SQLite ledger reserves up to 900,000 UTF-8 bytes across all Google TTS
+providers during a rolling 32-day window, independent of provider names and
+covering any monthly boundary. This deliberately overcounts multi-byte text,
+reserves before sending, never refunds ambiguous failures, and fails closed if
+the database is unavailable. The limit cannot account for direct Google requests,
+other projects, or other charges, so dedicate this credential/project to the
+proxy, monitor billing and never rely on alerts as a hard cap. Do not delete or
+reset the persistent database. At the limit the API returns HTTP 429 so PinME
+can fall back to local speech. Saving the provider is not a paid request.

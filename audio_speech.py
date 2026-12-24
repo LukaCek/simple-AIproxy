@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 import main_impl as _impl
 import speech_config as config
+import google_speech
 from audio_transcriptions import _verify_admin_form
 
 MAX_INPUT_CHARS = 4096
@@ -49,7 +50,7 @@ def public_providers():
     except ValueError:
         return []
     return [{"name": p["name"], "models": [m["id"] for m in p["models"]],
-             "ready": config.ready(p), "kind": p.get("kind", "openai")} for p in snapshot.get(config.KEY, [])]
+             "ready": config.ready(p), "kind": p.get("kind", "openai"), "usage": google_speech.usage(_impl.DB_PATH) if p.get("kind") == "google" else None} for p in snapshot.get(config.KEY, [])]
 
 
 def parse_voices(value):
@@ -107,6 +108,26 @@ async def add_azure_speech_provider(
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
     return RedirectResponse("/admin/providers?" + urlencode({"message": "Azure Speech saved; no synthesis request sent."}), 303)
+
+
+@_impl.app.post("/admin/providers/audio-speech/google", dependencies=[Depends(_impl.verify_admin), Depends(_verify_admin_form)])
+async def add_google_speech_provider(
+    name: str = Form("google-chirp3"), project: str = Form(...),
+    service_account_json: str = Form(""), service_account_env: str = Form(""),
+    free_limit_confirmed: bool = Form(False),
+):
+    if not free_limit_confirmed:
+        raise HTTPException(400, "Confirm the Google Cloud free-usage conditions")
+    provider = config.google_provider(name.strip(), project.strip(), service_account_json.strip(), service_account_env.strip())
+    try:
+        with _impl.config_lock:
+            updated = copy.deepcopy(_impl.config_data)
+            updated.setdefault(config.KEY, []).append(provider)
+            config.validate_config(updated)
+            _impl.save_config(updated)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    return RedirectResponse("/admin/providers?" + urlencode({"message": "Google Chirp 3 HD saved; no synthesis request sent."}), 303)
 
 
 @_impl.app.post("/admin/providers/audio-speech/remove", dependencies=[Depends(_impl.verify_admin), Depends(_verify_admin_form)])
@@ -230,7 +251,11 @@ async def synthesize(request: Request, api_key_record=Depends(_impl.validate_api
         payload["speed"] = data["speed"]
     headers = {"Accept": MIME_TYPES[fmt], "User-Agent": "aiproxy/1.0"}
     token = config.credential(provider)
-    if provider.get("kind") == "azure":
+    is_google = provider.get("kind") == "google"
+    if is_google:
+        units, google_payload = google_speech.request_payload(data)
+        url, request_data = google_speech.URL, {"json": google_payload}
+    elif provider.get("kind") == "azure":
         url, headers, request_data = azure_request(provider, data, fmt, token)
     else:
         if token:
@@ -245,6 +270,12 @@ async def synthesize(request: Request, api_key_record=Depends(_impl.validate_api
     try:
         if _impl.http_client is None:
             raise HTTPException(503, "Speech client unavailable")
+        if is_google:
+            info = config.google_service_account(token, provider["project"])
+            auth_token = await google_speech.access_token(_impl.http_client, info)
+            headers = {"Authorization": f"Bearer {auth_token}", "x-goog-user-project": provider["project"],
+                       "Content-Type": "application/json", "Accept": "application/json"}
+            await asyncio.to_thread(google_speech.reserve, _impl.DB_PATH, provider["project"], provider["name"], units)
         # Never auto-retry a synthesis request: it can be billable even if a
         # response is lost. No redirects (credentials remain on configured host).
         async with asyncio.timeout(AUDIO_TIMEOUT_SECONDS), _impl.http_client.stream("POST", url, **request_data,
@@ -257,14 +288,19 @@ async def synthesize(request: Request, api_key_record=Depends(_impl.validate_api
                 raise HTTPException(status, error)
             media_type = upstream.headers.get("content-type", "").split(";", 1)[0].strip().lower()
             allowed = {MIME_TYPES[fmt], "application/octet-stream", "audio/x-wav" if fmt == "wav" else "audio/mp3"}
+            if is_google:
+                allowed = {"application/json"}
             if media_type not in allowed:
                 raise HTTPException(502, "Speech provider returned unexpected content type")
             async for chunk in upstream.aiter_bytes():
                 if chunk and first_response is None:
                     first_response = (datetime.utcnow().isoformat(), (time.monotonic() - t0) * 1000)
-                if len(body) + len(chunk) > MAX_OUTPUT_BYTES:
+                limit = ((MAX_OUTPUT_BYTES + 2) // 3) * 4 + 4096 if is_google else MAX_OUTPUT_BYTES
+                if len(body) + len(chunk) > limit:
                     raise HTTPException(502, "Speech provider output exceeds proxy limit")
                 body.extend(chunk)
+            if is_google:
+                body = google_speech.decode_response(body, MAX_OUTPUT_BYTES)
             if not valid_audio(body, fmt):
                 raise HTTPException(502, "Speech provider returned invalid audio")
         status, error = 200, None

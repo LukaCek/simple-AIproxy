@@ -7,6 +7,7 @@ upstream credits or claims that a voice's pronunciation has been verified.
 from __future__ import annotations
 
 import os
+import json
 import re
 from urllib.parse import urlparse, urlunparse
 
@@ -14,6 +15,12 @@ KEY = "speech_providers"
 FORMATS = {"mp3", "wav"}
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}\Z")
 _LANG = re.compile(r"[a-z]{2,3}\Z")
+GOOGLE_MODEL = "google-chirp3-hd"
+GOOGLE_VOICES = {f"{locale}-Chirp3-HD-{name}": locale[:2]
+                 for locale in ("sl-SI", "it-IT", "en-US")
+                 for name in ("Achernar", "Aoede", "Leda", "Orus", "Charon", "Puck")}
+_GOOGLE_PROJECT = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]\Z")
+
 AZURE_MODEL = "azure-standard-neural"
 AZURE_VOICES = {
     "sl-SI-PetraNeural": "sl", "sl-SI-RokNeural": "sl",
@@ -77,13 +84,53 @@ def azure_provider(name, region, resource, api_key, api_key_env):
             "api_key": api_key, "api_key_env": api_key_env, "models": azure_models()}
 
 
+def google_models():
+    return [{"id": GOOGLE_MODEL, "voices": [{"id": voice, "languages": [language]}
+             for voice, language in GOOGLE_VOICES.items()], "formats": ["mp3"], "supports_speed": True}]
+
+
+def google_service_account(raw, project):
+    """Validate metadata and restrict OAuth destination before using credentials."""
+    if not isinstance(raw, str) or not raw or len(raw.encode("utf-8")) > 24000:
+        raise ValueError("Invalid Google service-account credential")
+    try:
+        info = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise ValueError("Invalid Google service-account JSON") from None
+    if (not isinstance(info, dict) or info.get("type") != "service_account"
+            or info.get("project_id") != project
+            or info.get("token_uri") != "https://oauth2.googleapis.com/token"
+            or info.get("universe_domain", "googleapis.com") != "googleapis.com"
+            or not isinstance(info.get("client_email"), str)
+            or not info["client_email"].endswith("@" + project + ".iam.gserviceaccount.com")
+            or not isinstance(info.get("private_key"), str) or not info["private_key"].startswith("-----BEGIN PRIVATE KEY-----")):
+        raise ValueError("Use a service-account JSON key from the configured Google project")
+    # Do not let unneeded URLs, delegates or quota project overrides cross the boundary.
+    return {k: info[k] for k in ("type", "project_id", "client_email", "private_key", "token_uri")}
+
+
+def google_provider(name, project, secret, env):
+    return {"name": name, "kind": "google", "project": project,
+            "service_account_json": secret, "service_account_env": env, "models": google_models()}
+
+
 def credential(provider):
+    if provider.get("kind") == "google":
+        if provider.get("service_account_env"):
+            return os.environ.get(provider["service_account_env"], "").strip()
+        return provider.get("service_account_json", "").strip()
     if provider.get("api_key_env"):
         return os.environ.get(provider["api_key_env"], "").strip()
     return provider.get("api_key", "").strip()
 
 
 def ready(provider):
+    if provider.get("kind") == "google":
+        try:
+            google_service_account(credential(provider), provider["project"])
+            return True
+        except ValueError:
+            return False
     return bool(credential(provider) or provider.get("no_auth") is True)
 
 
@@ -93,7 +140,7 @@ def validate_config(config):
         raise ValueError("speech_providers must be a list")
     provider_ids, model_ids = set(), set()
     for provider in entries:
-        fields = {"name", "url", "api_key", "api_key_env", "no_auth", "description", "models", "kind", "region", "resource"}
+        fields = {"name", "url", "api_key", "api_key_env", "no_auth", "description", "models", "kind", "region", "resource", "project", "service_account_json", "service_account_env"}
         if not isinstance(provider, dict) or set(provider) - fields:
             raise ValueError("Invalid speech provider fields")
         name = provider.get("name")
@@ -101,7 +148,24 @@ def validate_config(config):
             raise ValueError("Speech provider names must be valid and unique")
         provider_ids.add(name)
         kind = provider.get("kind", "openai")
-        if kind == "azure":
+        google_fields = {"project", "service_account_json", "service_account_env"}
+        if kind != "google" and set(provider) & google_fields:
+            raise ValueError("Google credential fields only apply to Google")
+        if kind == "google":
+            if set(provider) & {"api_key", "api_key_env", "no_auth", "url", "region", "resource"}:
+                raise ValueError("Google uses service-account OAuth with an official endpoint")
+            project = provider.get("project")
+            if not isinstance(project, str) or not _GOOGLE_PROJECT.fullmatch(project):
+                raise ValueError("Enter the Google Cloud project ID")
+            secret, env = provider.get("service_account_json", ""), provider.get("service_account_env", "")
+            if (not isinstance(secret, str) or not isinstance(env, str)
+                    or (env and not _ENV.fullmatch(env)) or bool(secret.strip()) == bool(env)):
+                raise ValueError("Choose one service-account credential mode")
+            if secret.strip():
+                google_service_account(secret, project)
+            if provider.get("models") != google_models():
+                raise ValueError("Google only supports the configured Chirp 3 HD catalog")
+        elif kind == "azure":
             if "url" in provider or provider.get("no_auth"):
                 raise ValueError("Azure uses an official endpoint and resource key")
             azure_url(provider.get("region"), provider.get("resource", ""))
@@ -122,7 +186,7 @@ def validate_config(config):
                 or type(unauthenticated) is not bool
                 or not isinstance(description, str) or len(description) > 2000):
             raise ValueError("Invalid speech provider settings")
-        if sum(bool(value) for value in (key.strip(), env, unauthenticated)) != 1:
+        if kind != "google" and sum(bool(value) for value in (key.strip(), env, unauthenticated)) != 1:
             raise ValueError("Choose one credential mode: API key, server environment variable, or explicitly unauthenticated")
         models = provider.get("models")
         if not isinstance(models, list) or not models or len(models) > 100:

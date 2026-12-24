@@ -209,3 +209,89 @@ assert ('/v1/audio/speech', 'POST') in routes
 assert ('/v1/audio/speech/models', 'GET') in routes
 """
     subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[1], check=True)
+
+
+def azure_form(**updates):
+    values = {"name":"azure-speech", "region":"westeurope", "api_key":UPSTREAM,
+              "free_tier_confirmed":"true"}
+    values.update(updates)
+    return values
+
+
+def azure_payload(**updates):
+    values = {"model":speech_config.AZURE_MODEL, "voice":"sl-SI-PetraNeural", "input":PRIVATE_TEXT}
+    values.update(updates)
+    return values
+
+
+def test_azure_admin_and_ssml_exact_request(speech_client, monkeypatch):
+    import xml.etree.ElementTree as ET
+    client, calls, db_path = speech_client
+    route = "/admin/providers/audio-speech/azure"
+    assert client.post(route,data=azure_form()).status_code == 401
+    assert client.post(route,data=azure_form(),auth=ADMIN).status_code == 403
+    assert client.post(route,data=azure_form(free_tier_confirmed="false"),auth=ADMIN,headers=ORIGIN).status_code == 400
+    assert client.post(route,data=azure_form(),auth=ADMIN,headers=ORIGIN,follow_redirects=False).status_code == 303
+    html = client.get("/admin/providers",auth=ADMIN).text
+    assert "Add Azure Speech" in html and UPSTREAM not in html
+    assert not calls
+    models = client.get("/v1/audio/speech/models",headers=AUTH).json()["data"]
+    assert models[0]["id"] == "azure-standard-neural"
+    assert {v["languages"][0] for v in models[0]["voices"]} == {"sl","it","en"}
+    text = 'Živjo & <break time="5s"/> \'ciao\' "it"'
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(200,headers={"Content-Type":"audio/mpeg"},content=MP3)
+    monkeypatch.setattr(impl,"http_client",httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    response = client.post("/v1/audio/speech",headers=AUTH,json=azure_payload(input=text,speed=.85))
+    assert response.status_code == 200 and response.content == MP3 and len(calls) == 1
+    request = calls[0]
+    assert str(request.url) == "https://westeurope.tts.speech.microsoft.com/cognitiveservices/v1"
+    assert request.headers["ocp-apim-subscription-key"] == UPSTREAM
+    assert "authorization" not in request.headers and KEY not in str(request.headers)
+    assert request.headers["content-type"] == "application/ssml+xml"
+    assert request.headers["x-microsoft-outputformat"] == "audio-24khz-96kbitrate-mono-mp3"
+    root = ET.fromstring(request.content)
+    ns = {"s":"http://www.w3.org/2001/10/synthesis"}
+    voice = root.find("s:voice",ns)
+    assert voice.attrib["name"] == "sl-SI-PetraNeural"
+    assert root.attrib["{http://www.w3.org/XML/1998/namespace}lang"] == "sl-SI"
+    prosody = voice.find("s:prosody",ns)
+    assert prosody.attrib["rate"] == "-15.00%" and prosody.text == text and len(prosody) == 0
+    with sqlite3.connect(db_path) as db:
+        logs = str(db.execute("SELECT api_key,prompt,output,error FROM Logs").fetchall())
+    assert text not in logs and UPSTREAM not in logs and KEY not in logs
+
+
+@pytest.mark.parametrize("changes", [
+    {"region":"evil.com"}, {"region":"westeurope/path"}, {"resource":"my-resource.evil.com"},
+    {"resource":"name@invalid"}, {"api_key":"","api_key_env":""},
+])
+def test_azure_invalid_configuration_is_not_saved(speech_client, changes):
+    client,calls,_ = speech_client
+    response = client.post("/admin/providers/audio-speech/azure",data=azure_form(**changes),
+                           auth=ADMIN,headers=ORIGIN,follow_redirects=False)
+    assert response.status_code == 400 and not calls
+    assert UPSTREAM not in response.text
+    assert client.get("/v1/audio/speech/models",headers=AUTH).json()["data"] == []
+
+
+@pytest.mark.parametrize("changes", [
+    {"input":"bad\x00text"}, {"speed":.3}, {"speed":3}, {"voice":"unapproved:DragonHDLatestNeural"},
+    {"response_format":"wav"},
+])
+def test_azure_invalid_requests_do_not_call_provider(speech_client, changes):
+    client,calls,_ = speech_client
+    impl.config_data[speech_config.KEY] = [speech_config.azure_provider("azure","westeurope","",UPSTREAM,"")]
+    assert client.post("/v1/audio/speech",headers=AUTH,json=azure_payload(**changes)).status_code == 400
+    assert not calls
+
+
+def test_azure_custom_resource_endpoint_and_locale():
+    p = speech_config.azure_provider("azure","westeurope","test-speech",UPSTREAM,"")
+    speech_config.validate_config({speech_config.KEY:[p]})
+    for voice, locale in (("it-IT-IrmaNeural","it-IT"),("en-US-JennyNeural","en-US")):
+        url,headers,kwargs = audio_speech.azure_request(p,azure_payload(voice=voice),"mp3",UPSTREAM)
+        assert url == "https://test-speech.cognitiveservices.azure.com/tts/cognitiveservices/v1"
+        assert ('xml:lang="'+locale+'"').encode() in kwargs["content"]
+        assert headers["Ocp-Apim-Subscription-Key"] == UPSTREAM

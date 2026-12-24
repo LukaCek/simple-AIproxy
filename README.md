@@ -601,3 +601,26 @@ is forwarded to the chosen upstream, so lesson text sent for cloud synthesis
 will leave the client and may be processed by that provider. Proxy audio logs
 keep timing, status, model and provider only, not text, audio, upstream error
 bodies or credentials. Existing chat and transcription routing are unchanged.
+
+
+### Azure Speech native REST adapter (optional)
+
+In **Providers → Add a provider → Text-to-speech → Microsoft Azure Speech**:
+create a Speech resource in the [Azure portal](https://portal.azure.com/), select
+the **Free F0** pricing tier (not S0), and open **Keys and Endpoint** on that
+resource. Copy its region code (for example `westeurope`) and either supply a
+resource key in the authenticated admin form or set a server-side environment
+variable (recommended). Leave the resource subdomain empty for the standard
+regional endpoint. Only official Microsoft endpoint forms are allowed. The
+adapter exposes one model, `azure-standard-neural`, with documented standard
+neural voices for Slovenian, Italian and English, MP3 at 24 kHz/96 kbps, and
+speed from 0.5x to 2x. It sends escaped SSML over HTTPS with the Azure resource
+key header; no API keys are exposed to PinME. Use the same proxy API contract.
+
+[Microsoft pricing](https://azure.microsoft.com/en-us/pricing/details/speech/)
+lists 500,000 standard neural characters per month for Free F0; confirm the
+resource's actual tier and quota in Azure. This proxy does not manage Azure
+billing or verify the tier, and saving the configuration sends no synthesis
+request. There are no HD/custom voices or automatic paid-service fallbacks.
+[REST reference](https://learn.microsoft.com/en-us/azure/ai-services/speech-service/rest-text-to-speech)
+and [voice catalog](https://learn.microsoft.com/en-us/azure/ai-services/speech-service/language-support).

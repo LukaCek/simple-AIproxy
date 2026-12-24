@@ -8,6 +8,7 @@ import math
 import os
 import time
 import uuid
+from xml.sax.saxutils import escape, quoteattr
 from datetime import datetime
 from urllib.parse import urlencode
 
@@ -48,7 +49,7 @@ def public_providers():
     except ValueError:
         return []
     return [{"name": p["name"], "models": [m["id"] for m in p["models"]],
-             "ready": config.ready(p)} for p in snapshot.get(config.KEY, [])]
+             "ready": config.ready(p), "kind": p.get("kind", "openai")} for p in snapshot.get(config.KEY, [])]
 
 
 def parse_voices(value):
@@ -85,6 +86,27 @@ async def add_speech_provider(
         # Do not echo configuration data (especially credentials) to clients.
         raise HTTPException(400, str(exc) if isinstance(exc, ValueError) else "Invalid speech provider configuration") from None
     return RedirectResponse("/admin/providers?" + urlencode({"message": "Speech provider saved; no synthesis request sent."}), 303)
+
+
+@_impl.app.post("/admin/providers/audio-speech/azure", dependencies=[Depends(_impl.verify_admin), Depends(_verify_admin_form)])
+async def add_azure_speech_provider(
+    name: str = Form("azure-speech"), region: str = Form(...),
+    resource: str = Form(""), api_key: str = Form(""), api_key_env: str = Form(""),
+    free_tier_confirmed: bool = Form(False),
+):
+    if not free_tier_confirmed:
+        raise HTTPException(400, "Confirm that your Azure Speech resource uses the Free F0 pricing tier")
+    provider = config.azure_provider(name.strip(), region.strip().lower(), resource.strip().lower(),
+                                     api_key.strip(), api_key_env.strip())
+    try:
+        with _impl.config_lock:
+            updated = copy.deepcopy(_impl.config_data)
+            updated.setdefault(config.KEY, []).append(provider)
+            config.validate_config(updated)
+            _impl.save_config(updated)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    return RedirectResponse("/admin/providers?" + urlencode({"message": "Azure Speech saved; no synthesis request sent."}), 303)
 
 
 @_impl.app.post("/admin/providers/audio-speech/remove", dependencies=[Depends(_impl.verify_admin), Depends(_verify_admin_form)])
@@ -175,6 +197,30 @@ def safe_log(record, provider, model, status, request_id, started, t0, first_res
         pass
 
 
+def azure_request(provider, data, fmt, token):
+    # XML 1.0 disallows control characters even when escaped. Never accept user
+    # markup or interpolate its contents into attributes.
+    speech = data["input"]
+    if any(not (c in "\t\n\r" or 0x20 <= ord(c) <= 0xD7FF or
+                0xE000 <= ord(c) <= 0xFFFD or 0x10000 <= ord(c) <= 0x10FFFF) for c in speech):
+        raise HTTPException(400, "Speech text contains unsupported XML characters")
+    voice = data["voice"]
+    locale = voice[:5]
+    speed = data.get("speed", 1)
+    # Azure prosody's documented 0.5x–2x range. Do not silently clamp.
+    if not 0.5 <= speed <= 2:
+        raise HTTPException(400, "Azure Speech speed must be from 0.5 to 2")
+    rate = quoteattr(f"{(speed - 1) * 100:+.2f}%")
+    ssml = ('<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang='
+            + quoteattr(locale) + '><voice name=' + quoteattr(voice) + '><prosody rate='
+            + rate + '>' + escape(speech) + '</prosody></voice></speak>')
+    return (config.azure_url(provider["region"], provider.get("resource", "")),
+            {"Ocp-Apim-Subscription-Key": token, "Content-Type": "application/ssml+xml",
+             "X-Microsoft-OutputFormat": "audio-24khz-96kbitrate-mono-mp3",
+             "Accept": MIME_TYPES[fmt], "User-Agent": "aiproxy/1.0"},
+            {"content": ssml.encode("utf-8")})
+
+
 @_impl.app.post("/v1/audio/speech")
 async def synthesize(request: Request, api_key_record=Depends(_impl.validate_api_key)):
     data, fmt = await read_payload(request)
@@ -184,8 +230,13 @@ async def synthesize(request: Request, api_key_record=Depends(_impl.validate_api
         payload["speed"] = data["speed"]
     headers = {"Accept": MIME_TYPES[fmt], "User-Agent": "aiproxy/1.0"}
     token = config.credential(provider)
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    if provider.get("kind") == "azure":
+        url, headers, request_data = azure_request(provider, data, fmt, token)
+    else:
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        url = config.speech_url(provider["url"])
+        request_data = {"json": payload}
     started, t0 = datetime.utcnow().isoformat(), time.monotonic()
     request_id = str(uuid.uuid4())
     first_response = None
@@ -196,7 +247,7 @@ async def synthesize(request: Request, api_key_record=Depends(_impl.validate_api
             raise HTTPException(503, "Speech client unavailable")
         # Never auto-retry a synthesis request: it can be billable even if a
         # response is lost. No redirects (credentials remain on configured host).
-        async with asyncio.timeout(AUDIO_TIMEOUT_SECONDS), _impl.http_client.stream("POST", config.speech_url(provider["url"]), json=payload,
+        async with asyncio.timeout(AUDIO_TIMEOUT_SECONDS), _impl.http_client.stream("POST", url, **request_data,
                                            headers=headers, timeout=AUDIO_TIMEOUT_SECONDS,
                                            follow_redirects=False) as upstream:
             if not 200 <= upstream.status_code < 300:

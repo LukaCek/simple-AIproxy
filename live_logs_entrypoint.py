@@ -8,25 +8,42 @@ without creating duplicate completed Logs rows.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import logging
+import time
 import json
 import uuid
-from datetime import datetime
+from contextlib import suppress
+from datetime import datetime, timedelta
 from typing import Any, Optional
 
 from fastapi import Depends, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
+from starlette.datastructures import MutableHeaders
 
 import codex_entrypoint as _codex
 import main as _impl
 
 app = _codex.app
+logger = logging.getLogger(__name__)
+
+# This is a tracking lease, not an upstream timeout. An active request renews
+# it even while queued or waiting for the first upstream byte.
+HEARTBEAT_SECONDS = 30
+LEASE_SECONDS = 600
+RECOVERY_BATCH = 250
+# An old deployment had no lease or correlation ID. Give legacy markers a
+# generous grace period before declaring their tracking outcome unknown.
+LEGACY_GRACE_SECONDS = 86400
 
 
 def init_active_requests_schema() -> None:
     """Create the shared table used for requests that have not finished yet."""
     _impl.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with _impl.get_db_connection() as conn:
+        # Serialize the additive schema migration across Uvicorn workers.
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS ActiveRequests (
@@ -38,9 +55,24 @@ def init_active_requests_schema() -> None:
                 provider_model TEXT,
                 started_at TEXT NOT NULL,
                 prompt TEXT,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                lease_expires_at REAL,
+                recovered_at TEXT,
+                recovery_reason TEXT
             )
             """
+        )
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(ActiveRequests)")}
+        for name, kind in (
+            ("lease_expires_at", "REAL"),
+            ("recovered_at", "TEXT"),
+            ("recovery_reason", "TEXT"),
+        ):
+            if name not in columns:
+                conn.execute(f"ALTER TABLE ActiveRequests ADD COLUMN {name} {kind}")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_active_requests_recovery "
+            "ON ActiveRequests(recovered_at, lease_expires_at)"
         )
         conn.commit()
 
@@ -69,7 +101,7 @@ def start_active_request(
 ) -> str:
     """Persist a request before it is sent to an upstream provider."""
     init_active_requests_schema()
-    active_id = request_id or f"active-{uuid.uuid4().hex}"
+    active_id = request_id or uuid.uuid4().hex
     started_at = datetime.utcnow().isoformat()
     requested_model = str(payload.get("model") or "")
     provider_name, provider_model = _active_provider(payload)
@@ -91,10 +123,11 @@ def start_active_request(
     with _impl.get_db_connection() as conn:
         conn.execute(
             """
-            INSERT OR REPLACE INTO ActiveRequests (
+            INSERT INTO ActiveRequests (
                 request_id, api_key_name, api_key_hash, requested_model,
-                provider_name, provider_model, started_at, prompt, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                provider_name, provider_model, started_at, prompt, created_at,
+                lease_expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 active_id,
@@ -106,28 +139,137 @@ def start_active_request(
                 started_at,
                 _impl.truncate_text(prompt),
                 started_at,
+                time.time() + LEASE_SECONDS,
             ),
         )
         conn.commit()
     return active_id
 
 
-def finish_active_request(request_id: Optional[str]) -> None:
-    """Remove a running marker after the downstream response has fully finished."""
+def renew_active_request(request_id: str) -> bool:
+    """Refresh only this still-live marker; never revive a recovered marker."""
+    with _impl.get_db_connection() as conn:
+        result = conn.execute(
+            "UPDATE ActiveRequests SET lease_expires_at = ? "
+            "WHERE request_id = ? AND recovered_at IS NULL",
+            (time.time() + LEASE_SECONDS, request_id),
+        )
+        return result.rowcount == 1
+
+
+async def _heartbeat(request_id: str) -> None:
+    while True:
+        await asyncio.sleep(HEARTBEAT_SECONDS)
+        try:
+            if not renew_active_request(request_id):
+                return
+        except Exception:
+            # Transient SQLite contention must not affect the request path.
+            logger.warning("Could not renew active-request tracking lease")
+
+
+def finish_active_request(request_id: Optional[str], interrupted: Optional[str] = None) -> None:
+    """Remove a normal marker, or retain an unconfirmed terminal marker."""
     if not request_id:
         return
-    init_active_requests_schema()
     with _impl.get_db_connection() as conn:
-        conn.execute(
-            "DELETE FROM ActiveRequests WHERE request_id = ?",
-            (request_id,),
-        )
-        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        if interrupted is None or conn.execute(
+            "SELECT 1 FROM Logs WHERE request_id = ? LIMIT 1", (request_id,)
+        ).fetchone():
+            conn.execute("DELETE FROM ActiveRequests WHERE request_id = ?", (request_id,))
+        else:
+            conn.execute(
+                "UPDATE ActiveRequests SET recovered_at = ?, recovery_reason = ? "
+                "WHERE request_id = ? AND recovered_at IS NULL",
+                (datetime.utcnow().isoformat(), interrupted, request_id),
+            )
+
+
+def _legacy_cutoff(now: datetime) -> str:
+    # Also respect installations with an unusually long upstream timeout.
+    grace = max(LEGACY_GRACE_SECONDS, _impl.UPSTREAM_REQUEST_TIMEOUT_SECONDS * 2)
+    return (now - timedelta(seconds=grace)).isoformat()
+
+
+def recover_active_requests() -> int:
+    """Reconcile a bounded batch of orphaned markers, not provider history.
+
+    An expired lease means the tracking owner stopped reporting, not proof of
+    an upstream failure. Legacy rows have no reliable owner; after the grace
+    period preserve them separately with an explicitly unknown outcome.
+    """
+    init_active_requests_schema()
+    now = datetime.utcnow()
+    epoch = time.time()
+    cutoff = _legacy_cutoff(now)
+    with _impl.get_db_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        # A real terminal Logs row is authoritative, even if its owner died
+        # before cleaning up the marker. Never synthesize a duplicate log.
+        rows = conn.execute(
+            """
+            SELECT request_id, lease_expires_at FROM ActiveRequests
+            WHERE recovered_at IS NULL AND (
+                (lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+                OR (lease_expires_at IS NULL AND started_at <= ?)
+            )
+            ORDER BY started_at LIMIT ?
+            """,
+            (epoch, cutoff, RECOVERY_BATCH),
+        ).fetchall()
+        for row in rows:
+            request_id = row["request_id"]
+            if conn.execute(
+                "SELECT 1 FROM Logs WHERE request_id = ? LIMIT 1", (request_id,)
+            ).fetchone():
+                conn.execute("DELETE FROM ActiveRequests WHERE request_id = ?", (request_id,))
+            else:
+                reason = (
+                    "Legacy running marker had no live owner; actual request outcome is unknown."
+                    if row["lease_expires_at"] is None
+                    else "Tracking lease expired (owner stopped reporting); actual request outcome is unknown."
+                )
+                conn.execute(
+                    "UPDATE ActiveRequests SET recovered_at = ?, recovery_reason = ? "
+                    "WHERE request_id = ? AND recovered_at IS NULL",
+                    (now.isoformat(), reason, request_id),
+                )
+        return len(rows)
+
+
+async def _recovery_loop() -> None:
+    while True:
+        try:
+            recover_active_requests()
+        except Exception:
+            logger.warning("Could not reconcile active-request tracking")
+        await asyncio.sleep(HEARTBEAT_SECONDS)
+
+
+@app.on_event("startup")
+async def start_tracking_recovery() -> None:
+    # Run a bounded reconciliation even when no admin is viewing the logs.
+    try:
+        recover_active_requests()
+    except Exception:
+        logger.warning("Could not initialize active-request recovery")
+    app.state.active_request_recovery_task = asyncio.create_task(_recovery_loop())
+
+
+@app.on_event("shutdown")
+async def stop_tracking_recovery() -> None:
+    task = getattr(app.state, "active_request_recovery_task", None)
+    if task is not None:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        app.state.active_request_recovery_task = None
 
 
 def list_active_requests() -> list[dict[str, Any]]:
-    """Return a fresh snapshot of all currently running requests."""
-    init_active_requests_schema()
+    """Return a fresh snapshot of live, not orphaned, request markers."""
+    recover_active_requests()
     with _impl.get_db_connection() as conn:
         rows = [
             dict(row)
@@ -136,8 +278,13 @@ def list_active_requests() -> list[dict[str, Any]]:
                 SELECT request_id, api_key_name, api_key_hash, requested_model,
                        provider_name, provider_model, started_at, prompt, created_at
                 FROM ActiveRequests
+                WHERE recovered_at IS NULL AND (
+                    lease_expires_at > ?
+                    OR (lease_expires_at IS NULL AND started_at > ?)
+                )
                 ORDER BY started_at DESC
-                """
+                """,
+                (time.time(), _legacy_cutoff(datetime.utcnow())),
             ).fetchall()
         ]
 
@@ -177,6 +324,33 @@ def list_active_requests() -> list[dict[str, Any]]:
     return rows
 
 
+def list_recovered_requests() -> list[dict[str, Any]]:
+    """Return recent terminal tracking records without altering Logs analytics."""
+    with _impl.get_db_connection() as conn:
+        rows = [dict(row) for row in conn.execute(
+            """
+            SELECT request_id, api_key_name, api_key_hash, requested_model,
+                   provider_name, provider_model, started_at, prompt, created_at,
+                   recovered_at, recovery_reason
+            FROM ActiveRequests
+            WHERE recovered_at IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM Logs WHERE Logs.request_id=ActiveRequests.request_id)
+            ORDER BY recovered_at DESC, started_at DESC LIMIT 200
+            """
+        ).fetchall()]
+    for row in rows:
+        row.update(
+            id=row["request_id"], group_name=row["requested_model"],
+            status="tracking_interrupted", running=False, status_code=None,
+            first_response_at=None, ended_at=None, first_response_ms=None,
+            total_ms=None, duration="-", first_response="-", output="",
+            type="LLM", error=row["recovery_reason"],
+            api_key_display=row.get("api_key_name") or "-",
+        )
+        row["modal_payload"] = dict(row)
+    return rows
+
+
 def list_logs_after_id(after_id: int = 0, limit: int = 100) -> dict[str, Any]:
     """Return newly completed logs and a snapshot of running requests."""
     safe_after_id = max(int(after_id), 0)
@@ -184,6 +358,7 @@ def list_logs_after_id(after_id: int = 0, limit: int = 100) -> dict[str, Any]:
 
     # list_logs returns newest-first. Reverse the filtered rows so the browser
     # can prepend them without losing the database order.
+    running = list_active_requests()
     recent_logs = _impl.list_logs(limit=200)
     new_logs = [
         log
@@ -195,7 +370,8 @@ def list_logs_after_id(after_id: int = 0, limit: int = 100) -> dict[str, Any]:
     )
     return {
         "logs": new_logs,
-        "running": list_active_requests(),
+        "running": running,
+        "recovered": list_recovered_requests(),
         "latest_id": latest_id,
     }
 
@@ -270,13 +446,14 @@ _LIVE_LOGS_SCRIPT = r"""
   function statusMarkup(log) {
     const ok = Number(log.status_code) >= 200 && Number(log.status_code) < 300;
     if (log.running) return ['Running', 'wait'];
+    if (log.status === 'tracking_interrupted') return ['Interrupted', 'wait'];
     if (log.stream_outcome === 'cancelled') return ['Cancelled', 'wait'];
     if (log.stream_outcome === 'interrupted') return ['Interrupted', 'wait'];
     return ok ? ['Success', 'ok'] : ['Failed', 'error'];
   }
 
   function payloadId(log) {
-    return String(log.request_id || log.id);
+    return String(log.running || log.status === 'tracking_interrupted' ? log.request_id || log.id : log.id);
   }
 
   function createRow(log) {
@@ -285,6 +462,9 @@ _LIVE_LOGS_SCRIPT = r"""
     if (log.running) {
       row.dataset.runningId = key;
       row.className = 'group cursor-pointer bg-amber-50/40 transition hover:bg-amber-50 focus-within:bg-amber-50';
+    } else if (log.status === 'tracking_interrupted') {
+      row.dataset.recoveredId = key;
+      row.className = 'group cursor-pointer transition hover:bg-amber-50 focus-within:bg-amber-50';
     } else {
       row.dataset.logId = String(log.id);
       row.className = 'group cursor-pointer transition hover:bg-sky-50/70 focus-within:bg-sky-50';
@@ -329,17 +509,18 @@ _LIVE_LOGS_SCRIPT = r"""
   function updateCount() {
     const completed = tableBody.querySelectorAll('tr[data-log-id]').length;
     const running = tableBody.querySelectorAll('tr[data-running-id]').length;
+    const recovered = tableBody.querySelectorAll('tr[data-recovered-id]').length;
     const badge = document.getElementById('recentLogCount');
     if (badge) {
-      badge.textContent = running
-        ? `${completed} recent calls · ${running} running`
-        : `${completed} recent calls`;
+      badge.textContent = `${completed} recent calls`
+        + (running ? ` · ${running} running` : '')
+        + (recovered ? ` · ${recovered} interrupted tracking` : '');
     }
   }
 
   function addLog(log) {
     if (!log || !log.id || document.querySelector(`tr[data-log-id="${Number(log.id)}"]`)) return;
-    tableBody.querySelector('tr:not([data-log-id]):not([data-running-id])')?.remove();
+    tableBody.querySelector('tr:not([data-log-id]):not([data-running-id]):not([data-recovered-id])')?.remove();
     tableBody.prepend(createRow(log));
     storePayload(log);
 
@@ -348,6 +529,25 @@ _LIVE_LOGS_SCRIPT = r"""
       document.getElementById(`log-json-log-${oldRow.dataset.logId}`)?.remove();
       document.getElementById(`log-json-${oldRow.dataset.logId}`)?.remove();
       oldRow.remove();
+    }
+  }
+
+  function syncRecovered(logs) {
+    const keys = new Set((logs || []).map(payloadId));
+    for (const row of Array.from(tableBody.querySelectorAll('tr[data-recovered-id]'))) {
+      if (!keys.has(row.dataset.recoveredId)) {
+        document.getElementById(`log-json-${row.dataset.recoveredId}`)?.remove();
+        row.remove();
+      }
+    }
+    for (const log of (logs || [])) {
+      const key = payloadId(log);
+      const current = Array.from(tableBody.querySelectorAll('tr[data-recovered-id]'))
+        .find(row => row.dataset.recoveredId === key);
+      if (current) continue;
+      tableBody.querySelector('tr:not([data-log-id]):not([data-running-id]):not([data-recovered-id])')?.remove();
+      tableBody.append(createRow(log));
+      storePayload(log);
     }
   }
 
@@ -367,6 +567,7 @@ _LIVE_LOGS_SCRIPT = r"""
         .find((row) => row.dataset.runningId === key);
       const wasFocused = current === document.activeElement;
       current?.remove();
+      tableBody.querySelector('tr:not([data-log-id]):not([data-running-id]):not([data-recovered-id])')?.remove();
       const row = createRow(log);
       tableBody.prepend(row);
       if (wasFocused) row.focus({preventScroll: true});
@@ -395,6 +596,8 @@ _LIVE_LOGS_SCRIPT = r"""
       latestId = Math.max(latestId, Number(data.latest_id || 0));
       const running = data.running || [];
       syncRunning(running);
+      syncRecovered(data.recovered || []);
+      updateCount();
       failures = 0;
       setStatus('live', running.length ? `Live · ${running.length} running` : 'Live');
     } catch (error) {
@@ -417,55 +620,95 @@ _LIVE_LOGS_SCRIPT = r"""
 """
 
 
-@app.middleware("http")
-async def track_running_requests(request: Request, call_next: Any) -> Response:
-    """Track chat requests until their response body has been fully consumed."""
-    should_track = (
-        request.method.upper() == "POST"
-        and request.url.path == "/v1/chat/completions"
-    )
-    active_id: Optional[str] = None
+class ActiveRequestMiddleware:
+    """Track the whole ASGI call, including an unstarted or cancelled response.
 
-    if should_track:
+    The old BaseHTTPMiddleware iterator wrapper could miss cancellation before
+    an iterator began. ASGI finally covers dispatch, streaming and disconnect.
+    """
+
+    def __init__(self, app: Any):
+        self.app = app
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        if not (
+            scope["type"] == "http" and scope["method"].upper() == "POST"
+            and scope["path"] == "/v1/chat/completions"
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        request = Request(scope, receive)
+        body = await request.body()
+        replayed = False
+        response_completed = False
+        active_id: Optional[str] = None
+        heartbeat = None
+
+        async def replay_receive():
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return await receive()
+
         try:
-            body = await request.body()
             payload = json.loads(body) if body else {}
             if isinstance(payload, dict) and payload.get("background") is not True:
                 active_id = start_active_request(
-                    payload,
-                    request.headers.get("Authorization", ""),
+                    payload, request.headers.get("Authorization", ""),
                 )
+                # Correlate new tracking markers with actual terminal Logs rows.
+                request.state.active_tracking_id = active_id
+                heartbeat = asyncio.create_task(_heartbeat(active_id))
         except Exception:
-            # Logging must never be able to break the proxy request.
-            active_id = None
+            logger.warning("Could not start active-request tracking")
 
-    try:
-        response = await call_next(request)
-    except Exception:
-        finish_active_request(active_id)
-        raise
+        async def tracked_send(message):
+            nonlocal response_completed
+            if (
+                message["type"] == "http.response.start"
+                and request.headers.get("x-simpleai-diagnostics") == "reasoning"
+            ):
+                headers = MutableHeaders(scope=message)
+                request_id = getattr(request.state, "reasoning_request_id", None)
+                if request_id:
+                    headers["X-Request-ID"] = request_id
+                sent = getattr(request.state, "reasoning_sent_effort", None)
+                if message["status"] == 200 and sent:
+                    headers["X-SimpleAI-Reasoning-Effort"] = sent
+            await send(message)
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                response_completed = True
 
-    if should_track and request.headers.get("x-simpleai-diagnostics") == "reasoning":
-        request_id = getattr(request.state, "reasoning_request_id", None)
-        if request_id:
-            response.headers["X-Request-ID"] = request_id
-        sent = getattr(request.state, "reasoning_sent_effort", None)
-        if response.status_code == 200 and sent:
-            response.headers["X-SimpleAI-Reasoning-Effort"] = sent
+        interrupted = None
+        try:
+            await self.app(scope, replay_receive, tracked_send)
+        except asyncio.CancelledError:
+            interrupted = "Request task cancelled before a terminal result was confirmed."
+            raise
+        except BaseException:
+            interrupted = "Request handling ended with an exception; terminal result unconfirmed."
+            raise
+        finally:
+            if heartbeat is not None:
+                heartbeat.cancel()
+            if response_completed:
+                # A background cleanup exception after the last body byte does
+                # not invalidate a response that has already been delivered.
+                interrupted = None
+            elif interrupted is None:
+                interrupted = "Response ended before delivery completed; terminal result unconfirmed."
+            if active_id:
+                try:
+                    finish_active_request(active_id, interrupted)
+                except Exception:
+                    # No masking of a valid response or the original exception;
+                    # the lease will expire if this cleanup cannot be recorded.
+                    logger.warning("Could not finalize active-request tracking")
 
-    original_iterator = getattr(response, "body_iterator", None)
-    if active_id and original_iterator is not None:
-        async def tracked_body() -> Any:
-            try:
-                async for chunk in original_iterator:
-                    yield chunk
-            finally:
-                finish_active_request(active_id)
 
-        response.body_iterator = tracked_body()
-    else:
-        finish_active_request(active_id)
-    return response
+app.add_middleware(ActiveRequestMiddleware)
 
 
 @app.middleware("http")

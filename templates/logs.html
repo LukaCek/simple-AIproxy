@@ -217,9 +217,10 @@
     const status = document.getElementById('modalStatus');
     const pending = Boolean(log.running);
     const streamIssue = ['interrupted', 'cancelled'].includes(log.stream_outcome);
-    status.textContent = pending ? 'Running' : streamIssue
+    const trackingInterrupted = log.status === 'tracking_interrupted';
+    status.textContent = pending ? 'Running' : trackingInterrupted ? 'Tracking interrupted · outcome unknown' : streamIssue
       ? 'Stream ' + log.stream_outcome : `${ok ? 'Success' : 'Failed'} ${log.status_code || ''}`.trim();
-    status.className = 'log-state ' + (pending || streamIssue ? 'log-state-wait' : ok ? 'log-state-ok' : 'log-state-error');
+    status.className = 'log-state ' + (pending || streamIssue || trackingInterrupted ? 'log-state-wait' : ok ? 'log-state-ok' : 'log-state-error');
 
     const fields = [
       ['Request ID', log.request_id || ('log-' + id)],
@@ -239,6 +240,7 @@
       ['TTFT', log.first_response],
       ['Duration', log.duration],
     ];
+    if (trackingInterrupted) fields.push(['Tracking stopped', shortTime(log.recovered_at)]);
     if (log.retry_after_seconds != null) {
       const limits = {five_hour: '5 hours', weekly: 'Weekly', other: 'Other window', unknown: 'Unknown'};
       const stages = {before_dispatch: 'Blocked before dispatch', after_attempts: 'After upstream attempts'};

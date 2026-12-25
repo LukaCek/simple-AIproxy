@@ -373,7 +373,7 @@ async def chat_completions(
     api_key_value = api_key_record["key"]
     api_key_name = api_key_record["name"] if "name" in api_key_record.keys() else None
     prompt_text = _impl.extract_prompt(payload)
-    request_id = uuid.uuid4().hex
+    request_id = getattr(getattr(request, "state", None), "active_tracking_id", None) or uuid.uuid4().hex
     import adaptive_router
     adaptive_router.observe(requested_model, endpoints, payload, request_id, preference=preference)
     import reasoning_policy as reasoning

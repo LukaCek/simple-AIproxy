@@ -30,6 +30,7 @@ done
 echo "[$(date +'%Y-%m-%d %H:%M:%S')] Verifying Free provider API keys UI..."
 docker compose exec -T llm-proxy python - <<'PY'
 import base64
+import json
 import os
 import sys
 import urllib.request
@@ -53,6 +54,34 @@ if marker not in body:
     print(f"/admin/config is reachable but missing expected UI marker: {marker}", file=sys.stderr)
     sys.exit(1)
 print("Verified /admin/config contains Free provider API keys UI.")
+
+# Verify the actual authenticated live-log feed, without printing private
+# prompts, API-key labels, request IDs, or response bodies into deployment logs.
+request = urllib.request.Request(
+    "http://127.0.0.1:8000/admin/logs/live?after_id=2147483647&limit=1",
+    headers={"Authorization": f"Basic {token}"},
+)
+try:
+    with urllib.request.urlopen(request, timeout=10) as response:
+        payload = json.load(response)
+    running = payload["running"]
+    recovered = payload["recovered"]
+    if not isinstance(running, list) or not isinstance(recovered, list):
+        raise ValueError("Invalid live tracking snapshots")
+    if any(row.get("running") is not True or row.get("status") != "running" for row in running):
+        raise ValueError("Invalid active tracking status")
+    if any(
+        row.get("running") is not False
+        or row.get("status") != "tracking_interrupted"
+        or row.get("status_code") is not None
+        or row.get("ended_at") is not None
+        for row in recovered
+    ):
+        raise ValueError("Invalid recovered tracking status")
+except Exception as exc:
+    print(f"Live request tracking verification failed ({type(exc).__name__})", file=sys.stderr)
+    sys.exit(1)
+print(f"Verified live log tracking: {len(running)} running, {len(recovered)} recent recovered markers.")
 PY
 
 echo "[$(date +'%Y-%m-%d %H:%M:%S')] Verifying live proxy image..."

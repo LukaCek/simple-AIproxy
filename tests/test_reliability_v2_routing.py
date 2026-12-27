@@ -147,3 +147,26 @@ def test_transcription_replay_policy(tmp_path,monkeypatch,mode,expected,attempts
         if mode=="all_rate": assert 58<=int(res.headers["Retry-After"])<=60
     else:
         assert res.status_code==200 and res.json()["text"]=="ciao"
+
+
+def test_legacy_admin_group_does_not_repeat_uncertain_request(tmp_path,monkeypatch):
+    import asyncio
+    import main_impl as core
+    monkeypatch.setattr(core,"DB_PATH",tmp_path/"app.db")
+    core.init_database()
+    config={"providers":[{"name":n,"url":f"http://{n}.local/v1","models":["m"]} for n in ("first","second")],
+            "groups":{"test":{"strategy":"fallback","members":[{"provider":n,"model":"m"} for n in ("first","second")]}}}
+    monkeypatch.setattr(core,"config_data",config)
+    hosts=[]
+    class Interrupted:
+        def stream(self,method,url,**kwargs):
+            hosts.append(httpx.URL(url).host)
+            raise httpx.ReadTimeout("private")
+    monkeypatch.setattr(core,"http_client",Interrupted())
+    async def run():
+        for routine in (core.test_group_prompt, lambda n,p: core.test_group_model(n,n,p)):
+            result=await routine("test","hello")
+            assert result["status_code"]==502 and not result["success"]
+            assert "not retried" in result["response"]
+    asyncio.run(run())
+    assert hosts==["first.local","first.local"]

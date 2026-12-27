@@ -1379,7 +1379,7 @@ def delete_group(group_name: str) -> None:
 async def test_group_prompt(group_name: str, prompt: str, reasoning_effort: str = "") -> Dict[str, Any]:
     from routing_preferences import for_request
     import sys
-    if reasoning_effort or group_name == "codex" or reasoning.read(sys.modules[__name__], group_name) or for_request(sys.modules[__name__], group_name) is not None:
+    if reasoning_effort or group_name in {"codex", "hermes-main"} or reasoning.read(sys.modules[__name__], group_name) or for_request(sys.modules[__name__], group_name) is not None:
         return await test_group_model(group_name, group_name, prompt, reasoning_effort=reasoning_effort)
     endpoints = resolve_group(group_name)
     payload = {"model": None, "messages": [{"role": "user", "content": prompt}]}
@@ -1406,7 +1406,10 @@ async def test_group_prompt(group_name: str, prompt: str, reasoning_effort: str 
                         "status_code": response.status_code,
                         "response": output,
                     }
-                if response.status_code == 429 or 500 <= response.status_code < 600:
+                if error_policy.ambiguous_status(response.status_code, text):
+                    return {"success": False, "provider": endpoint.get("name", "unknown"),
+                            "status_code": 502, "response": str(error_policy.Diagnostic("execution_uncertain", upstream_status=response.status_code))}
+                if response.status_code in {429,503}:
                     last_error = f"{endpoint.get('name', 'unknown')} returned {response.status_code}"
                     continue
                 return {
@@ -1415,12 +1418,15 @@ async def test_group_prompt(group_name: str, prompt: str, reasoning_effort: str 
                     "status_code": response.status_code,
                     "response": text,
                 }
-        except (httpx.ReadTimeout, httpx.ConnectTimeout, httpx.NetworkError) as exc:
-            last_error = f"{endpoint.get('name', 'unknown')} failed: {exc}"
-            continue
-        except Exception as exc:
-            last_error = f"{endpoint.get('name', 'unknown')} unexpected error: {exc}"
-            continue
+        except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            last_error = error_policy.transport(exc)
+            if error_policy.safe_connect(exc):
+                continue
+            return {"success": False, "provider": endpoint.get("name", "unknown"),
+                    "status_code": 502, "response": str(last_error)}
+        except Exception:
+            return {"success": False, "provider": endpoint.get("name", "unknown"),
+                    "status_code": 502, "response": str(error_policy.Diagnostic("execution_uncertain"))}
     return {
         "success": False,
         "provider": endpoints[-1].get("name", "unknown") if endpoints else "unknown",
@@ -2093,7 +2099,7 @@ async def test_group_model(group_name: str, model_name: str, prompt: str, image_
                **playground_reasoning_fields(reasoning_effort)}
     from routing_preferences import for_request
     import sys
-    if reasoning_effort or group_name == "codex" or reasoning.read(sys.modules[__name__], group_name) or for_request(sys.modules[__name__], group_name) is not None:
+    if reasoning_effort or group_name in {"codex", "hermes-main"} or reasoning.read(sys.modules[__name__], group_name) or for_request(sys.modules[__name__], group_name) is not None:
         return await _test_routed_group(group_name, payload)
     prompt_text = truncate_text(prompt + ("\n[image attached]" if image_data_url else ""))
     started_monotonic = time.monotonic()
@@ -2151,9 +2157,14 @@ async def test_group_model(group_name: str, model_name: str, prompt: str, image_
                         output = text
                     finish_log(response.status_code, output=assistant_text or output)
                     return {"success": True, "provider": provider_name, "target_type": "group", "status_code": response.status_code, "response": output, "assistant_text": assistant_text}
+                if error_policy.ambiguous_status(response.status_code, text):
+                    diagnostic = error_policy.Diagnostic("execution_uncertain", upstream_status=response.status_code)
+                    finish_log(502, error=diagnostic)
+                    return {"success": False, "provider": provider_name, "target_type": "group",
+                            "status_code": 502, "response": str(diagnostic), "assistant_text": str(diagnostic)}
                 error_text = provider_html_error(api_mode, text) if looks_like_html_response(text, content_type) else text
                 finish_log(response.status_code, error=error_text)
-                if response.status_code == 429 or 500 <= response.status_code < 600:
+                if response.status_code in {429,503}:
                     last_error = f"{provider_name} returned {response.status_code}: {error_text}"
                     continue
                 return {"success": False, "provider": provider_name, "target_type": "group", "status_code": response.status_code, "response": error_text, "assistant_text": error_text}
@@ -2176,20 +2187,29 @@ async def test_group_model(group_name: str, model_name: str, prompt: str, image_
                     assistant_text = extract_chat_message_text(text)
                     finish_log(response.status_code, output=assistant_text or output)
                     return {"success": True, "provider": provider_name, "target_type": "group", "status_code": response.status_code, "response": output, "assistant_text": assistant_text}
+                if error_policy.ambiguous_status(response.status_code, text):
+                    diagnostic = error_policy.Diagnostic("execution_uncertain", upstream_status=response.status_code)
+                    finish_log(502, error=diagnostic)
+                    return {"success": False, "provider": provider_name, "target_type": "group",
+                            "status_code": 502, "response": str(diagnostic), "assistant_text": str(diagnostic)}
                 error_text = provider_html_error(api_mode, text) if looks_like_html_response(text, content_type) else text
                 finish_log(response.status_code, error=error_text)
-                if response.status_code == 429 or 500 <= response.status_code < 600:
+                if response.status_code in {429,503}:
                     last_error = f"{provider_name} returned {response.status_code}: {error_text}"
                     continue
                 return {"success": False, "provider": provider_name, "target_type": "group", "status_code": response.status_code, "response": error_text, "assistant_text": error_text}
-        except (httpx.ReadTimeout, httpx.ConnectTimeout, httpx.NetworkError) as exc:
-            last_error = f"{provider_name} failed: {format_provider_exception(exc)}"
+        except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            last_error = error_policy.transport(exc)
             finish_log(502, error=last_error)
-            continue
-        except Exception as exc:
-            last_error = f"{provider_name} unexpected error: {exc}"
-            finish_log(500, error=last_error)
-            continue
+            if error_policy.safe_connect(exc):
+                continue
+            return {"success": False, "provider": provider_name, "target_type": "group",
+                    "status_code": 502, "response": str(last_error), "assistant_text": str(last_error)}
+        except Exception:
+            last_error = error_policy.Diagnostic("execution_uncertain")
+            finish_log(502, error=last_error)
+            return {"success": False, "provider": provider_name, "target_type": "group",
+                    "status_code": 502, "response": str(last_error), "assistant_text": str(last_error)}
     return {"success": False, "provider": f"group:{group_name}", "target_type": "group", "status_code": 502, "response": last_error or "All group endpoints failed", "assistant_text": last_error or "All group endpoints failed"}
 
 

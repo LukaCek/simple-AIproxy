@@ -454,7 +454,8 @@ def test_provider_timeout_logs_exception_class(tmp_path, monkeypatch):
     with sqlite3.connect(tmp_path / "app.db") as conn:
         row = conn.execute("SELECT error, status_code FROM Logs ORDER BY id DESC LIMIT 1").fetchone()
     assert row[1] == 502
-    assert row[0] == "ollamaVOBLAK failed: ReadTimeout"
+    from error_policy import stored
+    assert stored(row[0]).code == "execution_uncertain"
 
 
 def test_extract_response_text_from_responses_sse_prefers_delta_once():
@@ -1264,9 +1265,10 @@ def test_timeout_cooldown_skips_provider_on_next_request(tmp_path, monkeypatch):
             json={"model": "g", "messages": [{"role": "user", "content": "two"}]},
         )
 
-    assert first.status_code == 200
+    assert first.status_code == 502
+    assert first.json()["error"]["code"] == "execution_uncertain"
     assert second.status_code == 200
-    assert fake.hosts == ["slow.local", "fallback.local", "fallback.local"]
+    assert fake.hosts == ["slow.local", "fallback.local"]
     assert main.provider_cooldown_remaining({"name": "slow", "model": "m1"}) > 0
 
 

@@ -146,6 +146,7 @@ def lease_next_job(db_path: Path, worker_id: str, worker_types: Optional[List[st
     placeholders = ",".join("?" for _ in worker_types)
     with _connect(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
+        _expire_leases(conn, now)
         row = conn.execute(
             f"""
             SELECT * FROM BackgroundJobs
@@ -153,12 +154,11 @@ def lease_next_job(db_path: Path, worker_id: str, worker_types: Optional[List[st
               AND (
                 status = 'queued'
                 OR (status = 'retry_wait' AND (lease_expires_at IS NULL OR lease_expires_at <= ?))
-                OR (status IN ('leased', 'running') AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
               )
             ORDER BY created_at ASC
             LIMIT 1
             """,
-            [*worker_types, now, now],
+            [*worker_types, now],
         ).fetchone()
         if not row:
             conn.commit()
@@ -188,19 +188,19 @@ def complete_job(db_path: Path, job_id: str, worker_id: str, output: Any) -> Opt
     now = utcnow()
     final_output = output if isinstance(output, str) else json.dumps(output)
     with _connect(db_path) as conn:
-        conn.execute("UPDATE BackgroundJobs SET status = 'succeeded', final_output = ?, finished_at = ?, lease_expires_at = NULL WHERE id = ? AND worker_id = ?", (final_output, now, job_id, worker_id))
+        conn.execute("UPDATE BackgroundJobs SET status = 'succeeded', final_output = ?, finished_at = ?, lease_expires_at = NULL WHERE id = ? AND worker_id = ? AND status IN ('leased','running')", (final_output, now, job_id, worker_id))
         conn.commit()
     return get_job(db_path, job_id)
 
 
-def fail_or_retry_job(db_path: Path, job_id: str, worker_id: str, error: str, retry_delay_seconds: int = 60) -> Optional[Dict[str, Any]]:
+def fail_or_retry_job(db_path: Path, job_id: str, worker_id: str, error: str, retry_delay_seconds: int = 60, *, replay_safe: bool = True) -> Optional[Dict[str, Any]]:
     now = utcnow()
     retry_at = (datetime.utcnow() + timedelta(seconds=max(0, int(retry_delay_seconds)))).isoformat()
     with _connect(db_path) as conn:
-        row = conn.execute("SELECT attempt_count, max_attempts FROM BackgroundJobs WHERE id = ? AND worker_id = ?", (job_id, worker_id)).fetchone()
+        row = conn.execute("SELECT attempt_count, max_attempts FROM BackgroundJobs WHERE id = ? AND worker_id = ? AND status IN ('leased','running')", (job_id, worker_id)).fetchone()
         if not row:
             return get_job(db_path, job_id)
-        if int(row["attempt_count"]) < int(row["max_attempts"]):
+        if replay_safe and int(row["attempt_count"]) < int(row["max_attempts"]):
             conn.execute("UPDATE BackgroundJobs SET status = 'retry_wait', last_error = ?, lease_expires_at = ? WHERE id = ? AND worker_id = ?", (error, retry_at, job_id, worker_id))
         else:
             conn.execute("UPDATE BackgroundJobs SET status = 'failed', last_error = ?, finished_at = ?, lease_expires_at = NULL WHERE id = ? AND worker_id = ?", (error, now, job_id, worker_id))
@@ -208,9 +208,16 @@ def fail_or_retry_job(db_path: Path, job_id: str, worker_id: str, error: str, re
     return get_job(db_path, job_id)
 
 
+def _expire_leases(conn, now):
+    return conn.execute(
+        "UPDATE BackgroundJobs SET status = 'failed', last_error = 'Execution uncertain: expired lease; not retried', "
+        "finished_at = ?, lease_expires_at = NULL WHERE status IN ('leased', 'running') "
+        "AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?", (now, now))
+
+
 def cleanup_expired_leases(db_path: Path) -> int:
     now = utcnow()
     with _connect(db_path) as conn:
-        cursor = conn.execute("UPDATE BackgroundJobs SET status = 'queued', worker_id = NULL, lease_expires_at = NULL WHERE status IN ('leased', 'running') AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?", (now,))
+        cursor = _expire_leases(conn, now)
         conn.commit()
         return int(cursor.rowcount or 0)

@@ -16,6 +16,8 @@ from typing import Any, Optional
 from urllib.parse import urlencode, urlparse, urlunparse
 
 import httpx
+import error_policy
+import uuid
 from fastapi import Depends, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import RedirectResponse, Response
 
@@ -241,6 +243,7 @@ def _safe_insert_log(
     filename: str,
     output: Optional[str] = None,
     error: Optional[str] = None,
+    request_id: Optional[str] = None,
 ) -> None:
     try:
         ended_at = datetime.utcnow().isoformat()
@@ -265,6 +268,7 @@ def _safe_insert_log(
             f"[audio transcription] {filename}",
             output,
             error,
+            request_id=request_id,
         )
     except Exception:
         # Logging must never break transcription.
@@ -296,8 +300,17 @@ async def audio_transcriptions(
 
     endpoints = resolve_audio_endpoints(requested_model)
     last_error = ""
+    request_id = uuid.uuid4().hex
     started_at = datetime.utcnow().isoformat()
     started_monotonic = time.monotonic()
+
+    def fail(diagnostic, code=502):
+        _safe_insert_log(api_key_record, requested_model, provider_name, provider_model,
+                         code, started_at, started_monotonic, file.filename or "audio.webm",
+                         error=diagnostic, request_id=request_id)
+        return _impl.JSONResponse({"detail": str(diagnostic), "error": {
+            "message": str(diagnostic), **diagnostic.metadata()}}, status_code=code,
+            headers={"X-Request-ID": request_id})
 
     for endpoint in endpoints:
         provider_name = str(endpoint.get("name") or "unknown")
@@ -336,6 +349,7 @@ async def audio_transcriptions(
             text = body.decode("utf-8", errors="replace")
 
             if 200 <= response.status_code < 300:
+                error_policy.transcription(body, response_format)
                 _safe_insert_log(
                     api_key_record,
                     requested_model,
@@ -345,11 +359,13 @@ async def audio_transcriptions(
                     started_at,
                     started_monotonic,
                     file.filename or "audio.webm",
-                    output=text[:12000],
+                    output=text[:12000], request_id=request_id,
                 )
                 return Response(content=body, status_code=response.status_code, media_type=content_type)
 
-            last_error = f"{provider_name} returned {response.status_code}: {text}"
+            if error_policy.ambiguous_status(response.status_code, text):
+                return fail(error_policy.Diagnostic("execution_uncertain", upstream_status=response.status_code))
+            last_error = error_policy.status_diagnostic(response.status_code, text) or error_policy.Diagnostic("provider_unavailable")
             if response.status_code not in FALLBACK_STATUSES:
                 _safe_insert_log(
                     api_key_record,
@@ -360,15 +376,19 @@ async def audio_transcriptions(
                     started_at,
                     started_monotonic,
                     file.filename or "audio.webm",
-                    error=text[:12000],
+                    error=last_error, request_id=request_id,
                 )
                 return Response(content=body, status_code=response.status_code, media_type=content_type)
+        except error_policy.InvalidProviderResponse:
+            return fail(error_policy.Diagnostic("invalid_provider_response"))
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
-            last_error = f"{provider_name} failed: {exc}"
+            last_error = error_policy.transport(exc)
+            if last_error.code == "execution_uncertain":
+                return fail(last_error)
         except HTTPException:
             raise
-        except Exception as exc:  # noqa: BLE001 - provider isolation/fallback
-            last_error = f"{provider_name} unexpected error: {exc}"
+        except Exception:
+            return fail(error_policy.Diagnostic("execution_uncertain"))
 
     last_endpoint = endpoints[-1]
     _safe_insert_log(
@@ -380,6 +400,6 @@ async def audio_transcriptions(
         started_at,
         started_monotonic,
         file.filename or "audio.webm",
-        error=last_error,
+        error=last_error, request_id=request_id,
     )
     raise HTTPException(status_code=502, detail=last_error or "All transcription providers failed")

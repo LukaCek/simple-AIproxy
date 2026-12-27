@@ -191,18 +191,22 @@ def apply(endpoints, preference):
 
 class QueueBudget:
     """One bounded admission wait budget across worker pools in a request."""
-    def __init__(self, preference, global_wait):
+    def __init__(self, preference, global_wait, requested_model=None):
         self.preference = preference
-        self.limit = (global_wait if preference is not None and preference.queue_wait is None
-                      else preference.queue_wait if preference is not None else None)
+        # The approved Hermes local route gets a single ten-minute admission
+        # budget, without mutating its group or relaxing any explicit restriction.
+        default_limit = MAX_WAIT if requested_model == "hermes-main" else global_wait
+        self.legacy = preference is None and requested_model is None
+        self.limit = (preference.queue_wait if preference is not None and preference.queue_wait is not None
+                      else default_limit)
         self.deadline = None
 
     def options(self):
-        if self.preference is None:
+        if self.legacy:
             return {}
         now = time.monotonic()
         if self.deadline is None:
             self.deadline = now + self.limit
         remaining = min(float(self.limit), max(0.0, self.deadline - now))
         return {"queue_timeout": remaining,
-                "allow_prefetch": self.preference.prefetch and remaining > 0}
+                "allow_prefetch": (self.preference is None or self.preference.prefetch) and remaining > 0}

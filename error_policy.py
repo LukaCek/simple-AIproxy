@@ -23,7 +23,7 @@ MESSAGES = {
     "quota_exhausted": "Provider quota exhausted",
     "provider_auth_failed": "Provider authentication or authorization failed",
     "model_unavailable": "Provider model is unavailable",
-    "unsupported_feature": "Requested feature is not supported",
+    "unsupported_feature": "No eligible provider supports reasoning effort or requested feature",
     "privacy_restricted": "Worker is not trusted for private requests",
     "network_error": "Connection could not be established",
     "execution_uncertain": "Execution may have started; not retried",
@@ -40,7 +40,7 @@ AMBIGUOUS_HTTP = frozenset({408, 500, 502, 503, 504})
 SAFE_CONNECT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 MODEL_CODES = frozenset({"model_not_found","model_not_available","model_not_supported","unknown_model"})
 CONTEXT_CODES = frozenset({"context_length_exceeded","context_window_exceeded","max_tokens_exceeded"})
-QUOTA_CODES = frozenset({"insufficient_quota","quota_exhausted","quota_exceeded"})
+QUOTA_CODES = frozenset({"insufficient_quota","quota_exhausted","quota_exceeded","usage_limit_reached"})
 
 class Diagnostic(str):
     """Readable public message plus fixed code and optional safe numeric metadata."""

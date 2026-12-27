@@ -592,9 +592,14 @@ async def _playground(core, app, args) -> dict:
         except ValueError:
             body={}
         if response.status_code != 200:
+            import error_policy
+            info = body.get("error") if isinstance(body,dict) else None
+            code = info.get("code") if isinstance(info,dict) else None
+            diagnostic = error_policy.Diagnostic(code, **{k:v for k,v in info.items() if k != "code"}) if isinstance(code,str) and code in error_policy.MESSAGES else None
             return {"status_code":response.status_code,"model":model,
                     "elapsed_ms":int((time.monotonic()-start)*1000),
-                    "error_category":_code(body.get("detail") if isinstance(body,dict) else "")}
+                    "error_category":diagnostic.code if diagnostic else _code(body.get("detail") if isinstance(body,dict) else ""),
+                    **({"error_diagnostic":diagnostic.metadata()} if diagnostic else {})}
         choices = body.get("choices",[]) if isinstance(body,dict) else []
         text = ""
         if choices and isinstance(choices[0],dict):

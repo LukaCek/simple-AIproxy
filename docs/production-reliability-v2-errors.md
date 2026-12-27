@@ -23,6 +23,7 @@ metadata for new rows; old rows retain the legacy classification.
   retried; a Responses stream no longer fabricates a successful end on EOF.
 - Speech-to-text follows the conservative replay rules; speech synthesis remains
   single-attempt, with typed error logging and its existing audio validation.
+- Background requests with uncertain execution or expired leases fail closed instead of being replayed. Explicitly safe transient errors retain the retry budget.
 - Provider health and shadow routing stay observational; queue skips remain neutral.
 - The API keeps a string `detail` and adds an OpenAI-style `error` object for new
   typed terminal errors. An interrupted HTTP 200 stream cannot change its status

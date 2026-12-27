@@ -303,14 +303,16 @@ async def audio_transcriptions(
     request_id = uuid.uuid4().hex
     started_at = datetime.utcnow().isoformat()
     started_monotonic = time.monotonic()
+    rate_limits = []
+    rate_count = 0
 
-    def fail(diagnostic, code=502):
+    def fail(diagnostic, code=502, retry_after=None):
         _safe_insert_log(api_key_record, requested_model, provider_name, provider_model,
                          code, started_at, started_monotonic, file.filename or "audio.webm",
                          error=diagnostic, request_id=request_id)
         return _impl.JSONResponse({"detail": str(diagnostic), "error": {
             "message": str(diagnostic), **diagnostic.metadata()}}, status_code=code,
-            headers={"X-Request-ID": request_id})
+            headers={"X-Request-ID": request_id, **({"Retry-After": str(retry_after)} if retry_after is not None else {})})
 
     for endpoint in endpoints:
         provider_name = str(endpoint.get("name") or "unknown")
@@ -361,11 +363,16 @@ async def audio_transcriptions(
                     file.filename or "audio.webm",
                     output=text[:12000], request_id=request_id,
                 )
-                return Response(content=body, status_code=response.status_code, media_type=content_type)
+                return Response(content=body, status_code=response.status_code, media_type=content_type, headers={"X-Request-ID": request_id})
 
             if error_policy.ambiguous_status(response.status_code, text):
                 return fail(error_policy.Diagnostic("execution_uncertain", upstream_status=response.status_code))
             last_error = error_policy.status_diagnostic(response.status_code, text) or error_policy.Diagnostic("provider_unavailable")
+            if response.status_code == 429:
+                rate_count += 1
+                delay = _impl.reported_retry_after_seconds(response)
+                if delay is not None:
+                    _impl.collect_reported_retry(rate_limits, endpoint, delay)
             if response.status_code not in FALLBACK_STATUSES:
                 _safe_insert_log(
                     api_key_record,
@@ -378,7 +385,7 @@ async def audio_transcriptions(
                     file.filename or "audio.webm",
                     error=last_error, request_id=request_id,
                 )
-                return Response(content=body, status_code=response.status_code, media_type=content_type)
+                return Response(content=body, status_code=response.status_code, media_type=content_type, headers={"X-Request-ID": request_id})
         except error_policy.InvalidProviderResponse:
             return fail(error_policy.Diagnostic("invalid_provider_response"))
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
@@ -390,6 +397,11 @@ async def audio_transcriptions(
         except Exception:
             return fail(error_policy.Diagnostic("execution_uncertain"))
 
+    if rate_count == len(endpoints):
+        retry = _impl.reported_provider_retry(rate_limits)
+        return fail(last_error, 429, retry[0] if retry else None)
+    if isinstance(last_error, error_policy.Diagnostic):
+        return fail(last_error)
     last_endpoint = endpoints[-1]
     _safe_insert_log(
         api_key_record,

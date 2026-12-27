@@ -59,4 +59,8 @@ _simpleai_mcp.install(_impl)
 import usage_analytics as _usage_analytics
 _usage_analytics.install(_impl)
 
+# Outermost admission fence for host-controlled graceful releases.
+import release_drain as _release_drain
+_release_drain.install(_impl)
+
 app = _live.app

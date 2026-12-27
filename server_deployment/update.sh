@@ -1,161 +1,138 @@
-#!/bin/bash
-set -euo pipefail
-
-echo "[$(date +'%Y-%m-%d %H:%M:%S')] Starting deployment update..."
-
-# Keep the registry cache persistent across container recreation.
+#!/usr/bin/env bash
+# Exact-revision rollout with private pre-deploy snapshots and fenced rollback.
+set -Eeuo pipefail
+umask 077
+cd "$(dirname "$0")"
+log() { printf '[%s] %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$*"; }
+die() { log "ERROR: $*"; exit 1; }
+sha="${EXPECTED_COMMIT_SHA:-}"
+[[ "$sha" =~ ^[a-f0-9]{40}$ ]] || die "EXPECTED_COMMIT_SHA must be a complete Git commit"
+for tool in docker python3 flock timeout curl; do command -v "$tool" >/dev/null || die "Missing $tool"; done
+exec 9>.simpleai-release.lock
+flock -n 9 || die "Another release holds the host lock"
+candidate="ghcr.io/lukacek/simple-aiproxy:$sha"
+selected="$candidate"
+compose() { SIMPLEAI_PROXY_IMAGE="$selected" docker compose -f docker-compose.yml "$@"; }
+compose config --quiet
+previous_container="$(compose ps -q llm-proxy)"
+[[ -n "$previous_container" ]] || die "No running previous service; use the documented manual first-install procedure"
+previous_image="$(docker inspect --format '{{.Image}}' "$previous_container")"
+[[ "$previous_image" =~ ^sha256:[a-f0-9]{64}$ ]] || die "Unknown previous image"
+# Pull before the admission fence, while clients can continue using the old release.
+timeout 300 docker pull "$candidate" >/dev/null
+expected_image="$(docker image inspect "$candidate" --format '{{.Id}}')"
+[[ "$expected_image" =~ ^sha256:[a-f0-9]{64}$ ]] || die "Candidate image cannot be identified"
+rollback_image="simpleai-proxy-rollback:$(date -u +%Y%m%dT%H%M%SZ)-$$"
+docker image tag "$previous_image" "$rollback_image"
 mkdir -p cache
-
-echo "[$(date +'%Y-%m-%d %H:%M:%S')] Pulling latest Docker image..."
-docker compose pull
-
-echo "[$(date +'%Y-%m-%d %H:%M:%S')] Restarting container..."
-docker compose up -d
-
-echo "[$(date +'%Y-%m-%d %H:%M:%S')] Waiting for FastAPI health check..."
-for i in $(seq 1 30); do
-  if docker compose exec -T llm-proxy python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/', timeout=2).read()" >/dev/null 2>&1; then
-    echo "[$(date +'%Y-%m-%d %H:%M:%S')] FastAPI is healthy."
-    break
-  fi
-  if [ "$i" -eq 30 ]; then
-    echo "[$(date +'%Y-%m-%d %H:%M:%S')] FastAPI health check failed."
-    docker compose ps
-    docker compose logs --tail=200 llm-proxy
-    exit 1
-  fi
-  sleep 2
-done
-
-echo "[$(date +'%Y-%m-%d %H:%M:%S')] Verifying Free provider API keys UI..."
-docker compose exec -T llm-proxy python - <<'PY'
-import base64
-import json
-import os
-import sys
-import urllib.request
-
-username = os.environ.get("ADMIN_USERNAME", "admin")
-password = os.environ.get("ADMIN_PASSWORD", "admin")
-token = base64.b64encode(f"{username}:{password}".encode()).decode()
-request = urllib.request.Request(
-    "http://127.0.0.1:8000/admin/config",
-    headers={"Authorization": f"Basic {token}"},
-)
-try:
-    with urllib.request.urlopen(request, timeout=5) as response:
-        body = response.read().decode("utf-8", errors="replace")
-except Exception as exc:
-    print(f"Failed to open /admin/config: {exc}", file=sys.stderr)
-    sys.exit(1)
-
-marker = "Free provider API keys"
-if marker not in body:
-    print(f"/admin/config is reachable but missing expected UI marker: {marker}", file=sys.stderr)
-    sys.exit(1)
-print("Verified /admin/config contains Free provider API keys UI.")
-
-# Verify the actual authenticated live-log feed, without printing private
-# prompts, API-key labels, request IDs, or response bodies into deployment logs.
-request = urllib.request.Request(
-    "http://127.0.0.1:8000/admin/logs/live?after_id=2147483647&limit=1",
-    headers={"Authorization": f"Basic {token}"},
-)
-try:
-    with urllib.request.urlopen(request, timeout=10) as response:
-        payload = json.load(response)
-    running = payload["running"]
-    recovered = payload["recovered"]
-    if not isinstance(running, list) or not isinstance(recovered, list):
-        raise ValueError("Invalid live tracking snapshots")
-    if any(row.get("running") is not True or row.get("status") != "running" for row in running):
-        raise ValueError("Invalid active tracking status")
-    if any(
-        row.get("running") is not False
-        or row.get("status") != "tracking_interrupted"
-        or row.get("status_code") is not None
-        or row.get("ended_at") is not None
-        for row in recovered
-    ):
-        raise ValueError("Invalid recovered tracking status")
-except Exception as exc:
-    print(f"Live request tracking verification failed ({type(exc).__name__})", file=sys.stderr)
-    sys.exit(1)
-print(f"Verified live log tracking: {len(running)} running, {len(recovered)} recent recovered markers.")
-PY
-
-echo "[$(date +'%Y-%m-%d %H:%M:%S')] Verifying live proxy image..."
-EXPECTED_COMMIT_SHA="$(printenv EXPECTED_COMMIT_SHA || true)"
-if [ -n "$EXPECTED_COMMIT_SHA" ]; then
-  docker pull "ghcr.io/lukacek/simple-aiproxy:$EXPECTED_COMMIT_SHA" >/dev/null
-  expected_image="$(docker image inspect "ghcr.io/lukacek/simple-aiproxy:$EXPECTED_COMMIT_SHA" --format '{{.Id}}')"
-  actual_image="$(docker inspect llm-proxy --format '{{.Image}}')"
-  if [ "$expected_image" != "$actual_image" ]; then
-    echo "ERROR: Live proxy image differs from the expected Git commit." >&2
-    exit 1
-  fi
-  echo "Verified running llm-proxy image matches expected commit."
-fi
-
-echo "[$(date +'%Y-%m-%d %H:%M:%S')] Checking actual HTTPS NPM OAuth routing..."
-curl --fail --silent --show-error --max-time 12 \
-  --resolve aiproxy.cekluka.com:443:127.0.0.1 \
-  "https://aiproxy.cekluka.com/.well-known/oauth-authorization-server" \
-  | python3 -c 'import json,sys
-data=json.load(sys.stdin)
-if data.get("issuer") != "https://aiproxy.cekluka.com" or data.get("simpleai_consent_revision") != "idempotent-v2":
-    sys.exit("ERROR: NPM routes OAuth to an outdated or incorrect server")
-print("Verified NPM OAuth route revision: idempotent-v2")'
-
-echo "[$(date +'%Y-%m-%d %H:%M:%S')] Checking canonical OAuth authorization host (no redirect loop)..."
-auth_status="$(curl --silent --show-error --max-time 12 \
-  --resolve aiproxy.cekluka.com:443:127.0.0.1 \
-  --output /dev/null --write-out '%{http_code}' \
-  "https://aiproxy.cekluka.com/oauth/authorize")"
-if [ "$auth_status" != "401" ]; then
-  echo "ERROR: Canonical OAuth route must challenge unauthenticated GET with HTTP 401, got $auth_status" >&2
-  exit 1
-fi
-echo "Verified canonical /oauth/authorize returns 401 without credentials."
-
-echo "[$(date +'%Y-%m-%d %H:%M:%S')] OAuth diagnostics (privacy-safe aggregate code counts)..."
-docker compose exec -T llm-proxy python - <<'PY'
-from collections import Counter
-from datetime import datetime, timedelta, timezone
-import simpleai_mcp_logging as log
-
-allowed = {
-    "authorization_code_exchange_succeeded", "authorization_code_reused",
-    "authorization_code_not_found", "authorization_code_pkce_mismatch",
-    "authorization_code_expired", "authorization_code_client_mismatch",
-    "authorization_code_redirect_mismatch", "authorization_code_parameters_invalid",
-    "token_resource_mismatch", "code_exchange_resource_omitted",
-    "consent_request_replayed", "consent_replay_redirected",
-    "consent_replay_after_completion", "consent_request_unknown",
-    "consent_request_expired", "consent_csrf_invalid",
-    "consent_origin_rejected", "refresh_token_reused_or_revoked",
-    "consent_post_received", "consent_approved_redirected",
-    "consent_denied_redirected",
+gate=cache/.release-drain.json
+gate_owned=0
+phase=preflight
+snapshot=""
+record_result() {
+    [[ -n "$snapshot" ]] || return 0
+    printf '%s\n' "$1" > "$snapshot/result.txt"
 }
-counts = Counter()
-cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
-for event in log.events(limit=200)["events"]:
-    if event.get("component") != "mcp_oauth" or event.get("code") not in allowed:
-        continue
-    try:
-        at = datetime.fromisoformat(event["at"])
-    except (ValueError, TypeError, KeyError):
-        continue
-    if at.tzinfo and at >= cutoff:
-        counts[event["code"]] += 1
-print("OAuth event codes only, 24-hour bounded history:")
-for code, count in sorted(counts.items()):
-    print("  %s: %d" % (code, count))
-if not counts:
-    print("  No recent OAuth events within the bounded history.")
+wait_ready() {
+    for i in $(seq 1 30); do
+        if compose exec -T llm-proxy python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/', timeout=2).read()" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 2
+    done
+    return 1
+}
+verify_local() { compose exec -T llm-proxy python - < check_release.py; }
+verify_public() {
+    curl --fail --silent --show-error --max-time 12 \
+      --resolve aiproxy.cekluka.com:443:127.0.0.1 \
+      "https://aiproxy.cekluka.com/.well-known/oauth-authorization-server" \
+      | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("issuer")=="https://aiproxy.cekluka.com" and d.get("simpleai_consent_revision")=="idempotent-v2"' || return 1
+    local auth_status
+    auth_status="$(curl --silent --show-error --max-time 12 --resolve aiproxy.cekluka.com:443:127.0.0.1 --output /dev/null --write-out '%{http_code}' "https://aiproxy.cekluka.com/oauth/authorize")" || return 1
+    [[ "$auth_status" == 401 ]]
+}
+check_image() {
+    local running
+    running="$(compose ps -q llm-proxy)" && [[ -n "$running" ]] &&
+    [[ "$(docker inspect --format '{{.Image}}' "$running")" == "$1" ]]
+}
+finish() {
+    local rc=$?
+    trap - EXIT INT TERM HUP
+    set +e
+    if [[ "$rc" != 0 && "$phase" == replacing ]]; then
+        log "Candidate failed; stopping candidate before compatibility verification."
+        if compose stop --timeout 60 llm-proxy &&
+           timeout 90 python3 backup_release.py compatible "$PWD" "$snapshot"; then
+            selected="$rollback_image"
+            if compose up -d --no-deps --force-recreate --pull never llm-proxy &&
+               check_image "$previous_image" && wait_ready && verify_local && verify_public; then
+                log "ROLLBACK VERIFIED: previous immutable image restored; live database untouched."
+                record_result rollback_verified
+            else
+                log "URGENT: rollback health verification failed. Manual intervention required."
+                record_result rollback_failed
+            fi
+        else
+            log "URGENT: could not stop candidate or schema/integrity differs. No automatic restore or downgrade."
+            record_result rollback_blocked
+        fi
+    elif [[ "$rc" != 0 ]]; then
+        log "Release aborted before service replacement; old service untouched."
+        record_result aborted
+    fi
+    if [[ "$gate_owned" == 1 ]]; then rm -f -- "$gate"; fi
+    exit "$rc"
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+# Atomic expiring fence shared through the already-mounted cache directory.
+# A killed deploy cannot leave clients blocked indefinitely.
+python3 - "$gate" <<'PY'
+import json, os, sys, time, tempfile
+from pathlib import Path
+p=Path(sys.argv[1])
+fd,tmp=tempfile.mkstemp(dir=p.parent,prefix=".release-drain-")
+with os.fdopen(fd,"w") as f:
+    json.dump({"expires":time.time()+900},f)
+os.replace(tmp,p)
 PY
-
-echo "[$(date +'%Y-%m-%d %H:%M:%S')] Cleaning up dangling images..."
-docker image prune -f
-
-echo "[$(date +'%Y-%m-%d %H:%M:%S')] Deployment update completed successfully!"
+gate_owned=1
+# The previous release might predate the fence. Require two idle samples.
+# Do not force-interrupt known active requests when the wait budget expires.
+deadline=$((SECONDS+120))
+idle=0
+while (( SECONDS < deadline )); do
+    counts="$(compose exec -T llm-proxy python - drain < check_release.py)"
+    [[ "$counts" =~ ^(fenced|legacy)\ ([0-9]+)$ ]] || die "Invalid drain response"
+    mode="${BASH_REMATCH[1]}"
+    n="${BASH_REMATCH[2]}"
+    if [[ "$n" == 0 ]]; then idle=$((idle+1)); else idle=0; fi
+    if (( idle >= 2 )); then break; fi
+    log "Waiting for existing requests ($mode, activity count $n)"
+    sleep 3
+done
+(( idle >= 2 )) || die "Active requests did not drain within 120s; retry deployment later"
+log "Idle checks passed ($mode); taking pre-deploy SQLite/config snapshot."
+snapshot="$(timeout --kill-after=5 180 python3 backup_release.py backup "$PWD" "$previous_image" "$sha")"
+[[ -f "$snapshot/metadata.json" && -f "$snapshot/app.db" ]] || die "Incomplete snapshot"
+# Recheck after backup: race in the initial legacy rollout remains possible.
+counts="$(compose exec -T llm-proxy python - drain < check_release.py)"
+[[ "$counts" == "$mode 0" ]] || die "New activity during backup; leaving service running"
+phase=replacing
+# SIGTERM gives the legacy ASGI server a final bounded graceful shutdown.
+compose stop --timeout 60 llm-proxy
+compose up -d --no-deps --force-recreate --pull never llm-proxy
+check_image "$expected_image"
+wait_ready
+verify_local
+verify_public
+# New release must support the fence; validates the shared bind mount too.
+counts="$(compose exec -T llm-proxy python - drain < check_release.py)"
+[[ "$counts" =~ ^fenced\ [0-9]+$ ]]
+record_result verified
+phase=complete
+log "DEPLOY VERIFIED: $sha; private snapshot and previous immutable image retained."

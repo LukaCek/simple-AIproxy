@@ -135,6 +135,13 @@ def aggregate_preflight(errors, attempts):
 def public_status(diagnostic):
     return 400 if diagnostic.code=="context_length_exceeded" else 413
 
+def queue_budget(preference, global_wait, requested_model):
+    """Reuse the existing scheduler budget without changing worker release files."""
+    import routing_preferences as routing
+    effective = preference if preference is not None else routing.Preferences()
+    return routing.QueueBudget(effective, routing.MAX_WAIT if requested_model == "hermes-main" else global_wait)
+
+
 class InvalidProviderResponse(Exception):
     pass
 

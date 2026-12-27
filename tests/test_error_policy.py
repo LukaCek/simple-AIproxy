@@ -61,13 +61,13 @@ class ErrorPolicyTests(unittest.TestCase):
 
     def test_hermes_queue_budget(self):
         with patch.object(rp.time,"monotonic",side_effect=[1000,1300,1600]):
-            b=rp.QueueBudget(None,300,"hermes-main")
+            b=ep.queue_budget(None,300,"hermes-main")
             self.assertEqual(b.options()["queue_timeout"],600)
             self.assertEqual(b.options()["queue_timeout"],300)
             self.assertEqual(b.options()["queue_timeout"],0)
-        self.assertEqual(rp.QueueBudget(None,300,"other").options()["queue_timeout"],300)
-        self.assertEqual(rp.QueueBudget(rp.parse({"max_queue_wait_seconds":10}),300,"hermes-main").options()["queue_timeout"],10)
-        self.assertEqual(rp.QueueBudget(rp.parse({"profile":"fastest"}),300,"hermes-main").options()["queue_timeout"],0)
+        self.assertEqual(ep.queue_budget(None,300,"other").options()["queue_timeout"],300)
+        self.assertEqual(ep.queue_budget(rp.parse({"max_queue_wait_seconds":10}),300,"hermes-main").options()["queue_timeout"],10)
+        self.assertEqual(ep.queue_budget(rp.parse({"profile":"fastest"}),300,"hermes-main").options()["queue_timeout"],0)
 
     def test_valid_json(self):
         for body in (b'{"choices":[{"message":{"content":"hi"}}]}',

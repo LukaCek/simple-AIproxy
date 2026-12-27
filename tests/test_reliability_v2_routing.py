@@ -133,6 +133,7 @@ def test_transcription_replay_policy(tmp_path,monkeypatch,mode,expected,attempts
             return httpx.Response(200,json={"text":"ciao"},request=req)
         async def aclose(self): pass
     fake=SpeechFake()
+    core.route_counters.clear()
     with TestClient(core.app) as client:
         monkeypatch.setattr(core,"config_data",config)
         monkeypatch.setattr(core,"http_client",fake)

@@ -2948,7 +2948,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
     import routing_preferences as routing
     import sys
     preference = routing.for_request(sys.modules[__name__], requested_model)
-    queue_budget = routing.QueueBudget(preference, _wait_timeout(), requested_model)
+    queue_budget = error_policy.queue_budget(preference, _wait_timeout(), requested_model)
     quota_retry = globals().get("codex_quota_retry_response")
     if requested_model == "local/auto":
         from compute_plane import automatic_endpoints

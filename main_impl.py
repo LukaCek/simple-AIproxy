@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import quote, urlencode, urlparse, urlunparse
 
 import httpx
+import error_policy
 import json
 import secrets
 import yaml
@@ -640,14 +641,14 @@ def provider_preflight_skip_reason(payload: Dict[str, Any], endpoint: Dict[str, 
         except (TypeError, ValueError):
             tpm = 0
         if tpm > 0 and estimated_tokens > int(tpm * margin):
-            return f"estimated request {estimated_tokens} tokens exceeds free-tier TPM {tpm}"
+            return error_policy.Diagnostic("request_token_limit_exceeded", estimated_tokens=estimated_tokens, limit_tokens=tpm)
 
     try:
         context_tokens = int(metadata.get("context_tokens") or 0)
     except (TypeError, ValueError):
         context_tokens = 0
     if context_tokens > 0 and estimated_tokens > int(context_tokens * margin):
-        return f"estimated request {estimated_tokens} tokens exceeds context window {context_tokens}"
+        return error_policy.Diagnostic("context_length_exceeded", estimated_tokens=estimated_tokens, limit_tokens=context_tokens)
     return None
 
 
@@ -968,7 +969,7 @@ def insert_log(
                 total_ms,
                 truncate_text(prompt or ""),
                 truncate_text(output or ""),
-                truncate_text(error or "", 4000) if error else None,
+                truncate_text(error_policy.persist(error) or "", 4000) if error else None,
                 datetime.utcnow().isoformat(),
                 stream_outcome,
                 retry_after_seconds, retry_at_utc, quota_limit, quota_retry_stage,
@@ -1046,7 +1047,7 @@ def insert_provider_attempt(
                 provider_model,
                 status_code,
                 action,
-                truncate_text(error or "", 4000) if error else None,
+                truncate_text(error_policy.persist(error) or "", 4000) if error else None,
                 started_at,
                 ended_at,
                 total_ms,
@@ -1378,7 +1379,7 @@ def delete_group(group_name: str) -> None:
 async def test_group_prompt(group_name: str, prompt: str, reasoning_effort: str = "") -> Dict[str, Any]:
     from routing_preferences import for_request
     import sys
-    if reasoning_effort or group_name == "codex" or reasoning.read(sys.modules[__name__], group_name) or for_request(sys.modules[__name__], group_name) is not None:
+    if reasoning_effort or group_name in {"codex", "hermes-main"} or reasoning.read(sys.modules[__name__], group_name) or for_request(sys.modules[__name__], group_name) is not None:
         return await test_group_model(group_name, group_name, prompt, reasoning_effort=reasoning_effort)
     endpoints = resolve_group(group_name)
     payload = {"model": None, "messages": [{"role": "user", "content": prompt}]}
@@ -1405,7 +1406,10 @@ async def test_group_prompt(group_name: str, prompt: str, reasoning_effort: str 
                         "status_code": response.status_code,
                         "response": output,
                     }
-                if response.status_code == 429 or 500 <= response.status_code < 600:
+                if error_policy.ambiguous_status(response.status_code, text):
+                    return {"success": False, "provider": endpoint.get("name", "unknown"),
+                            "status_code": 502, "response": str(error_policy.Diagnostic("execution_uncertain", upstream_status=response.status_code))}
+                if response.status_code in {429,503}:
                     last_error = f"{endpoint.get('name', 'unknown')} returned {response.status_code}"
                     continue
                 return {
@@ -1414,12 +1418,15 @@ async def test_group_prompt(group_name: str, prompt: str, reasoning_effort: str 
                     "status_code": response.status_code,
                     "response": text,
                 }
-        except (httpx.ReadTimeout, httpx.ConnectTimeout, httpx.NetworkError) as exc:
-            last_error = f"{endpoint.get('name', 'unknown')} failed: {exc}"
-            continue
-        except Exception as exc:
-            last_error = f"{endpoint.get('name', 'unknown')} unexpected error: {exc}"
-            continue
+        except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            last_error = error_policy.transport(exc)
+            if error_policy.safe_connect(exc):
+                continue
+            return {"success": False, "provider": endpoint.get("name", "unknown"),
+                    "status_code": 502, "response": str(last_error)}
+        except Exception:
+            return {"success": False, "provider": endpoint.get("name", "unknown"),
+                    "status_code": 502, "response": str(error_policy.Diagnostic("execution_uncertain"))}
     return {
         "success": False,
         "provider": endpoints[-1].get("name", "unknown") if endpoints else "unknown",
@@ -2092,7 +2099,7 @@ async def test_group_model(group_name: str, model_name: str, prompt: str, image_
                **playground_reasoning_fields(reasoning_effort)}
     from routing_preferences import for_request
     import sys
-    if reasoning_effort or group_name == "codex" or reasoning.read(sys.modules[__name__], group_name) or for_request(sys.modules[__name__], group_name) is not None:
+    if reasoning_effort or group_name in {"codex", "hermes-main"} or reasoning.read(sys.modules[__name__], group_name) or for_request(sys.modules[__name__], group_name) is not None:
         return await _test_routed_group(group_name, payload)
     prompt_text = truncate_text(prompt + ("\n[image attached]" if image_data_url else ""))
     started_monotonic = time.monotonic()
@@ -2150,9 +2157,14 @@ async def test_group_model(group_name: str, model_name: str, prompt: str, image_
                         output = text
                     finish_log(response.status_code, output=assistant_text or output)
                     return {"success": True, "provider": provider_name, "target_type": "group", "status_code": response.status_code, "response": output, "assistant_text": assistant_text}
+                if error_policy.ambiguous_status(response.status_code, text):
+                    diagnostic = error_policy.Diagnostic("execution_uncertain", upstream_status=response.status_code)
+                    finish_log(502, error=diagnostic)
+                    return {"success": False, "provider": provider_name, "target_type": "group",
+                            "status_code": 502, "response": str(diagnostic), "assistant_text": str(diagnostic)}
                 error_text = provider_html_error(api_mode, text) if looks_like_html_response(text, content_type) else text
                 finish_log(response.status_code, error=error_text)
-                if response.status_code == 429 or 500 <= response.status_code < 600:
+                if response.status_code in {429,503}:
                     last_error = f"{provider_name} returned {response.status_code}: {error_text}"
                     continue
                 return {"success": False, "provider": provider_name, "target_type": "group", "status_code": response.status_code, "response": error_text, "assistant_text": error_text}
@@ -2175,20 +2187,29 @@ async def test_group_model(group_name: str, model_name: str, prompt: str, image_
                     assistant_text = extract_chat_message_text(text)
                     finish_log(response.status_code, output=assistant_text or output)
                     return {"success": True, "provider": provider_name, "target_type": "group", "status_code": response.status_code, "response": output, "assistant_text": assistant_text}
+                if error_policy.ambiguous_status(response.status_code, text):
+                    diagnostic = error_policy.Diagnostic("execution_uncertain", upstream_status=response.status_code)
+                    finish_log(502, error=diagnostic)
+                    return {"success": False, "provider": provider_name, "target_type": "group",
+                            "status_code": 502, "response": str(diagnostic), "assistant_text": str(diagnostic)}
                 error_text = provider_html_error(api_mode, text) if looks_like_html_response(text, content_type) else text
                 finish_log(response.status_code, error=error_text)
-                if response.status_code == 429 or 500 <= response.status_code < 600:
+                if response.status_code in {429,503}:
                     last_error = f"{provider_name} returned {response.status_code}: {error_text}"
                     continue
                 return {"success": False, "provider": provider_name, "target_type": "group", "status_code": response.status_code, "response": error_text, "assistant_text": error_text}
-        except (httpx.ReadTimeout, httpx.ConnectTimeout, httpx.NetworkError) as exc:
-            last_error = f"{provider_name} failed: {format_provider_exception(exc)}"
+        except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            last_error = error_policy.transport(exc)
             finish_log(502, error=last_error)
-            continue
-        except Exception as exc:
-            last_error = f"{provider_name} unexpected error: {exc}"
-            finish_log(500, error=last_error)
-            continue
+            if error_policy.safe_connect(exc):
+                continue
+            return {"success": False, "provider": provider_name, "target_type": "group",
+                    "status_code": 502, "response": str(last_error), "assistant_text": str(last_error)}
+        except Exception:
+            last_error = error_policy.Diagnostic("execution_uncertain")
+            finish_log(502, error=last_error)
+            return {"success": False, "provider": provider_name, "target_type": "group",
+                    "status_code": 502, "response": str(last_error), "assistant_text": str(last_error)}
     return {"success": False, "provider": f"group:{group_name}", "target_type": "group", "status_code": 502, "response": last_error or "All group endpoints failed", "assistant_text": last_error or "All group endpoints failed"}
 
 
@@ -2774,7 +2795,9 @@ async def execute_background_job_once(worker_id: str = "manual-worker") -> Optio
     try:
         if http_client is None:
             raise RuntimeError("HTTP client is not initialized")
-        background_jobs.heartbeat_job(DB_PATH, job["id"], worker_id, lease_seconds=int(timeout_seconds) + 60)
+        leased = background_jobs.heartbeat_job(DB_PATH, job["id"], worker_id, lease_seconds=int(timeout_seconds) + 60)
+        if not leased or leased.get("status") != "running" or leased.get("worker_id") != worker_id:
+            return leased
         if request_payload.get("stream"):
             async with http_client.stream("POST", target_url, json=request_payload, timeout=timeout_seconds) as response:
                 response.raise_for_status()
@@ -2789,11 +2812,16 @@ async def execute_background_job_once(worker_id: str = "manual-worker") -> Optio
         response = await http_client.post(target_url, json=request_payload, timeout=timeout_seconds)
         content = response.content
         if response.status_code >= 400:
-            return background_jobs.fail_or_retry_job(DB_PATH, job["id"], worker_id, content.decode("utf-8", errors="replace"), int(profile.get("retry_delay_seconds") or 60))
+            diag = error_policy.status_diagnostic(response.status_code, content) or error_policy.Diagnostic("provider_unavailable")
+            return background_jobs.fail_or_retry_job(DB_PATH, job["id"], worker_id, error_policy.persist(diag),
+                int(profile.get("retry_delay_seconds") or 60),
+                replay_safe=response.status_code in {429,425} or (response.status_code == 503 and not error_policy.ambiguous_status(response.status_code,content)))
         final_text = extract_output_from_body(content, response.headers.get("content-type", "application/json")) or content.decode("utf-8", errors="replace")
         return background_jobs.complete_job(DB_PATH, job["id"], worker_id, final_text)
     except Exception as exc:
-        return background_jobs.fail_or_retry_job(DB_PATH, job["id"], worker_id, f"{exc.__class__.__name__}: {exc}", int(profile.get("retry_delay_seconds") or 60))
+        diag = error_policy.transport(exc)
+        return background_jobs.fail_or_retry_job(DB_PATH, job["id"], worker_id, error_policy.persist(diag),
+            int(profile.get("retry_delay_seconds") or 60), replay_safe=error_policy.safe_connect(exc))
 
 
 @app.get("/")
@@ -2940,7 +2968,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
     import routing_preferences as routing
     import sys
     preference = routing.for_request(sys.modules[__name__], requested_model)
-    queue_budget = routing.QueueBudget(preference, _wait_timeout())
+    queue_budget = error_policy.queue_budget(preference, _wait_timeout(), requested_model)
     quota_retry = globals().get("codex_quota_retry_response")
     if requested_model == "local/auto":
         from compute_plane import automatic_endpoints
@@ -2971,6 +2999,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
     override_effort = reasoning.get_override(reasoning.read(sys.modules[__name__], requested_model), payload)
     sent_effort = None
     reasoning_skips = 0
+    preflight_errors = []
     attempt_no = 0
     started_monotonic = time.monotonic()
     started_at = datetime.utcnow().isoformat()
@@ -3025,6 +3054,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
         *,
         health_category: Optional[str] = None,
     ) -> None:
+        diagnostic = error_policy.attempt_diagnostic(action, status_code, error)
         adaptive_router.outcome(request_id, provider_name, provider_model, action, status_code, health_category)
         observed = (quota_ticket.reader.finish() or {}) if quota_ticket is not None else {}
         token_count = observed.get("reasoning_tokens")
@@ -3039,7 +3069,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
             provider_model,
             status_code,
             action,
-            error,
+            diagnostic or error,
             attempt_started_at,
             attempt_ended_at,
             attempt_total_ms,
@@ -3049,6 +3079,19 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
             **({"reasoning_tokens": token_count} if token_count is not None else {}),
             **({"reported_usage": observed} if observed else {}),
         )
+
+    def terminal_failure(diagnostic, status_code=502, action="uncertain_no_retry", health_category=None):
+        record_attempt(number, provider_name, provider_model, status_code, action,
+                       diagnostic, attempt_started_at, attempt_started_monotonic,
+                       health_category=health_category)
+        ended_at, first_ms, total_ms = timing()
+        insert_log(api_key_value, api_key_name, requested_model, requested_model,
+                        provider_name, provider_model, status_code, started_at, None,
+                        ended_at, first_ms, total_ms, prompt_text, None, diagnostic,
+                        request_id=request_id)
+        return JSONResponse({"detail": str(diagnostic), "error": {
+            "message": str(diagnostic), **diagnostic.metadata()}},
+            status_code=status_code, headers={"X-Request-ID": request_id})
 
     for endpoint_index, endpoint in enumerate(endpoints):
         if endpoint_index in pooled_compute_indices:
@@ -3078,7 +3121,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
             number, attempt_started_at, attempt_started_monotonic = begin_attempt()
             reason = "Compute node is not trusted for private requests"
             record_attempt(number, provider_name, provider_model, None, "privacy_skip", reason, attempt_started_at, attempt_started_monotonic)
-            last_error = reason
+            last_error = error_policy.Diagnostic("privacy_restricted")
             continue
         cooldown_remaining = provider_cooldown_remaining(endpoint)
         unavailable_remaining = (provider_cooldown_remaining(
@@ -3105,10 +3148,11 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                 attempt_started_at,
                 attempt_started_monotonic,
             )
-            last_error = f"{provider_name} skipped: {cooldown_reason}"
+            last_error = error_policy.Diagnostic("provider_cooldown")
             continue
         preflight_reason = provider_preflight_skip_reason(provider_payload, endpoint)
         if preflight_reason:
+            preflight_errors.append(preflight_reason)
             number, attempt_started_at, attempt_started_monotonic = begin_attempt()
             record_attempt(
                 number,
@@ -3120,13 +3164,16 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                 attempt_started_at,
                 attempt_started_monotonic,
             )
-            last_error = f"{provider_name} skipped: {preflight_reason}"
+            last_error = preflight_reason
             continue
 
         number, attempt_started_at, attempt_started_monotonic = begin_attempt()
         shadow_ticket = shadow.observe_start(endpoint)
         shadow_retry_hint = None
         compute_returned = False
+        received_response = False
+        dispatch_started = False
+        response = None
         try:
             await ensure_provider_token(endpoint)
             api_mode = str(endpoint.get("api_mode", "openai_chat_completions"))
@@ -3203,7 +3250,9 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
             if api_mode in {"openai_responses", "codex_responses"}:
                 quota_ticket = quota.observe_start(endpoint, provider_payload)
                 sent_effort = reasoning.requested(provider_payload)
+                dispatch_started = True
                 response = await send_responses_adapter(endpoint, provider_payload)
+                received_response = True
                 reasoning.observe_dispatch(request, request_id, sent_effort, status=response.status_code)
                 quota.observe_response(quota_ticket, response)
                 shadow_retry_hint = shadow.response_hint(response)
@@ -3222,6 +3271,8 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                     continue
                 if looks_like_html_response(raw_text, content_type):
                     error_msg = provider_html_error(api_mode, raw_text)
+                    if not looks_like_cloudflare_challenge(raw_text):
+                        return terminal_failure(error_policy.Diagnostic("invalid_provider_response"), action="invalid_response")
                     set_provider_cooldown(endpoint, PROVIDER_TRANSIENT_COOLDOWN_SECONDS)
                     record_attempt(number, provider_name, provider_model, 502, "fallback", error_msg, attempt_started_at, attempt_started_monotonic)
                     ended_at, first_ms, total_ms = timing(first_response_at)
@@ -3229,10 +3280,13 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                     last_error = f"{provider_name} returned HTML challenge: {error_msg}"
                     continue
                 if response.status_code == 200:
-                    try:
-                        text = extract_response_text(response.json())
-                    except Exception:
-                        text = extract_response_text_from_sse(content) or raw_text
+                    if "text/event-stream" in content_type.lower() or raw_text.lstrip().startswith(("event:", "data:")):
+                        completion = error_policy.SSECompletion("responses")
+                        completion.feed(content)
+                        completion.finish()
+                        text = extract_response_text_from_sse(content)
+                    else:
+                        text = extract_response_text(error_policy.responses_json(content))
                     clear_provider_cooldown(endpoint)
                     if "codex_note_success" in globals():
                         codex_note_success(endpoint)
@@ -3242,6 +3296,9 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                     if payload.get("stream"):
                         return StreamingResponse(sse_chat_chunks(provider_model, text), status_code=200, media_type="text/event-stream")
                     return Response(json.dumps(chat_completion_from_text(provider_model, text), ensure_ascii=False), status_code=200, media_type="application/json")
+                if error_policy.ambiguous_status(response.status_code, raw_text):
+                    apply_provider_cooldown_from_response(endpoint, response)
+                    return terminal_failure(error_policy.Diagnostic("execution_uncertain", upstream_status=response.status_code))
                 error_msg = raw_text
                 retry_model = codex_note_error(endpoint, response.status_code, error_msg) if "codex_note_error" in globals() else False
                 if fallback_client_error and response.status_code in FREE_POOL_CLIENT_ERROR_STATUSES:
@@ -3253,7 +3310,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                 if retry_model or response.status_code in fallback_statuses:
                     apply_provider_cooldown_from_response(endpoint, response, retry_deadlines=reported_retry_deadlines)
                     record_attempt(number, provider_name, provider_model, response.status_code, "fallback", error_msg, attempt_started_at, attempt_started_monotonic)
-                    last_error = f"{provider_name} returned {response.status_code}: {error_msg}"
+                    last_error = error_policy.status_diagnostic(response.status_code, error_msg) or error_policy.Diagnostic("provider_unavailable")
                     continue
                 record_attempt(number, provider_name, provider_model, response.status_code, "returned_error", error_msg, attempt_started_at, attempt_started_monotonic)
                 ended_at, first_ms, total_ms = timing(first_response_at)
@@ -3265,7 +3322,9 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
             request_obj = http_client.build_request("POST", target_url, json=provider_payload, headers=headers)
             quota_ticket = quota.observe_start(endpoint, provider_payload)
             sent_effort = reasoning.requested(provider_payload)
+            dispatch_started = True
             response = await http_client.send(request_obj, stream=True)
+            received_response = True
             quota.observe_response(quota_ticket, response)
             shadow_retry_hint = shadow.response_hint(response)
             content_type = response.headers.get("content-type", "application/json")
@@ -3284,26 +3343,31 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                         shadow_retry_hint = None
                         request_obj = http_client.build_request("POST", target_url, json=provider_payload, headers=headers)
                         quota_ticket = quota.observe_start(endpoint, provider_payload)
+                        received_response = False
                         response = await http_client.send(request_obj, stream=True)
+                        received_response = True
                         quota.observe_response(quota_ticket, response)
                         shadow_retry_hint = shadow.response_hint(response)
                         content_type = response.headers.get("content-type", "application/json")
             if response.status_code == 200:
                 reasoning.observe_dispatch(request, request_id, sent_effort, status=response.status_code)
-                if payload.get("stream"):
+                if payload.get("stream") and "application/json" not in content_type.lower():
                     async def proxy_stream() -> Any:
                         first_response_at: Optional[str] = None
                         captured = bytearray()
                         error_msg: Optional[str] = None
                         stream_outcome = "cancelled"
+                        completion = error_policy.SSECompletion("chat")
                         try:
                             async for chunk in response.aiter_bytes():
+                                completion.feed(chunk)
                                 quota.observe_bytes(quota_ticket, chunk)
                                 if chunk and first_response_at is None:
                                     first_response_at = datetime.utcnow().isoformat()
                                 if chunk and len(captured) < 12000:
                                     captured.extend(chunk[: 12000 - len(captured)])
                                 yield chunk
+                            completion.finish()
                             stream_outcome = "completed"
                         except asyncio.CancelledError:
                             error_msg = "Stream cancelled by client"
@@ -3336,12 +3400,15 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                 raw_text = content.decode("utf-8", errors="replace")
                 if looks_like_html_response(raw_text, content_type):
                     error_msg = provider_html_error(api_mode, raw_text)
+                    if not looks_like_cloudflare_challenge(raw_text):
+                        return terminal_failure(error_policy.Diagnostic("invalid_provider_response"), action="invalid_response")
                     set_provider_cooldown(endpoint, PROVIDER_TRANSIENT_COOLDOWN_SECONDS)
                     record_attempt(number, provider_name, provider_model, 502, "fallback", error_msg, attempt_started_at, attempt_started_monotonic)
                     ended_at, first_ms, total_ms = timing(first_response_at)
                     insert_log(api_key_value, api_key_name, requested_model, requested_model, provider_name, provider_model, 502, started_at, first_response_at, ended_at, first_ms, total_ms, prompt_text, None, error_msg, request_id=request_id)
                     last_error = f"{provider_name} returned HTML challenge: {error_msg}"
                     continue
+                error_policy.chat_json(content)
                 clear_provider_cooldown(endpoint)
                 record_attempt(number, provider_name, provider_model, response.status_code, "success", None, attempt_started_at, attempt_started_monotonic)
                 ended_at, first_ms, total_ms = timing(first_response_at)
@@ -3354,6 +3421,9 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
             await response.aclose()
             first_response_at = datetime.utcnow().isoformat()
             error_msg = content.decode("utf-8", errors="replace")
+            if error_policy.ambiguous_status(response.status_code, error_msg):
+                apply_provider_cooldown_from_response(endpoint, response)
+                return terminal_failure(error_policy.Diagnostic("execution_uncertain", upstream_status=response.status_code))
             if fallback_client_error and response.status_code in FREE_POOL_CLIENT_ERROR_STATUSES:
                 free_pool_unavailable_cooldown(endpoint, response.status_code, error_msg)
                 if first_client_error is None or (first_client_error[0] in {404, 410} and response.status_code in {400, 422}):
@@ -3363,18 +3433,28 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
             if response.status_code in fallback_statuses:
                 apply_provider_cooldown_from_response(endpoint, response, retry_deadlines=reported_retry_deadlines)
                 record_attempt(number, provider_name, provider_model, response.status_code, "fallback", error_msg, attempt_started_at, attempt_started_monotonic)
-                last_error = f"{provider_name} returned {response.status_code}: {error_msg}"
+                last_error = error_policy.status_diagnostic(response.status_code, error_msg) or error_policy.Diagnostic("provider_unavailable")
                 continue
             record_attempt(number, provider_name, provider_model, response.status_code, "returned_error", error_msg, attempt_started_at, attempt_started_monotonic)
             ended_at, first_ms, total_ms = timing(first_response_at)
             insert_log(api_key_value, api_key_name, requested_model, requested_model, provider_name, provider_model, response.status_code, started_at, first_response_at, ended_at, first_ms, total_ms, prompt_text, None, error_msg, request_id=request_id)
             return Response(content, status_code=response.status_code, media_type=content_type)
         except asyncio.CancelledError:
-            shadow_finish("stream_cancelled")
+            from anyio import CancelScope
+            with CancelScope(shield=True):
+                if response is not None:
+                    await response.aclose()
+                diagnostic = error_policy.Diagnostic("client_cancelled")
+                record_attempt(number, provider_name, provider_model, 499, "stream_cancelled",
+                               diagnostic, attempt_started_at, attempt_started_monotonic)
+                ended_at, first_ms, total_ms = timing()
+                insert_log(api_key_value, api_key_name, requested_model, requested_model,
+                    provider_name, provider_model, 499, started_at, None, ended_at, first_ms,
+                    total_ms, prompt_text, None, diagnostic, request_id=request_id, stream_outcome="cancelled")
             raise
         except ComputeQueueError as exc:
             last_queue_error = exc
-            last_error = str(exc.detail)
+            last_error = error_policy.queue(exc.reason)
             record_attempt(number, provider_name, provider_model, exc.status_code,
                            "compute_queue_skip", last_error,
                            attempt_started_at, attempt_started_monotonic)
@@ -3382,31 +3462,52 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
         except ComputeInferenceError as exc:
             # A local worker may already have executed; do not automatically
             # run the same request on another worker or external provider.
-            error_msg = str(exc)
+            error_msg = error_policy.Diagnostic("execution_uncertain" if exc.outcome == "uncertain" else "invalid_provider_response")
             record_attempt(number, provider_name, provider_model, exc.status_code,
                            "compute_no_retry", error_msg, attempt_started_at, attempt_started_monotonic)
             ended_at, first_ms, total_ms = timing()
             insert_log(api_key_value, api_key_name, requested_model, requested_model,
                        provider_name, provider_model, exc.status_code, started_at, None,
                        ended_at, first_ms, total_ms, prompt_text, None, error_msg, request_id=request_id)
-            raise HTTPException(exc.status_code, error_msg,
+            raise HTTPException(exc.status_code, str(exc),
                                 headers={"X-Request-ID":request_id,"X-Compute-Error":exc.reason}) from exc
+        except HTTPException as exc:
+            if response is not None:
+                await response.aclose()
+            code = "privacy_restricted" if exc.status_code == 403 else "invalid_request" if exc.status_code == 400 else "worker_unavailable"
+            return terminal_failure(error_policy.Diagnostic(code), exc.status_code, action="returned_error")
+        except error_policy.InvalidProviderResponse:
+            if response is not None:
+                await response.aclose()
+            return terminal_failure(error_policy.Diagnostic("invalid_provider_response"), action="invalid_response")
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
-            if compute_returned:
-                raise HTTPException(502, "Compute result processing failed; not retried") from exc
-            error_msg = f"{provider_name} failed: {format_provider_exception(exc)}"
+            if response is not None:
+                await response.aclose()
             set_provider_cooldown(endpoint, PROVIDER_TIMEOUT_COOLDOWN_SECONDS)
-            record_attempt(number, provider_name, provider_model, 502, "fallback_exception", error_msg, attempt_started_at, attempt_started_monotonic,
-                           health_category="timeout" if isinstance(exc, httpx.TimeoutException) else "network")
-            last_error = error_msg
+            category = "timeout" if isinstance(exc, httpx.TimeoutException) else "network"
+            diagnostic = error_policy.transport(exc, received_response or compute_returned or endpoint.get("api_mode") == "compute_worker")
+            if diagnostic.code == "execution_uncertain":
+                return terminal_failure(diagnostic, health_category=category)
+            record_attempt(number, provider_name, provider_model, 502, "fallback_exception",
+                           diagnostic, attempt_started_at, attempt_started_monotonic, health_category=category)
+            last_error = diagnostic
             continue
-        except Exception as exc:
-            if compute_returned:
-                raise HTTPException(502, "Compute result processing failed; not retried") from exc
-            error_msg = f"{provider_name} unexpected error: {exc}"
-            record_attempt(number, provider_name, provider_model, 502, "fallback_exception", error_msg, attempt_started_at, attempt_started_monotonic)
-            last_error = error_msg
-            continue
+        except Exception:
+            if response is not None:
+                await response.aclose()
+            code = "execution_uncertain" if dispatch_started or compute_returned else "internal_error"
+            return terminal_failure(error_policy.Diagnostic(code), action="uncertain_no_retry" if code == "execution_uncertain" else "internal_error")
+
+    rejection = error_policy.aggregate_preflight(preflight_errors, attempt_no)
+    if rejection is not None:
+        final_status = error_policy.public_status(rejection)
+        ended_at, first_ms, total_ms = timing()
+        insert_log(api_key_value, api_key_name, requested_model, requested_model,
+                        provider_name, provider_model, final_status, started_at, None,
+                        ended_at, first_ms, total_ms, prompt_text, None, rejection, request_id=request_id)
+        return JSONResponse({"detail": str(rejection), "error": {
+            "message": str(rejection), **rejection.metadata()}}, status_code=final_status,
+            headers={"X-Request-ID": request_id})
 
     if first_client_error is not None:
         client_status, content, content_type, provider_name, provider_model, error_msg, first_response_at = first_client_error
@@ -3425,7 +3526,7 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
 
     ended_at, first_ms, total_ms = timing(None)
     last_endpoint = endpoints[-1] if endpoints else {}
-    queue_failed = last_queue_error is not None and last_error == str(last_queue_error.detail)
+    queue_failed = last_queue_error is not None and last_error == error_policy.queue(last_queue_error.reason)
     unsupported = reasoning_skips > 0 and reasoning_skips == attempt_no
     retry = quota_retry(requested_model, payload) if quota_retry and not queue_failed else None
     if retry is not None:
@@ -3444,12 +3545,18 @@ async def chat_completions(request: Request, background_tasks: BackgroundTasks, 
                    message, request_id=request_id, retry_after_seconds=delay)
         return JSONResponse({"error": {"message": message, "code": "rate_limit_exceeded"}},
                             status_code=429, headers={"Retry-After": str(delay)})
+    if unsupported:
+        last_error = error_policy.Diagnostic("unsupported_feature")
     final_status = 422 if unsupported else last_queue_error.status_code if queue_failed else 502
     insert_log(api_key_value, api_key_name, requested_model, requested_model, str(last_endpoint.get("name", "unknown")), str(last_endpoint.get("model", "unknown")), final_status, started_at, None, ended_at, first_ms, total_ms, prompt_text, None, last_error, request_id=request_id)
     if queue_failed:
         last_queue_error.headers={**(last_queue_error.headers or {}),"X-Request-ID":request_id,
                                   "X-Compute-Error":last_queue_error.reason}
         raise last_queue_error
+    if isinstance(last_error, error_policy.Diagnostic):
+        return JSONResponse({"detail": str(last_error), "error": {
+            "message": str(last_error), **last_error.metadata()}},
+            status_code=final_status, headers={"X-Request-ID": request_id})
     raise HTTPException(status_code=final_status, detail=last_error or "All provider endpoints failed")
 
 

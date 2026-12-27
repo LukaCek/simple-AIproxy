@@ -18,6 +18,7 @@ from datetime import datetime
 from typing import Any, AsyncIterator, Callable, Optional
 
 import httpx
+import error_policy
 from fastapi import BackgroundTasks, Depends, HTTPException, Request, status
 from fastapi.responses import Response, StreamingResponse
 
@@ -131,6 +132,7 @@ async def responses_to_chat_sse(
     yield _chat_chunk(model, chunk_id, created, {"role": "assistant"})
 
     text_buffer = ""
+    completion = error_policy.SSECompletion("responses")
     tool_states: dict[str, dict[str, Any]] = {}
     next_tool_index = 0
     saw_tool_call = False
@@ -292,6 +294,7 @@ async def responses_to_chat_sse(
             pending = asyncio.create_task(anext(upstream_iter))
             if not chunk:
                 continue
+            completion.feed(chunk)
             if on_upstream_bytes is not None:
                 on_upstream_bytes(chunk)
             text_buffer += chunk.decode("utf-8", errors="replace")
@@ -304,6 +307,7 @@ async def responses_to_chat_sse(
             async for converted in handle_event(text_buffer):
                 yield converted
 
+        completion.finish()
         finish_reason = "tool_calls" if saw_tool_call else "stop"
         yield _chat_chunk(model, chunk_id, created, {}, finish_reason=finish_reason)
         yield b"data: [DONE]\n\n"
@@ -350,7 +354,7 @@ async def chat_completions(
     from compute_plane import ComputeInferenceError, ComputeQueueError, candidate_pool, _wait_timeout
     import routing_preferences as routing
     preference = routing.for_request(_impl, requested_model)
-    queue_budget = routing.QueueBudget(preference, _wait_timeout())
+    queue_budget = error_policy.queue_budget(preference, _wait_timeout(), requested_model)
     quota_retry = getattr(_impl, "codex_quota_retry_response", None)
     if requested_model == "local/auto":
         from compute_plane import automatic_endpoints
@@ -382,6 +386,7 @@ async def chat_completions(
     override_effort = reasoning.get_override(reasoning.read(_impl, requested_model), payload)
     sent_effort = None
     reasoning_skips = 0
+    preflight_errors = []
     attempt_no = 0
     started_monotonic = time.monotonic()
     started_at = datetime.utcnow().isoformat()
@@ -437,6 +442,7 @@ async def chat_completions(
         *,
         health_category: Optional[str] = None,
     ) -> None:
+        diagnostic = error_policy.attempt_diagnostic(action, status_code, error)
         adaptive_router.outcome(request_id, provider_name, provider_model, action, status_code, health_category)
         observed = (quota_ticket.reader.finish() or {}) if quota_ticket is not None else {}
         token_count = observed.get("reasoning_tokens")
@@ -449,7 +455,7 @@ async def chat_completions(
             provider_model,
             status_code,
             action,
-            error,
+            diagnostic or error,
             attempt_started_at,
             datetime.utcnow().isoformat(),
             (time.monotonic() - attempt_started_monotonic) * 1000,
@@ -459,6 +465,19 @@ async def chat_completions(
             **({"reasoning_tokens": token_count} if token_count is not None else {}),
             **({"reported_usage": observed} if observed else {}),
         )
+
+    def terminal_failure(diagnostic, status_code=502, action="uncertain_no_retry", health_category=None):
+        record_attempt(number, provider_name, provider_model, status_code, action,
+                       diagnostic, attempt_started_at, attempt_started_monotonic,
+                       health_category=health_category)
+        ended_at, first_ms, total_ms = timing()
+        _impl.insert_log(api_key_value, api_key_name, requested_model, requested_model,
+                        provider_name, provider_model, status_code, started_at, None,
+                        ended_at, first_ms, total_ms, prompt_text, None, diagnostic,
+                        request_id=request_id)
+        return _impl.JSONResponse({"detail": str(diagnostic), "error": {
+            "message": str(diagnostic), **diagnostic.metadata()}},
+            status_code=status_code, headers={"X-Request-ID": request_id})
 
     for endpoint_index, endpoint in enumerate(endpoints):
         if endpoint_index in pooled_compute_indices:
@@ -502,12 +521,13 @@ async def chat_completions(
                 attempt_started_at,
                 attempt_started_monotonic,
             )
-            last_error = f"{provider_name} skipped: {cooldown_reason}"
+            last_error = error_policy.Diagnostic("provider_cooldown")
             continue
         preflight_reason = _impl.provider_preflight_skip_reason(
             provider_payload, endpoint
         )
         if preflight_reason:
+            preflight_errors.append(preflight_reason)
             number, attempt_started_at, attempt_started_monotonic = begin_attempt()
             record_attempt(
                 number,
@@ -519,7 +539,7 @@ async def chat_completions(
                 attempt_started_at,
                 attempt_started_monotonic,
             )
-            last_error = f"{provider_name} skipped: {preflight_reason}"
+            last_error = preflight_reason
             continue
 
         number, attempt_started_at, attempt_started_monotonic = begin_attempt()
@@ -527,6 +547,8 @@ async def chat_completions(
         shadow_retry_hint = None
         response: Optional[httpx.Response] = None
         compute_returned = False
+        received_response = False
+        dispatch_started = False
         try:
             if endpoint.get("api_mode") == "compute_worker":
                 # Preserve the default-private trust boundary for true SSE requests.
@@ -534,7 +556,7 @@ async def chat_completions(
                     record_attempt(number, provider_name, provider_model, None, "privacy_skip",
                                    "Compute node is not trusted for private requests",
                                    attempt_started_at, attempt_started_monotonic)
-                    last_error = "Compute node is not trusted for private requests"
+                    last_error = error_policy.Diagnostic("privacy_restricted")
                     continue
                 from compute_plane import forward_http as compute_forward, sse_has_output
                 pool = candidate_pool(endpoints, endpoint_index)
@@ -660,7 +682,9 @@ async def chat_completions(
             )
             quota_ticket = quota.observe_start(endpoint, upstream_payload)
             sent_effort = reasoning.requested(upstream_payload)
+            dispatch_started = True
             response = await _impl.http_client.send(request_obj, stream=True)
+            received_response = True
             quota.observe_response(quota_ticket, response)
             upstream_status = response.status_code
             shadow_retry_hint = shadow.response_hint(response)
@@ -704,9 +728,11 @@ async def chat_completions(
                             headers=_impl.build_provider_headers(endpoint),
                         )
                         quota_ticket = quota.observe_start(endpoint, upstream_payload)
+                        received_response = False
                         response = await _impl.http_client.send(
                             request_obj, stream=True
                         )
+                        received_response = True
                         quota.observe_response(quota_ticket, response)
                         upstream_status = response.status_code
                         shadow_retry_hint = shadow.response_hint(response)
@@ -752,6 +778,8 @@ async def chat_completions(
 
                 if _impl.looks_like_html_response(raw_text, content_type):
                     error_msg = _impl.provider_html_error(api_mode, raw_text)
+                    if not _impl.looks_like_cloudflare_challenge(raw_text):
+                        return terminal_failure(error_policy.Diagnostic("invalid_provider_response"), action="invalid_response")
                     record_attempt(number, provider_name, provider_model, 502, "fallback", error_msg, attempt_started_at, attempt_started_monotonic)
                     ended_at, first_ms, total_ms = timing(first_response_at)
                     _impl.insert_log(
@@ -763,6 +791,8 @@ async def chat_completions(
                     last_error = f"{provider_name} returned HTML challenge: {error_msg}"
                     continue
 
+                if error_policy.ambiguous_status(upstream_status, raw_text):
+                    return terminal_failure(error_policy.Diagnostic("execution_uncertain", upstream_status=upstream_status))
                 error_msg = raw_text
                 retry_model = _impl.codex_note_error(endpoint, upstream_status, error_msg) if hasattr(_impl, "codex_note_error") else False
                 if fallback_client_error and upstream_status in _impl.FREE_POOL_CLIENT_ERROR_STATUSES:
@@ -773,7 +803,7 @@ async def chat_completions(
                     continue
                 if retry_model or upstream_status in _FALLBACK_STATUSES:
                     record_attempt(number, provider_name, provider_model, upstream_status, "fallback", error_msg, attempt_started_at, attempt_started_monotonic)
-                    last_error = f"{provider_name} returned {upstream_status}: {error_msg}"
+                    last_error = error_policy.status_diagnostic(upstream_status, error_msg) or error_policy.Diagnostic("provider_unavailable")
                     continue
 
                 record_attempt(number, provider_name, provider_model, upstream_status, "returned_error", error_msg, attempt_started_at, attempt_started_monotonic)
@@ -794,6 +824,8 @@ async def chat_completions(
                 raw_text = content.decode("utf-8", errors="replace")
                 first_response_at = datetime.utcnow().isoformat()
                 error_msg = _impl.provider_html_error(api_mode, raw_text)
+                if not _impl.looks_like_cloudflare_challenge(raw_text):
+                    return terminal_failure(error_policy.Diagnostic("invalid_provider_response"), action="invalid_response")
                 _impl.set_provider_cooldown(
                     endpoint, _impl.PROVIDER_TRANSIENT_COOLDOWN_SECONDS
                 )
@@ -808,6 +840,34 @@ async def chat_completions(
                 last_error = f"{provider_name} returned HTML challenge: {error_msg}"
                 continue
 
+            # Some OpenAI-compatible servers return valid buffered JSON even
+            # when stream was requested. Keep the existing compatibility path,
+            # but validate it instead of treating arbitrary bytes as success.
+            if "application/json" in content_type.lower():
+                content = await response.aread()
+                quota.observe_body(quota_ticket, content)
+                await response.aclose()
+                if responses_mode:
+                    result = error_policy.responses_json(content)
+                    output_text = _impl.extract_response_text(result)
+                else:
+                    error_policy.chat_json(content)
+                    output_text = _impl.extract_output_from_body(content, content_type)
+                _impl.clear_provider_cooldown(endpoint)
+                if hasattr(_impl, "codex_note_success"):
+                    _impl.codex_note_success(endpoint)
+                record_attempt(number, provider_name, provider_model, 200, "success", None,
+                               attempt_started_at, attempt_started_monotonic)
+                first_at = datetime.utcnow().isoformat()
+                ended_at, first_ms, total_ms = timing(first_at)
+                _impl.insert_log(api_key_value, api_key_name, requested_model, requested_model,
+                    provider_name, provider_model, 200, started_at, first_at, ended_at,
+                    first_ms, total_ms, prompt_text, output_text, None, request_id=request_id)
+                if responses_mode:
+                    return StreamingResponse(_impl.sse_chat_chunks(provider_model, output_text),
+                                             media_type="text/event-stream")
+                return Response(content, media_type=content_type)
+
             reasoning.observe_dispatch(request, request_id, sent_effort, status=upstream_status)
             first_response_at: Optional[str] = None
             captured = bytearray()
@@ -820,7 +880,10 @@ async def chat_completions(
                 if first_response_at is None:
                     first_response_at = datetime.utcnow().isoformat()
 
+            completion = error_policy.SSECompletion("responses" if responses_mode else "chat")
+
             def capture(chunk: bytes) -> None:
+                completion.feed(chunk)
                 quota.observe_bytes(quota_ticket, chunk)
                 if len(captured) < 12000:
                     captured.extend(chunk[: 12000 - len(captured)])
@@ -847,6 +910,7 @@ async def chat_completions(
                             on_upstream_bytes=capture,
                         ):
                             yield out
+                    completion.finish()
                     stream_outcome = "completed"
                 except asyncio.CancelledError:
                     stream_error = "Stream cancelled by client"
@@ -914,17 +978,27 @@ async def chat_completions(
             )
 
         except asyncio.CancelledError:
-            shadow_finish("stream_cancelled")
+            from anyio import CancelScope
+            with CancelScope(shield=True):
+                if response is not None:
+                    await response.aclose()
+                diagnostic = error_policy.Diagnostic("client_cancelled")
+                record_attempt(number, provider_name, provider_model, 499, "stream_cancelled",
+                               diagnostic, attempt_started_at, attempt_started_monotonic)
+                ended_at, first_ms, total_ms = timing()
+                _impl.insert_log(api_key_value, api_key_name, requested_model, requested_model,
+                    provider_name, provider_model, 499, started_at, None, ended_at, first_ms,
+                    total_ms, prompt_text, None, diagnostic, request_id=request_id, stream_outcome="cancelled")
             raise
         except ComputeQueueError as exc:
             last_queue_error = exc
-            last_error = str(exc.detail)
+            last_error = error_policy.queue(exc.reason)
             record_attempt(number, provider_name, provider_model, exc.status_code,
                            "compute_queue_skip", last_error,
                            attempt_started_at, attempt_started_monotonic)
             continue
         except ComputeInferenceError as exc:
-            error_msg = str(exc)
+            error_msg = error_policy.Diagnostic("execution_uncertain" if exc.outcome == "uncertain" else "invalid_provider_response")
             record_attempt(number, provider_name, provider_model, exc.status_code,
                            "compute_no_retry", error_msg, attempt_started_at, attempt_started_monotonic)
             ended_at, first_ms, total_ms = timing()
@@ -932,30 +1006,45 @@ async def chat_completions(
                              provider_name, provider_model, exc.status_code, started_at, None,
                              ended_at, first_ms, total_ms, prompt_text, None, error_msg,
                              request_id=request_id)
-            raise HTTPException(exc.status_code, error_msg,
+            raise HTTPException(exc.status_code, str(exc),
                                 headers={"X-Request-ID":request_id,"X-Compute-Error":exc.reason}) from exc
+        except HTTPException as exc:
+            if response is not None:
+                await response.aclose()
+            code = "privacy_restricted" if exc.status_code == 403 else "invalid_request" if exc.status_code == 400 else "worker_unavailable"
+            return terminal_failure(error_policy.Diagnostic(code), exc.status_code, action="returned_error")
+        except error_policy.InvalidProviderResponse:
+            if response is not None:
+                await response.aclose()
+            return terminal_failure(error_policy.Diagnostic("invalid_provider_response"), action="invalid_response")
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
-            if compute_returned:
-                raise HTTPException(502, "Compute result processing failed; not retried") from exc
             if response is not None:
                 await response.aclose()
-            error_msg = f"{provider_name} failed: {_impl.format_provider_exception(exc)}"
-            _impl.set_provider_cooldown(
-                endpoint, _impl.PROVIDER_TIMEOUT_COOLDOWN_SECONDS
-            )
-            record_attempt(number, provider_name, provider_model, 502, "fallback_exception", error_msg, attempt_started_at, attempt_started_monotonic,
-                           health_category="timeout" if isinstance(exc, httpx.TimeoutException) else "network")
-            last_error = error_msg
+            _impl.set_provider_cooldown(endpoint, _impl.PROVIDER_TIMEOUT_COOLDOWN_SECONDS)
+            category = "timeout" if isinstance(exc, httpx.TimeoutException) else "network"
+            diagnostic = error_policy.transport(exc, received_response or compute_returned or endpoint.get("api_mode") == "compute_worker")
+            if diagnostic.code == "execution_uncertain":
+                return terminal_failure(diagnostic, health_category=category)
+            record_attempt(number, provider_name, provider_model, 502, "fallback_exception",
+                           diagnostic, attempt_started_at, attempt_started_monotonic, health_category=category)
+            last_error = diagnostic
             continue
-        except Exception as exc:
-            if compute_returned:
-                raise HTTPException(502, "Compute result processing failed; not retried") from exc
+        except Exception:
             if response is not None:
                 await response.aclose()
-            error_msg = f"{provider_name} unexpected error: {exc}"
-            record_attempt(number, provider_name, provider_model, 502, "fallback_exception", error_msg, attempt_started_at, attempt_started_monotonic)
-            last_error = error_msg
-            continue
+            code = "execution_uncertain" if dispatch_started or compute_returned else "internal_error"
+            return terminal_failure(error_policy.Diagnostic(code), action="uncertain_no_retry" if code == "execution_uncertain" else "internal_error")
+
+    rejection = error_policy.aggregate_preflight(preflight_errors, attempt_no)
+    if rejection is not None:
+        final_status = error_policy.public_status(rejection)
+        ended_at, first_ms, total_ms = timing()
+        _impl.insert_log(api_key_value, api_key_name, requested_model, requested_model,
+                        provider_name, provider_model, final_status, started_at, None,
+                        ended_at, first_ms, total_ms, prompt_text, None, rejection, request_id=request_id)
+        return _impl.JSONResponse({"detail": str(rejection), "error": {
+            "message": str(rejection), **rejection.metadata()}}, status_code=final_status,
+            headers={"X-Request-ID": request_id})
 
     if first_client_error is not None:
         client_status, content, content_type, provider_name, provider_model, error_msg, first_response_at = first_client_error
@@ -983,7 +1072,7 @@ async def chat_completions(
 
     ended_at, first_ms, total_ms = timing(None)
     last_endpoint = endpoints[-1] if endpoints else {}
-    queue_failed = last_queue_error is not None and last_error == str(last_queue_error.detail)
+    queue_failed = last_queue_error is not None and last_error == error_policy.queue(last_queue_error.reason)
     unsupported = reasoning_skips > 0 and reasoning_skips == attempt_no
     retry = quota_retry(requested_model, payload) if quota_retry and not queue_failed else None
     if retry is not None:
@@ -1002,6 +1091,8 @@ async def chat_completions(
                          message, request_id=request_id, retry_after_seconds=delay)
         return _impl.JSONResponse({"error": {"message": message, "code": "rate_limit_exceeded"}},
                                   status_code=429, headers={"Retry-After": str(delay)})
+    if unsupported:
+        last_error = error_policy.Diagnostic("unsupported_feature")
     final_status = 422 if unsupported else last_queue_error.status_code if queue_failed else 502
     _impl.insert_log(
         api_key_value, api_key_name, requested_model, requested_model,
@@ -1014,6 +1105,10 @@ async def chat_completions(
         last_queue_error.headers={**(last_queue_error.headers or {}),"X-Request-ID":request_id,
                                   "X-Compute-Error":last_queue_error.reason}
         raise last_queue_error
+    if isinstance(last_error, error_policy.Diagnostic):
+        return _impl.JSONResponse({"detail": str(last_error), "error": {
+            "message": str(last_error), **last_error.metadata()}},
+            status_code=final_status, headers={"X-Request-ID": request_id})
     raise HTTPException(
         status_code=final_status,
         detail=last_error or "All provider endpoints failed",

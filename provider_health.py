@@ -40,8 +40,10 @@ def classify_attempt(action, status, health_category=None):
         return "skipped"
     if action == "stream_cancelled":
         return "cancelled"
-    if action == "stream_error":
+    if action in ("stream_error", "invalid_response"):
         return "failed"
+    if action == "uncertain_no_retry":
+        return "uncertain"
     if action == "success":
         return "success" if type(status) is int and 200 <= status < 300 else "unknown"
     if action == "fallback_exception":

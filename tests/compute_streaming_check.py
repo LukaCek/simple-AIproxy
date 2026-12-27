@@ -28,9 +28,10 @@ def test_true_streaming_production_route(tmp_path, monkeypatch):
                  "node_id": "fake", "model": "qwen35-2b-q4", "allow_private": False}]
 
     async def fake_forward(endpoint, payload, *, request_id=None, candidates=None,
-                           on_selected=None, disconnected=None):
+                           on_selected=None, disconnected=None, queue_timeout=None, allow_prefetch=True):
         assert candidates == [endpoint]
         assert callable(disconnected)
+        assert 0 < queue_timeout <= 300 and allow_prefetch
         on_selected(endpoint)
         seen.append((endpoint["model"], payload.get("aiproxy_visibility"), payload["messages"]))
         async def produce():
@@ -85,9 +86,10 @@ def test_compute_stream_error_is_not_logged_as_success(tmp_path, monkeypatch):
         return []
 
     async def fake_forward(endpoint, payload, *, request_id=None, candidates=None,
-                           on_selected=None, disconnected=None):
+                           on_selected=None, disconnected=None, queue_timeout=None, allow_prefetch=True):
         assert candidates == [endpoint]
         assert callable(disconnected)
+        assert 0 < queue_timeout <= 300 and allow_prefetch
         on_selected(endpoint)
         async def produce():
             yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'

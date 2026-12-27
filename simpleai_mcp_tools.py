@@ -156,7 +156,17 @@ def _read_safe(value: object, limit: int = 120) -> str:
     return s
 
 
+def _error_metadata(value):
+    import error_policy
+    diagnostic = error_policy.stored(value)
+    return {"error_diagnostic": diagnostic.metadata()} if diagnostic is not None else {}
+
+
 def _code(value: object, *, status_code: int | None = None) -> str:
+    import error_policy
+    diagnostic = error_policy.stored(value)
+    if diagnostic is not None:
+        return diagnostic.code
     # Prefer the actual HTTP status over untrusted provider error text.
     # A body saying "unknown" must never hide a real upstream HTTP 429.
     if status_code == 429:
@@ -468,6 +478,7 @@ def _logs(core, args) -> list[dict]:
         "total_ms": r["total_ms"], "created_at": r["created_at"],
         **({key: r[key] for key in ("retry_after_seconds", "retry_at_utc", "quota_limit", "quota_retry_stage")}
            if r["retry_after_seconds"] is not None else {}),
+        **_error_metadata(r["error"]),
         "error_category": (
             "stream_cancelled" if r["stream_outcome"] == "cancelled" else
             "stream_interrupted" if r["stream_outcome"] == "interrupted" else
@@ -497,6 +508,7 @@ def _attempts(core, args) -> list[dict]:
              "provider_model":_read_safe(r["provider_model"]),
              "status_code":r["status_code"],"action":_read_safe(r["action"]),
              **{key: r[key] for key in ATTEMPT_FIELDS},
+             **_error_metadata(r["error"]),
              "error_category":(
                  "stream_cancelled" if r["action"] == "stream_cancelled" else
                  "stream_interrupted" if r["action"] == "stream_error" else
@@ -580,9 +592,14 @@ async def _playground(core, app, args) -> dict:
         except ValueError:
             body={}
         if response.status_code != 200:
+            import error_policy
+            info = body.get("error") if isinstance(body,dict) else None
+            code = info.get("code") if isinstance(info,dict) else None
+            diagnostic = error_policy.Diagnostic(code, **{k:v for k,v in info.items() if k != "code"}) if isinstance(code,str) and code in error_policy.MESSAGES else None
             return {"status_code":response.status_code,"model":model,
                     "elapsed_ms":int((time.monotonic()-start)*1000),
-                    "error_category":_code(body.get("detail") if isinstance(body,dict) else "")}
+                    "error_category":diagnostic.code if diagnostic else _code(body.get("detail") if isinstance(body,dict) else ""),
+                    **({"error_diagnostic":diagnostic.metadata()} if diagnostic else {})}
         choices = body.get("choices",[]) if isinstance(body,dict) else []
         text = ""
         if choices and isinstance(choices[0],dict):

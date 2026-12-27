@@ -13,6 +13,7 @@ from datetime import datetime
 from urllib.parse import urlencode
 
 import httpx
+import error_policy
 from fastapi import Depends, Form, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
@@ -267,6 +268,7 @@ async def synthesize(request: Request, api_key_record=Depends(_impl.validate_api
     first_response = None
     status, error = 502, "Speech provider failed"
     body = bytearray()
+    diagnosis = None
     try:
         if _impl.http_client is None:
             raise HTTPException(503, "Speech client unavailable")
@@ -284,6 +286,7 @@ async def synthesize(request: Request, api_key_record=Depends(_impl.validate_api
             if not 200 <= upstream.status_code < 300:
                 code = upstream.status_code
                 status = code if code in {400, 413, 422, 429} else 502
+                diagnosis = error_policy.status_diagnostic(code, "") or error_policy.Diagnostic("provider_unavailable")
                 error = f"Speech provider returned HTTP {code}"
                 raise HTTPException(status, error)
             media_type = upstream.headers.get("content-type", "").split(";", 1)[0].strip().lower()
@@ -291,31 +294,37 @@ async def synthesize(request: Request, api_key_record=Depends(_impl.validate_api
             if is_google:
                 allowed = {"application/json"}
             if media_type not in allowed:
+                diagnosis = error_policy.Diagnostic("invalid_provider_response")
                 raise HTTPException(502, "Speech provider returned unexpected content type")
             async for chunk in upstream.aiter_bytes():
                 if chunk and first_response is None:
                     first_response = (datetime.utcnow().isoformat(), (time.monotonic() - t0) * 1000)
                 limit = ((MAX_OUTPUT_BYTES + 2) // 3) * 4 + 4096 if is_google else MAX_OUTPUT_BYTES
                 if len(body) + len(chunk) > limit:
+                    diagnosis = error_policy.Diagnostic("invalid_provider_response")
                     raise HTTPException(502, "Speech provider output exceeds proxy limit")
                 body.extend(chunk)
             if is_google:
                 body = google_speech.decode_response(body, MAX_OUTPUT_BYTES)
             if not valid_audio(body, fmt):
+                diagnosis = error_policy.Diagnostic("invalid_provider_response")
                 raise HTTPException(502, "Speech provider returned invalid audio")
         status, error = 200, None
         return Response(bytes(body), media_type=MIME_TYPES[fmt], headers={"Cache-Control": "no-store", "X-Request-ID": request_id})
-    except (TimeoutError, httpx.TimeoutException):
+    except (TimeoutError, httpx.TimeoutException) as exc:
+        diagnosis = error_policy.transport(exc)
         status, error = 504, "Speech provider timed out"
         raise HTTPException(status, error) from None
-    except httpx.HTTPError:
+    except httpx.HTTPError as exc:
+        diagnosis = error_policy.transport(exc)
         status, error = 502, "Speech provider connection failed"
         raise HTTPException(status, error) from None
     except HTTPException as exc:
         status, error = exc.status_code, str(exc.detail)
         raise
     except Exception:
+        diagnosis = error_policy.Diagnostic("execution_uncertain")
         status, error = 502, "Speech provider failed"
         raise HTTPException(status, error) from None
     finally:
-        safe_log(api_key_record, provider["name"], model["id"], status, request_id, started, t0, first_response, error)
+        safe_log(api_key_record, provider["name"], model["id"], status, request_id, started, t0, first_response, diagnosis or error)

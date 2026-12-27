@@ -1,6 +1,6 @@
 services:
   llm-proxy:
-    image: ghcr.io/lukacek/simple-aiproxy:latest
+    image: ${SIMPLEAI_PROXY_IMAGE:-ghcr.io/lukacek/simple-aiproxy:latest}
     container_name: llm-proxy
     restart: unless-stopped
     env_file:

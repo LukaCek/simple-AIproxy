@@ -33,7 +33,6 @@ The workflow:
 - logs in to GHCR using `GITHUB_TOKEN`,
 - builds `linux/amd64` and `linux/arm64`, and
 - pushes:
-  - `ghcr.io/lukacek/simple-aiproxy:latest`
   - `ghcr.io/lukacek/simple-aiproxy:<COMMIT_SHA>`
 
 GitHub Actions cache is used for Docker layers.
@@ -46,19 +45,17 @@ The workflow first copies these tracked files to the server `DEPLOY_PATH`:
 
 - `server_deployment/docker-compose.yml`
 - `server_deployment/update.sh`
+- `server_deployment/backup_release.py`
+- `server_deployment/check_release.py`
 
-It then connects over SSH, runs `./update.sh`, and treats the deployment as
-failed if the script does not complete successfully.
+It then connects over SSH and passes the exact commit via EXPECTED_COMMIT_SHA to
+update.sh. After all live checks pass, the workflow promotes that commit to latest.
 
-`update.sh`:
-
-1. ensures the persistent `cache/` directory exists,
-2. pulls the latest image,
-3. recreates/updates the container,
-4. verifies FastAPI from inside the container,
-5. authenticates to `/admin/config` and verifies that the
-   **Free provider API keys** UI is present, and
-6. prunes dangling Docker images.
+The script locks releases, pulls the exact tested image, waits for tracked active
+requests, takes a private verified SQLite/config snapshot, replaces only the proxy,
+verifies local and public health, and rolls back only if the existing database is
+compatible. See [Safe releases](server_deployment/RELEASE.md) for all gates,
+legacy first-rollout limitations and manual recovery.
 
 ### 4. Deployment report
 
@@ -99,7 +96,7 @@ update.sh
 ```
 
 The workflow overwrites only the tracked deployment copies of
-`docker-compose.yml` and `update.sh`. It does **not** replace `app.db`,
+`docker-compose.yml`, `update.sh` and the two release helper scripts. It does **not** replace `app.db`,
 `config.yml`, `.env`, or the registry cache.
 
 See `server_deployment/PRODUCTION_SETUP.md` for initial server setup.
@@ -127,7 +124,7 @@ Copy the starter files once:
 
 ```bash
 scp server_deployment/docker-compose.yml ubuntu@<SERVER>:/home/ubuntu/docker/simple-AIproxy/
-scp server_deployment/update.sh ubuntu@<SERVER>:/home/ubuntu/docker/simple-AIproxy/
+scp server_deployment/update.sh server_deployment/backup_release.py server_deployment/check_release.py ubuntu@<SERVER>:/home/ubuntu/docker/simple-AIproxy/
 scp server_deployment/.env.example ubuntu@<SERVER>:/home/ubuntu/docker/simple-AIproxy/.env
 scp server_deployment/config.production.example.yml ubuntu@<SERVER>:/home/ubuntu/docker/simple-AIproxy/config.yml
 ```
@@ -164,10 +161,11 @@ required.
 
 ## Manual deployment/smoke test
 
-From the production directory:
+For a new installation with no previous image, start the verified image using
+Docker Compose first. For an existing installation, from the production directory:
 
 ```bash
-./update.sh
+EXPECTED_COMMIT_SHA=<VERIFIED_FULL_COMMIT_SHA> ./update.sh
 ```
 
 The script itself performs both FastAPI and authenticated Admin Config checks.
@@ -223,8 +221,8 @@ Verify:
 ```bash
 ssh -p <DEPLOY_PORT> <DEPLOY_USER>@<DEPLOY_HOST>
 cd /home/ubuntu/docker/simple-AIproxy
-docker compose config
-./update.sh
+docker compose config --quiet
+EXPECTED_COMMIT_SHA=<VERIFIED_FULL_COMMIT_SHA> ./update.sh
 ```
 
 Because `update.sh` verifies both FastAPI and `/admin/config`, a failure can
@@ -241,8 +239,7 @@ the server's GHCR login.
 
 - Production currently enforces a `512m` container memory limit.
 - `app.db` and `cache/` are bind-mounted and survive container recreation.
-- `update.sh` timestamps use the production server's configured local
-  timezone; they are not explicitly forced to UTC.
+- `update.sh` timestamps and release snapshot metadata use UTC.
 - The deployment workflow deliberately does not copy a git-tracked production
   `config.yml` or `.env`, preventing CI from overwriting server-side
   credentials.

@@ -28,6 +28,7 @@
   }
   @media(prefers-reduced-motion:reduce) { .groups-chevron { transition:none; } }
 </style>
+{% include "_routing_health.html" %}
 {% macro reasoning_fields(policy) %}
   {% set policy = policy or {} %}
   <div class="grid gap-2 sm:grid-cols-2 text-sm">

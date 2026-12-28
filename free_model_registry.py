@@ -16,7 +16,7 @@ import sqlite3
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 from fastapi import Depends, Form, HTTPException, Request, status
@@ -517,6 +517,18 @@ def _stored_record_complete(provider: Mapping[str, Any], record: Mapping[str, An
     return bool(_stored_account_id(record))
 
 
+def _catalog_signup_url(value: Any) -> str:
+    """Only show HTTPS registration links from the informational catalog."""
+    url = str(value or "").strip()
+    try:
+        parts = urlsplit(url)
+        if parts.scheme == "https" and parts.hostname and not parts.username and not parts.password:
+            return url
+    except ValueError:
+        pass
+    return ""
+
+
 def provider_statuses(impl: Any, registry: dict[str, Any] | None) -> list[dict[str, Any]]:
     if registry is None:
         return []
@@ -557,6 +569,13 @@ def provider_statuses(impl: Any, registry: dict[str, Any] | None) -> list[dict[s
             and model.get("include_in_default_group") is True
             and model.get("id")
         ]
+        catalog_models = [
+            str(model.get("id"))
+            for model in provider.get("models", [])
+            if isinstance(model, dict)
+            and model.get("enabled") is not False
+            and model.get("id")
+        ]
         configured_count = len(stored_for_provider) + (1 if env_configured else 0)
         statuses.append(
             {
@@ -571,6 +590,8 @@ def provider_statuses(impl: Any, registry: dict[str, Any] | None) -> list[dict[s
                 "account_id_env": account_env,
                 "account_id_required": bool(account_env),
                 "models": default_models,
+                "catalog_models": catalog_models,
+                "catalog_signup_url": _catalog_signup_url(provider.get("signup_url")),
                 "signup_url": str(provider.get("signup_url") or ""),
                 "free_tier_type": str(free_tier.get("type") or "unknown"),
                 "free_tier_summary": str(free_tier.get("summary") or ""),

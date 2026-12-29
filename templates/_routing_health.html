@@ -1,0 +1,110 @@
+<style>
+  .rh-report { display:grid; gap:8px; margin-bottom:16px; }
+  .rh-group { border:1px solid var(--line); border-radius:12px; min-width:0; overflow-wrap:anywhere; }
+  .rh-group summary { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:10px 12px; cursor:pointer; }
+  .rh-group summary strong { flex:1 1 160px; }
+  .rh-state { border-radius:999px; padding:2px 8px; font-size:11px; font-weight:600; border:1px solid currentColor; }
+  .rh-state[data-state=READY] { color:#65c99b; }
+  .rh-state[data-state=DEGRADED], .rh-state[data-state=WAITING] { color:#e7ad62; }
+  .rh-state[data-state=INVALID], .rh-state[data-state=UNAVAILABLE] { color:#f58a8a; }
+  .rh-state[data-state=UNKNOWN] { color:#b0b0b0; }
+  .rh-detail { display:grid; gap:8px; padding:8px 12px 12px; border-top:1px solid var(--line); }
+  .rh-detail ul { margin:0; padding-left:18px; list-style:disc; }
+  .rh-detail li { margin-bottom:4px; }
+  .rh-profile { border:1px solid var(--line); border-radius:8px; padding:8px; }
+  .rh-profiles { display:grid; gap:8px; grid-template-columns:repeat(auto-fit,minmax(min(100%, 240px),1fr)); }
+</style>
+<section class="rounded-3xl border border-slate-200 bg-white p-4 sm:p-6 shadow-sm rh-report" aria-labelledby="rh-title">
+  <div class="flex flex-wrap gap-3 justify-between items-center">
+    <div>
+      <h2 id="rh-title" class="text-xl font-semibold">Routing health</h2>
+      <p class="text-sm text-slate-500">Passive eligibility for chat and speech-to-text groups. No provider requests or automatic repairs.</p>
+    </div>
+    <button id="rh-refresh" type="button" class="rounded-xl border px-3 py-2 text-sm">Refresh</button>
+  </div>
+  <p id="rh-status" class="text-xs text-slate-500" role="status" aria-live="polite">Checking group health…</p>
+  <div id="rh-groups" class="rh-report" aria-label="Group health"></div>
+  <p class="text-xs text-slate-500">Private/public refers to Compute worker consent. Existing cloud routes are unchanged. READY is not proof of a successful live inference.</p>
+</section>
+<script>
+(() => {
+  const box = document.getElementById('rh-groups');
+  const status = document.getElementById('rh-status');
+  const refresh = document.getElementById('rh-refresh');
+  const make = (tag, text, className) => {
+    const node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    if (className) node.className = className;
+    return node;
+  };
+  const badge = (visibility, state) => {
+    const node = make('span', visibility + ': ' + state, 'rh-state');
+    node.dataset.state = state;
+    return node;
+  };
+  const issues = (items) => {
+    const ul = make('ul', undefined, 'text-xs');
+    for (const item of items) {
+      const li = make('li');
+      li.append(make('strong', item.code.replaceAll('_', ' ') + ' — '),
+                document.createTextNode(item.path.join(' → ') + '. ' + item.suggestion));
+      ul.append(li);
+    }
+    return ul;
+  };
+  function render(report) {
+    const open = new Set([...box.querySelectorAll('details[open]')].map(e => e.dataset.key));
+    const fragment = document.createDocumentFragment();
+    for (const group of report.groups) {
+      const details = make('details', undefined, 'rh-group');
+      details.dataset.key = group.kind + ':' + group.name;
+      details.open = open.has(details.dataset.key);
+      const header = make('summary');
+      header.append(make('strong', group.name), make('span', group.kind === 'chat' ? 'Chat' : 'STT', 'text-xs text-slate-500'));
+      const content = make('div', undefined, 'rh-detail');
+      if (group.queue_wait_seconds !== null && group.kind === 'chat')
+        content.append(make('p', 'Compute admission budget: ' + group.queue_wait_seconds + ' s', 'text-xs text-slate-500'));
+      if (group.issues.length) content.append(issues(group.issues));
+      const profiles = make('div', undefined, 'rh-profiles');
+      for (const visibility of ['private', 'public']) {
+        const profile = group.profiles[visibility];
+        header.append(badge(visibility, profile.status));
+        const panel = make('div', undefined, 'rh-profile');
+        panel.append(make('strong', visibility.charAt(0).toUpperCase()+visibility.slice(1)),
+          make('p', profile.ready + ' ready · ' + profile.waiting + ' waiting · ' + profile.unavailable + ' unavailable · ' + profile.unknown + ' unknown', 'text-xs text-slate-500'));
+        if (profile.issues.length) panel.append(issues(profile.issues));
+        if (profile.candidates.length) {
+          const ul = make('ul', undefined, 'text-xs');
+          for (const candidate of profile.candidates) {
+            const caps = Object.entries(candidate.capabilities || {}).map(([k,v]) => k+': '+String(v)).join(', ');
+            ul.append(make('li', (candidate.worker || candidate.provider) + ' / ' + candidate.model + ' — ' + candidate.state + (caps ? ' ('+caps+')' : '')));
+          }
+          panel.append(ul);
+        }
+        profiles.append(panel);
+      }
+      content.append(profiles);
+      details.append(header,content);
+      fragment.append(details);
+    }
+    box.replaceChildren(fragment);
+    status.textContent = report.groups.length + ' groups checked · ' + new Date(report.generated_at).toLocaleTimeString() + ' · refreshes every 60 s';
+  }
+  async function check() {
+    if (refresh.disabled) return;
+    refresh.disabled = true;
+    try {
+      const response = await fetch('/admin/api/routing-health', {credentials:'same-origin',cache:'no-store'});
+      if (!response.ok) throw new Error('Health report unavailable');
+      const report = await response.json();
+      render(report);
+    } catch (error) {
+      box.replaceChildren();
+      status.textContent = 'Health report unavailable. Retry to get a fresh result.';
+    } finally { refresh.disabled = false; }
+  }
+  refresh.addEventListener('click', check);
+  check();
+  setInterval(check, 60000);
+})();
+</script>

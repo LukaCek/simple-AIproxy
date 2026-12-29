@@ -51,6 +51,10 @@ _quota_manager.install(_impl)
 import adaptive_router as _adaptive_router
 _adaptive_router.install(_impl)
 
+# Passive routing-group health; does not execute inference or alter groups.
+import routing_health as _routing_health
+_routing_health.install(_impl, _compute_plane)
+
 # Optional remote MCP lives on the existing HTTPS proxy host, no extra port.
 # Access is deny-by-default until a separate MCP token is generated.
 import simpleai_mcp as _simpleai_mcp

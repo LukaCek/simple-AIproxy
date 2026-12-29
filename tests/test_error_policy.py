@@ -65,9 +65,16 @@ class ErrorPolicyTests(unittest.TestCase):
             self.assertEqual(b.options()["queue_timeout"],600)
             self.assertEqual(b.options()["queue_timeout"],300)
             self.assertEqual(b.options()["queue_timeout"],0)
-        self.assertEqual(ep.queue_budget(None,300,"other").options()["queue_timeout"],300)
-        self.assertEqual(ep.queue_budget(rp.parse({"max_queue_wait_seconds":10}),300,"hermes-main").options()["queue_timeout"],10)
-        self.assertEqual(ep.queue_budget(rp.parse({"profile":"fastest"}),300,"hermes-main").options()["queue_timeout"],0)
+        # Use the same deterministic clock for exact-duration assertions.
+        # Real monotonic timestamps can introduce floating-point cancellation.
+        with patch.object(rp.time,"monotonic",return_value=1000):
+            self.assertEqual(ep.queue_budget(None,300,"other").options()["queue_timeout"],300)
+            self.assertEqual(ep.queue_budget(rp.parse({"profile":"fastest"}),300,"hermes-main").options()["queue_timeout"],0)
+        with patch.object(rp.time,"monotonic",side_effect=[1000,1005,1010]):
+            b=ep.queue_budget(rp.parse({"max_queue_wait_seconds":10}),300,"hermes-main")
+            self.assertEqual(b.options()["queue_timeout"],10)
+            self.assertEqual(b.options()["queue_timeout"],5)
+            self.assertEqual(b.options()["queue_timeout"],0)
 
     def test_valid_json(self):
         for body in (b'{"choices":[{"message":{"content":"hi"}}]}',

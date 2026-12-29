@@ -153,7 +153,7 @@ async def delete_transcription_group(name: str = Form(...)) -> RedirectResponse:
     return RedirectResponse("/admin/groups?" + urlencode({"message": f"Deleted speech-to-text group: {name}"}), 303)
 
 
-def resolve_transcription_group(name: str) -> list[dict[str, Any]] | None:
+def resolve_transcription_group(name: str, *, rotate: bool = True) -> list[dict[str, Any]] | None:
     with _impl.config_lock:
         group = (_impl.config_data.get("transcription_groups") or {}).get(name)
         if group is None:
@@ -167,7 +167,7 @@ def resolve_transcription_group(name: str) -> list[dict[str, Any]] | None:
         strategy = group.get("strategy", "fallback")
     if not endpoints:
         raise HTTPException(503, f"Transcription group '{name}' has no available members")
-    if strategy == "round_robin" and len(endpoints) > 1:
+    if rotate and strategy == "round_robin" and len(endpoints) > 1:
         key = ("transcription", name)
         with _impl.route_counters_lock:
             index = _impl.route_counters.get(key, 0) % len(endpoints)

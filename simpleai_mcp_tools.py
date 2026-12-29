@@ -51,6 +51,11 @@ TOOLS = [
     spec("ui_state", "Inspect the actual backend state powering the Compute Nodes, Groups, Providers and Playground pages; identify stale references and mismatches. Not a screenshot.", {}),
     spec("list_providers", "Read providers, Codex connection state, models and modes without keys, endpoints or OAuth credentials.", {}),
     spec("list_groups", "Read chat and speech-to-text routing groups with strategies and members without credentials.", {}),
+    spec("list_group_health", "Read passive eligibility of all configured chat and transcription groups, separate private/public states. Does not send inference or edit configuration.",
+         {"offset":bounded("Pagination offset",low=0,top=10000), "limit":bounded("Maximum group summaries",top=100)}),
+    spec("get_group_health", "Read a single group's passive routing diagnostics, candidate states and manual repair suggestions.",
+         {"group":string("Exact group name from list_group_health",maxlen=160),
+          "kind":{"type":"string","enum":["chat","transcription"]}},("group",)),
     spec("list_models", "Show provider, routing-group and dynamic GGUF model catalog, policy and real worker availability.", {}),
     spec("list_workers", "List all registered workers, current health, resource caps, model test outcomes and trust flags.", {}),
     spec("get_worker", "Inspect one worker's model tests, capabilities, hardware limits and online status.", {"node_id": string("Worker UUID, as returned by list_workers", maxlen=48)}, ("node_id",)),
@@ -685,7 +690,8 @@ async def execute(name: str, args: dict, app) -> dict:
         import quota_manager
         import adaptive_router
         import routing_preferences
-        return {"status":"ok","service":"SimpleAI Proxy","routing_preferences":routing_preferences.status(core),"adaptive_routing":adaptive_router.status(),"compute_queue":compute.queue_status(),"quota_management":quota_manager.status(),"time_utc":datetime.now(timezone.utc).isoformat(),
+        import routing_health
+        return {"routing_health":routing_health.summary(),"status":"ok","service":"SimpleAI Proxy","routing_preferences":routing_preferences.status(core),"adaptive_routing":adaptive_router.status(),"compute_queue":compute.queue_status(),"quota_management":quota_manager.status(),"time_utc":datetime.now(timezone.utc).isoformat(),
                 "registered_workers":len(nodes),"online_workers":sum(n["online"] for n in nodes),
                 "models":len(compute.CATALOG),"groups":len(_groups(core)),
                 "providers":len(_providers(core)),
@@ -698,6 +704,31 @@ async def execute(name: str, args: dict, app) -> dict:
                 "mcp_access":"separate revocable scoped credentials; no secret export"}
     if name == "list_providers": return {"providers":_providers(core)}
     if name == "list_groups": return {"groups":_groups(core),"transcription_groups":_transcription_groups()}
+    if name in ("list_group_health", "get_group_health"):
+        import routing_health
+        if name == "list_group_health":
+            offset, limit = args.get("offset", 0), args.get("limit", 50)
+            if type(offset) is not int or not 0 <= offset <= 10000 or type(limit) is not int or not 1 <= limit <= 100:
+                raise ValueError("Invalid group health pagination")
+        else:
+            group, kind = args["group"], args.get("kind")
+            if not isinstance(group, str) or not 1 <= len(group) <= 160 or kind not in (None, "chat", "transcription"):
+                raise ValueError("Invalid group health selector")
+        report = await routing_health.read(core, compute)
+        entries = report["groups"]
+        if name == "get_group_health":
+            found = [g for g in entries if g["name"] == group and (kind is None or g["kind"] == kind)]
+            if len(found) != 1:
+                raise ValueError("Group not found or ambiguous; specify chat or transcription")
+            return {**{k:v for k,v in report.items() if k != "groups"}, "group":found[0]}
+        page = entries[offset:offset+limit]
+        return {**{k:v for k,v in report.items() if k != "groups"}, "total_groups":len(entries),
+                "next_offset": offset+limit if offset+limit < len(entries) else None,
+                "groups":[{"name":g["name"], "kind":g["kind"], "queue_wait_seconds":g["queue_wait_seconds"],
+                           "issue_count":len(g["issues"]),
+                           "profiles":{v:{**{k:x for k,x in p.items() if k not in ("candidates","issues")},
+                                          "issue_count":len(p["issues"])}
+                                       for v,p in g["profiles"].items()}} for g in page]}
     if name == "list_workers": return {"workers":_workers(core,compute)}
     if name == "get_worker":
         found=next((n for n in _workers(core,compute) if n["id"]==args.get("node_id")),None)

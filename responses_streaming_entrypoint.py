@@ -116,6 +116,7 @@ async def responses_to_chat_sse(
     on_first: Optional[Callable[[], None]] = None,
     on_upstream_bytes: Optional[Callable[[bytes], None]] = None,
     on_text: Optional[Callable[[str], None]] = None,
+    show_playground_reasoning: bool = False,
 ) -> AsyncIterator[bytes]:
     """Translate Responses SSE to Chat Completions SSE incrementally.
 
@@ -137,6 +138,7 @@ async def responses_to_chat_sse(
     tool_states: dict[str, dict[str, Any]] = {}
     next_tool_index = 0
     saw_tool_call = False
+    terminal_reason = None
     upstream_iter = response.aiter_bytes().__aiter__()
     pending: Optional[asyncio.Task[bytes]] = asyncio.create_task(anext(upstream_iter))
 
@@ -193,12 +195,25 @@ async def responses_to_chat_sse(
         }
 
     async def handle_event(raw_event: str) -> AsyncIterator[bytes]:
-        nonlocal saw_tool_call
+        nonlocal saw_tool_call, terminal_reason
         event_name, event = _sse_event(raw_event)
         if event is None:
             return
         event_type = str(event.get("type") or event_name or "")
 
+        if event_type == "response.incomplete":
+            response_data = event.get("response") or {}
+            details = response_data.get("incomplete_details") or {}
+            terminal_reason = "length" if details.get("reason") == "max_output_tokens" else "incomplete"
+            return
+        if event_type in ("response.reasoning_text.delta", "response.reasoning_summary_text.delta"):
+            # Don't expose or reconstruct hidden reasoning. Admin UI can show
+            # explicit provider-returned text with a distinguishable label.
+            delta = event.get("delta")
+            if show_playground_reasoning and isinstance(delta, str) and delta:
+                field = "reasoning_summary" if event_type == "response.reasoning_summary_text.delta" else "reasoning_content"
+                yield _chat_chunk(model, chunk_id, created, {field: delta})
+            return
         if event_type == "response.output_text.delta":
             delta = event.get("delta")
             if isinstance(delta, str) and delta:
@@ -208,7 +223,13 @@ async def responses_to_chat_sse(
             return
 
         if event_type == "response.content_part.delta":
-            delta = _content_part_text(event.get("delta"))
+            part = event.get("delta")
+            if show_playground_reasoning and isinstance(part, dict) and part.get("type") in ("reasoning_text", "summary_text", "reasoning_summary_text"):
+                delta = _content_part_text(part)
+                if delta:
+                    yield _chat_chunk(model, chunk_id, created, {"reasoning_content" if part.get("type") == "reasoning_text" else "reasoning_summary": delta})
+                return
+            delta = _content_part_text(part)
             if delta:
                 if on_text is not None:
                     on_text(delta)
@@ -309,7 +330,7 @@ async def responses_to_chat_sse(
                 yield converted
 
         completion.finish()
-        finish_reason = "tool_calls" if saw_tool_call else "stop"
+        finish_reason = terminal_reason or ("tool_calls" if saw_tool_call else "stop")
         yield _chat_chunk(model, chunk_id, created, {}, finish_reason=finish_reason)
         yield b"data: [DONE]\n\n"
     finally:
@@ -661,8 +682,8 @@ async def _stream_chat_response(request, payload, api_key_record, *, playground_
                                            200, action, stream_error,
                                            attempt_started_at, attempt_started_monotonic)
                             try:
-                                output_text = _impl.extract_response_text_from_sse(
-                                    bytes(text_capture)
+                                output_text = _impl.extract_output_from_body(
+                                    bytes(text_capture), "text/event-stream"
                                 )
                             except (ValueError, TypeError):
                                 output_text = ""
@@ -881,7 +902,8 @@ async def _stream_chat_response(request, payload, api_key_record, *, playground_
                 await response.aclose()
                 if responses_mode:
                     result = error_policy.responses_json(content)
-                    output_text = _impl.extract_response_text(result)
+                    output_text = (_impl.playground_visible_answer(content.decode("utf-8", errors="replace"))
+                                   if playground_target is not None else _impl.extract_response_text(result))
                 else:
                     error_policy.chat_json(content)
                     output_text = _impl.extract_output_from_body(content, content_type)
@@ -895,6 +917,22 @@ async def _stream_chat_response(request, payload, api_key_record, *, playground_
                 _impl.insert_log(api_key_value, api_key_name, requested_model, requested_model,
                     provider_name, provider_model, 200, started_at, first_at, ended_at,
                     first_ms, total_ms, prompt_text, output_text, None, request_id=request_id)
+                if responses_mode and playground_target is not None:
+                    # Preserve explicit buffered provider reasoning and real finish
+                    # status; do not pretend a buffered payload arrived in chunks.
+                    message = {"role": "assistant", "content": output_text}
+                    for item in result.get("output") or []:
+                        if not isinstance(item, dict) or item.get("type") != "reasoning":
+                            continue
+                        for field, part_type, dest in (("summary", "summary_text", "reasoning_summary"),
+                                                       ("content", "reasoning_text", "reasoning_content")):
+                            for part in item.get(field) or []:
+                                if isinstance(part, dict) and part.get("type") == part_type and isinstance(part.get("text"), str):
+                                    message[dest] = message.get(dest, "") + part["text"]
+                    finish = ("length" if (result.get("incomplete_details") or {}).get("reason") == "max_output_tokens"
+                              else "incomplete" if result.get("status") == "incomplete" else "stop")
+                    return playground_metadata(_impl.JSONResponse({"choices": [{"index": 0, "message": message,
+                                                        "finish_reason": finish}]}), "buffered")
                 if responses_mode:
                     return playground_metadata(StreamingResponse(_impl.sse_chat_chunks(provider_model, output_text),
                                              media_type="text/event-stream"), "buffered")
@@ -933,6 +971,7 @@ async def _stream_chat_response(request, payload, api_key_record, *, playground_
                             on_first=mark_first,
                             on_upstream_bytes=capture,
                             on_text=capture_text,
+                            show_playground_reasoning=playground_target is not None,
                         ):
                             yield out
                     else:
@@ -981,7 +1020,11 @@ async def _stream_chat_response(request, payload, api_key_record, *, playground_
                     if text_parts:
                         output_text = "".join(text_parts)
                     elif captured:
-                        if responses_mode:
+                        if responses_mode and playground_target is not None:
+                            # Never fall back to raw provider reasoning when
+                            # the Playground receives no final answer.
+                            output_text = ""
+                        elif responses_mode:
                             output_text = _impl.extract_response_text_from_sse(
                                 bytes(captured)
                             )
@@ -1159,6 +1202,7 @@ async def admin_playground_stream(
     aiproxy_visibility: str = Form("private"),
     reasoning_effort: str = Form(""),
     history: str = Form(""),
+    output_tokens: str = Form(""),
 ) -> Response:
     """Serve the real stream directly; no ASGITransport buffering or secondary API key."""
     origin = request.headers.get("origin", "")
@@ -1177,18 +1221,21 @@ async def admin_playground_stream(
     # image rejection and explicit group/provider/model binding.
     _impl.build_playground_curl_for_target(provider, model, prompt,
         image_data_url=image_data_url, visibility=aiproxy_visibility,
-        reasoning_effort=reasoning_effort, history=conversation)
+        reasoning_effort=reasoning_effort, history=conversation, output_tokens=output_tokens, stream=True)
     if target_type == "provider" and target_name not in {p["name"] for p in _impl.playground_chat_targets()}:
         raise HTTPException(400, "Selected provider is not available for chat")
     payload = {"model": model, "messages": _impl.build_playground_messages(prompt, image_data_url, conversation),
                "stream": True, **_impl.playground_reasoning_fields(reasoning_effort, compute=target_type == "compute")}
     if target_type == "compute":
-        payload["max_tokens"] = 512 if reasoning_effort == "on" else 128
+        payload["max_tokens"] = _impl.playground_output_tokens(model, output_tokens)
         if aiproxy_visibility == "public":
             payload["aiproxy_visibility"] = "public"
     # Group requests and explicit provider requests keep private-by-default
     # semantics. Admin authentication is already checked; log the admin caller
     # without issuing or persisting any new credentials.
+    activate = getattr(request.state, "activate_admin_playground_tracking", None)
+    if activate is not None:
+        activate(payload, target)
     response = await _stream_chat_response(request, payload, {"key": None, "name": "Admin Playground"},
                                           playground_target=target)
     response.headers["Cache-Control"] = "no-store, no-transform"

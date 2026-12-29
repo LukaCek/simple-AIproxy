@@ -4,6 +4,7 @@
 .pg{--pg-surface:#191919;--pg-raised:#232323;--pg-accent:#f0f0f0;min-width:0;max-width:1120px;margin:0 auto}
 .pg [hidden]{display:none!important}.pg-top{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-bottom:24px}.pg-title{font-size:26px;font-weight:650;letter-spacing:-.04em;margin:0}.pg-kicker{font-size:12px;color:var(--muted);margin:5px 0}.pg-tabs{display:flex;gap:4px;padding:4px;border:1px solid var(--line);border-radius:14px;background:var(--pg-surface)}.pg-tab{padding:10px 15px;border:0;border-radius:10px;background:transparent;color:var(--muted);font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap;display:flex;align-items:center;gap:7px}.pg-tab[aria-selected=true]{background:var(--pg-raised);color:var(--ink)}.pg-tab svg,.pg-icon{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}.pg-tab:hover{color:var(--ink)}
 .pg-shell{min-height:calc(100dvh - 200px);display:flex;flex-direction:column;border:1px solid var(--line);border-radius:20px;overflow:hidden;background:var(--canvas)}.pg-bar{padding:14px 20px;display:flex;align-items:end;gap:10px;flex-wrap:wrap;border-bottom:1px solid var(--line);background:var(--pg-surface)}.pg-field{display:flex;flex-direction:column;gap:6px;min-width:0;flex:1}.pg-field label,.pg-label{font-size:12px;color:var(--muted);font-weight:550}.pg select,.pg input:not([type=checkbox]),.pg textarea{border:1px solid var(--line);border-radius:11px;padding:10px 12px;width:100%;font-size:14px}.pg select{min-height:42px}.pg-button{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:42px;padding:10px 14px;border:1px solid var(--line);border-radius:11px;background:var(--pg-raised);color:var(--ink);font-weight:600;font-size:13px;cursor:pointer;text-decoration:none}.pg-button:hover{background:#333}.pg-button:disabled{opacity:.45}.pg-primary{background:var(--pg-accent);color:#171717;border-color:transparent}.pg-primary:hover{background:#dedede}.pg-reset{flex:none}.pg-settings{padding:10px 20px;color:var(--muted);font-size:12px;border-bottom:1px solid var(--line)}.pg-settings summary{cursor:pointer}.pg-settings-body{display:flex;align-items:end;gap:12px;padding-top:12px;flex-wrap:wrap}.pg-settings-body .pg-field{max-width:230px}.pg-conversation{flex:1;min-height:320px;max-height:58dvh;overflow-y:auto;scrollbar-width:thin;padding:30px clamp(14px,4vw,48px);display:flex;flex-direction:column;gap:26px}.pg-welcome{margin:auto;max-width:540px;text-align:center;padding:24px 0}.pg-orb{display:grid;place-items:center;width:52px;height:52px;border:1px solid var(--line);border-radius:50%;margin:0 auto 20px;color:#f98a8d;background:#251c1e}.pg-orb svg{width:27px;height:27px}.pg-welcome h2{font-size:28px;font-weight:600;letter-spacing:-.035em;margin:0 0 14px}.pg-welcome p{font-size:14px;color:var(--muted);line-height:1.65;margin:0}.pg-message{display:flex;gap:10px;align-items:flex-start;max-width:100%;animation:pg-in .18s ease-out}.pg-message-user{justify-content:flex-end}.pg-bubble{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65;font-size:15px;max-width:min(100%,760px);min-width:0}.pg-message-user .pg-bubble{max-width:85%;background:var(--pg-raised);border-radius:18px 18px 4px 18px;padding:11px 16px}.pg-avatar{width:30px;height:30px;border-radius:50%;display:grid;place-items:center;background:#321f25;color:#ff9da7;flex:none;font-size:12px;font-weight:700}.pg-assistant-body{min-width:0;flex:1}.pg-meta{font-size:11px;color:var(--muted);display:flex;flex-wrap:wrap;gap:10px;margin-top:12px}.pg-meta button{background:none;border:0;color:var(--muted);text-decoration:underline;cursor:pointer}.pg-fail{color:#ffadb4}.pg-debug{font-size:12px;color:var(--muted);margin-top:12px}.pg-debug summary{cursor:pointer}.pg-debug pre{padding:12px;border-radius:10px;background:var(--pg-raised);white-space:pre-wrap;overflow-wrap:anywhere;max-height:250px;overflow:auto;color:var(--ink)}.pg-composer-wrap{padding:12px 20px 20px;background:var(--canvas)}.pg-composer{max-width:800px;margin:auto;border:1px solid var(--line-strong);background:var(--pg-raised);border-radius:20px;padding:10px 12px}.pg .pg-composer textarea{border:0;background:transparent;resize:vertical;min-height:65px;max-height:220px;padding:12px 8px;outline:none}.pg-actions{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}.pg-file{font-size:12px;color:var(--muted);max-width:100%;word-break:break-word}.pg-file input{max-width:230px;font-size:12px;padding:4px!important;border:0!important}.pg-note{text-align:center;font-size:11px;color:var(--muted);line-height:1.5;margin:10px 0 0}.pg-audio{padding:clamp(18px,4vw,42px);max-width:850px;margin:auto;width:100%}.pg-audio h2{font-size:26px;font-weight:600;letter-spacing:-.035em;margin:0 0 10px}.pg-audio>p{color:var(--muted);font-size:14px;line-height:1.6;margin:0 0 28px}.pg-audio-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px;margin-bottom:18px}.pg-audio-form{display:grid;gap:18px}.pg-audio textarea{min-height:145px;resize:vertical;line-height:1.6}.pg-result{border-top:1px solid var(--line);margin-top:28px;padding-top:22px}.pg-result audio{width:100%;margin:16px 0}.pg-status{color:var(--muted);font-size:13px;min-height:20px;line-height:1.5}.pg-status.bad{color:#ffadb4}.pg-transcript{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65;font-size:15px}.pg-upload{border:1px dashed var(--line-strong);border-radius:16px;padding:20px;display:grid;gap:12px}.pg-upload input{width:100%}.pg-rec-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.pg-rec{color:#fda0a8}.pg-attachment{font-size:12px;color:var(--muted);margin-top:4px}.pg-rec[aria-pressed=true]{background:#722d3c;color:white}.pg-count{font-size:12px;color:var(--muted);text-align:right}.pg-spinner{width:12px;height:12px;border:2px solid #999;border-top-color:transparent;border-radius:50%;display:inline-block;animation:pg-spin .7s linear infinite}@keyframes pg-spin{to{transform:rotate(360deg)}}@keyframes pg-in{from{opacity:0;transform:translateY(3px)}to{opacity:1;transform:none}}@media(prefers-reduced-motion:reduce){.pg *{animation:none!important}}@media(max-width:620px){.pg-top{margin-bottom:14px}.pg-tabs{width:100%}.pg-tab{flex:1;justify-content:center;padding:10px 7px;font-size:12px}.pg-bar{padding:12px;align-items:stretch}.pg-field{min-width:115px}.pg-reset{width:100%}.pg-conversation{padding:20px 12px;max-height:50dvh;min-height:260px}.pg-composer-wrap{padding:12px}.pg-audio-grid{grid-template-columns:1fr}.pg-audio{padding:20px 14px}.pg-welcome h2{font-size:23px}.pg-title{font-size:23px}.pg-shell{min-height:calc(100dvh - 230px)}}
+.pg-markdown p,.pg-markdown ul,.pg-markdown ol{margin:0 0 .65em}.pg-markdown h1,.pg-markdown h2,.pg-markdown h3,.pg-markdown h4,.pg-markdown h5,.pg-markdown h6{font-weight:700;margin:.5em 0;line-height:1.35}.pg-markdown h1{font-size:1.4em}.pg-markdown h2{font-size:1.25em}.pg-markdown ul{list-style:disc;padding-left:1.45em}.pg-markdown ol{list-style:decimal;padding-left:1.45em}.pg-markdown .pg-code{background:var(--pg-raised);border:1px solid var(--line);border-radius:8px;padding:10px;overflow:auto;white-space:pre}.pg-markdown code{font-family:monospace}.pg-markdown a{text-decoration:underline;color:#9dd6ff}.pg-thinking{margin-bottom:12px;padding:8px 12px;border:1px solid var(--line);border-radius:11px;color:var(--muted);max-width:760px;font-size:12px}.pg-thinking summary{cursor:pointer;font-weight:600}.pg-thinking-text{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;border-top:1px solid var(--line);margin-top:8px;padding-top:8px;max-height:240px;overflow:auto}
 </style>
 <div class="pg">
 <header class="pg-top"><div><h1 class="pg-title">Playground</h1><p class="pg-kicker">Explore your models, voices and audio.</p></div>
@@ -26,6 +27,7 @@
 <details class="pg-settings"><summary>Model settings & privacy</summary><div class="pg-settings-body"><div class="pg-field"><label for="reasoning-effort">Reasoning effort</label><select id="reasoning-effort" name="reasoning_effort">
 <option value="">Default</option><option value="on" data-compute-only {% if selected_reasoning == 'on' %}selected{% endif %}>Thinking on</option>
 {% for effort in reasoning_efforts %}<option value="{{ effort }}" {% if effort != "none" %}data-effort-level{% endif %} {% if selected_reasoning == effort %}selected{% endif %}>{{ {'xhigh':'Extra High','none':'Off (none)'}.get(effort,effort|capitalize) }}</option>{% endfor %}</select></div>
+<div class="pg-field" id="output-budget" hidden><label for="output-tokens">Maximum output tokens</label><input id="output-tokens" name="output_tokens" type="number" min="1" max="8192" step="1" value="1024" disabled/><small>Prompt and output must fit the worker's context window.</small></div>
 <p id="reasoning-help" style="max-width:340px"></p><label id="compute-visibility" hidden><input id="compute-public" type="checkbox" name="aiproxy_visibility" value="public"/> Allow untrusted worker to process public prompts. Leave off for private prompts.</label></div></details>
 <details class="pg-settings" id="exactSettings"><summary>Exact role messages · API replay</summary>
 <p>Paste a complete JSON text-message array, including optional initial <code>system</code> and the original <code>user</code>/<code>assistant</code> history. This is a separate private, non-streaming test using the selected chat group (requests at most 256 output tokens; existing upstream minimum policy still applies). Ordinary chat history, images and reasoning overrides are not included. Requests may incur provider usage.</p>
@@ -66,13 +68,16 @@ const providerModels = {
 {% for group in groups %}{{ ('group:' ~ group.name)|tojson }}: [{{ group.name|tojson }}],{% endfor %}
 "compute:local": {{ compute_models|default([])|tojson }}
 };
+const localOutputCaps = {{ local_output_caps|default({})|tojson }};
 const selectedModel = {{ selected_model|default('')|tojson }};
 const $=id=>document.getElementById(id);
 let history=[],chatBusy=false,chatAbort=null,ttsBusy=false,sttBusy=false,catalog=null,ttsURL=null,sttURL=null,recorded=null,recorder=null,recordStream=null,recordTimer=null;
 const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
 function options(select,values,placeholder){select.replaceChildren();if(!values.length)select.append(new Option(placeholder||'No models configured',''));for(const v of values)select.append(new Option(v.label||v.id,v.id));select.disabled=!values.length;}
-function updateModels(){const target=$('provider').value,compute=target==='compute:local';options($('model'),(providerModels[target]||[]).map(id=>({id})),'Select a model');$('compute-visibility').hidden=!compute;$('compute-public').disabled=!compute;if(!compute)$('compute-public').checked=false;for(const opt of $('reasoning-effort').options){opt.disabled=(compute&&opt.hasAttribute('data-effort-level'))||(!compute&&opt.hasAttribute('data-compute-only'));opt.hidden=opt.disabled}if($('reasoning-effort').selectedOptions[0]?.disabled)$('reasoning-effort').value='';$('reasoning-help').textContent=compute?'Local workers support thinking on/off.':'Provider support varies; a forced group setting still wins.'}
+function updateModels(){const target=$('provider').value,compute=target==='compute:local';options($('model'),(providerModels[target]||[]).map(id=>({id})),'Select a model');$('output-budget').hidden=!compute;$('output-tokens').disabled=!compute;$('compute-visibility').hidden=!compute;$('compute-public').disabled=!compute;if(!compute)$('compute-public').checked=false;for(const opt of $('reasoning-effort').options){opt.disabled=(compute&&opt.hasAttribute('data-effort-level'))||(!compute&&opt.hasAttribute('data-compute-only'));opt.hidden=opt.disabled}if($('reasoning-effort').selectedOptions[0]?.disabled)$('reasoning-effort').value='';$('reasoning-help').textContent=compute?'Local workers support thinking on/off.':'Provider support varies; a forced group setting still wins.'}
 $('provider').addEventListener('change',updateModels);if(!$('provider').value&&$('provider').options.length>1)$('provider').selectedIndex=1;updateModels();if(selectedModel)$('model').value=selectedModel;
+function updateOutputCap(){const input=$('output-tokens');const cap=localOutputCaps[$('model').value]||8192;input.max=String(cap);if(Number(input.value)>cap)input.value=String(cap);}
+$('model').addEventListener('change',updateOutputCap);$('provider').addEventListener('change',updateOutputCap);updateOutputCap();
 function status(id,text,bad=false){$(id).textContent=text;$(id).classList.toggle('bad',bad)}
 function copy(text,button){navigator.clipboard.writeText(text).then(()=>{const old=button.textContent;button.textContent='Copied';setTimeout(()=>button.textContent=old,1200)}).catch(()=>button.textContent='Copy unavailable')}
 function scrollChat(){$('conversation').scrollTop=$('conversation').scrollHeight}
@@ -103,7 +108,7 @@ async function poll(job){for(;;){let response=await fetch('/admin/playground/job
 $('newChat').onclick=()=>{if(chatBusy)return;$('exactMessages').value='';$('exactResult').textContent='';$('exactCopy').hidden=true;status('exactStatus','');history=[];$('conversation').replaceChildren($('welcome'));$('welcome').hidden=false;$('prompt').value='';$('image').value='';$('prompt').focus()};
 // Read actual server-sent events without inventing token timing. Network chunks
 // can split UTF-8 characters, event delimiters or JSON; heartbeats are ignored.
-async function readChatStream(res,onText,onRaw){
+async function readChatStream(res,onText,onRaw,onReasoning,onFinish){
  if(!res.body)throw Error('Streaming is unavailable in this browser. Turn off Stream response.');
  const reader=res.body.getReader(),decoder=new TextDecoder();
  let buffer='',lines=[],dataSize=0,done=false;
@@ -114,8 +119,10 @@ async function readChatStream(res,onText,onRaw){
   if(data==='[DONE]'){done=true;return;}
   let payload;try{payload=JSON.parse(data)}catch(e){throw Error('Invalid response event.');}
   if(payload?.error)throw Error(failure(payload));
-  const delta=payload?.choices?.[0]?.delta?.content;
-  if(typeof delta==='string'&&delta)onText(delta);
+  const choice=payload?.choices?.[0],delta=choice?.delta;
+  if(delta)readReasoning(delta,onReasoning);
+  if(typeof delta?.content==='string'&&delta.content)onText(delta.content);
+  if(typeof choice?.finish_reason==='string')onFinish(choice.finish_reason);
  }
  function consume(final=false){
   for(;;){
@@ -133,6 +140,55 @@ async function readChatStream(res,onText,onRaw){
   if(!done||buffer.trim()||lines.length)throw Error('Response interrupted before completion.');
  }finally{try{await reader.cancel()}catch(e){}reader.releaseLock();}
 }
+// No external scripts or raw HTML: build only a small allow-list of DOM nodes.
+// The raw answer stays separate for copy/history; re-render partial Markdown
+// safely as new text arrives, including an unfinished fenced block.
+function safeMarkdown(node,text){
+ const fragment=document.createDocumentFragment(),lines=String(text).split('\n');
+ function inline(parent,source){
+  const pattern=/(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|\*[^*\n]+\*|_[^_\n]+_|\[[^\]\n]+\]\([^\s)]+\))/g;
+  let last=0;
+  for(const match of source.matchAll(pattern)){
+   parent.append(document.createTextNode(source.slice(last,match.index)));const token=match[0];let part;
+   if(token[0]==='`')part=el('code','',token.slice(1,-1));
+   else if(token.startsWith('**')||token.startsWith('__'))part=el('strong','',token.slice(2,-2));
+   else if(token[0]==='*'||token[0]==='_')part=el('em','',token.slice(1,-1));
+   else{const link=token.match(/^\[([^\]]+)\]\(([^)]+)\)$/);let url;
+    try{url=new URL(link[2]);}catch(e){}
+    if(url&&['http:','https:'].includes(url.protocol)&&!url.username&&!url.password){part=el('a','',link[1]);part.href=url.href;part.target='_blank';part.rel='noopener noreferrer';}
+    else part=document.createTextNode(token);
+   }
+   parent.append(part);last=match.index+token.length;
+  }
+  parent.append(document.createTextNode(source.slice(last)));
+ }
+ let list=null,listType='',code=null,paragraph=null;
+ function reset(){list=null;listType='';paragraph=null;}
+ for(const line of lines){
+  if(/^\s*```/.test(line)){if(code){code=null;}else{reset();const pre=el('pre','pg-code');code=el('code','','');pre.append(code);fragment.append(pre);}continue;}
+  if(code){if(code.textContent)code.append(document.createTextNode('\n'));code.append(document.createTextNode(line));continue;}
+  if(!line.trim()){reset();continue;}
+  const heading=line.match(/^(#{1,6})\s+(.+)$/);
+  if(heading){reset();const h=el('h'+heading[1].length);inline(h,heading[2]);fragment.append(h);continue;}
+  const item=line.match(/^\s*(?:(?:[-+*])\s+|(\d+)\.\s+)(.*)$/);
+  if(item){paragraph=null;const type=item[1]?'ol':'ul';if(!list||listType!==type){list=el(type);listType=type;if(type==='ol')list.start=Number(item[1]);fragment.append(list);}const li=el('li');inline(li,item[2]);list.append(li);continue;}
+  list=null;listType='';if(!paragraph){paragraph=el('p');fragment.append(paragraph);}else paragraph.append(document.createTextNode('\n'));inline(paragraph,line);
+ }
+ node.classList.add('pg-markdown');node.replaceChildren(fragment);
+}
+function readReasoning(message,onReasoning){
+ // Only explicit reasoning fields returned by the selected provider.
+ const thought=message?.reasoning_content??message?.reasoning??message?.thinking;
+ if(typeof thought==='string'&&thought)onReasoning(thought,'text');
+ if(typeof message?.reasoning_summary==='string'&&message.reasoning_summary)onReasoning(message.reasoning_summary,'summary');
+}
+function localStreamCurl(form){
+ const payload={model:form.get('model'),stream:true,think:form.get('reasoning_effort')==='on',max_tokens:Number(form.get('output_tokens')||1024),messages:[...JSON.parse(form.get('history')||'[]'),{role:'user',content:form.get('prompt')}]};
+ if(form.get('aiproxy_visibility')==='public')payload.aiproxy_visibility='public';
+ const lines=['curl -N -sS '+JSON.stringify(window.location.origin+'/v1/chat/completions'),"  -H 'Content-Type: application/json'","  -H 'Authorization: Bearer API_KEY'","  -d @- <<'JSON'"];
+ return lines.slice(0,-1).map(line=>line+' '+String.fromCharCode(92)).concat(lines.at(-1),JSON.stringify(payload,null,2),'JSON').join('\n');
+}
+function finishLabel(reason){return reason==='length'?'Output token limit reached':reason==='stop'?'Stopped naturally':reason?'Finish: '+reason:'';}
 function addHistory(text,answer){
  history.push({role:'user',content:text},{role:'assistant',content:answer});
  while(history.length>20||history.reduce((n,x)=>n+x.content.length,0)>32000)history.splice(0,2);
@@ -149,10 +205,15 @@ $('playgroundForm').addEventListener('submit',async e=>{
  const responseMsg=message('Working…',false);
  $('prompt').value='';$('image').value='';chatBusy=true;
  $('newChat').disabled=true;$('playgroundSubmit').disabled=true;$('exactRun').disabled=true;$('streamResponse').disabled=true;
- const start=performance.now();let answer='',first=null,chunks=0,raw='',rawTruncated=false,delivery='',provider='',providerModel='';
+ const start=performance.now();let answer='',first=null,chunks=0,raw='',rawTruncated=false,delivery='',provider='',providerModel='',finishReason='',thoughts={};
  const elapsed=()=>((performance.now()-start)/1000).toFixed(2)+' s';
  const keepRaw=chunk=>{if(raw.length+chunk.length>65536)rawTruncated=true;raw+=chunk.slice(0,Math.max(0,65536-raw.length));};
- const showText=delta=>{if(first===null)first=performance.now();chunks++;answer+=delta;responseMsg.bubble.textContent=answer;scrollChat()};
+ const showReasoning=(delta,kind)=>{
+  if(!thoughts[kind]){const details=el('details','pg-thinking'),summary=el('summary','',kind==='summary'?'Thinking · provider-reported summary':'Thinking · provider-returned text'),body=el('div','pg-thinking-text','');details.append(summary,body);responseMsg.body.insertBefore(details,responseMsg.bubble);thoughts[kind]={details,body,text:''};}
+  const item=thoughts[kind];item.text+=delta.slice(0,Math.max(0,262144-item.text.length));item.body.textContent=item.text;scrollChat();
+ };
+ const onFinish=reason=>{finishReason=reason;};
+ const showText=delta=>{if(first===null)first=performance.now();chunks++;answer+=delta;safeMarkdown(responseMsg.bubble,answer);scrollChat()};
  try{
   if(stream){
    chatAbort=new AbortController();$('stopStream').hidden=false;$('stopStream').disabled=false;
@@ -162,23 +223,34 @@ $('playgroundForm').addEventListener('submit',async e=>{
    delivery=res.headers.get('X-Playground-Delivery')||'';
    const contentType=res.headers.get('content-type')||'';
    if(!res.ok){let detail;try{detail=failure(await res.json())}catch(e){detail='Request failed'}throw Error('HTTP '+res.status+' · '+detail)}
-   if(contentType.includes('text/event-stream'))await readChatStream(res,showText,keepRaw);
+   if(contentType.includes('text/event-stream'))await readChatStream(res,showText,keepRaw,showReasoning,onFinish);
    else if(contentType.includes('application/json')){
     const data=await res.json();keepRaw(JSON.stringify(data,null,2));if(data?.error)throw Error(failure(data));
-    const output=data?.choices?.[0]?.message?.content;if(typeof output!=='string')throw Error('No text returned.');
-    delivery='buffered';showText(output);
+    const choice=data?.choices?.[0];readReasoning(choice?.message,showReasoning);onFinish(choice?.finish_reason||'');
+    const output=choice?.message?.content;
+    delivery='buffered';if(typeof output==='string'&&output)showText(output);
    }else throw Error('Unexpected response type.');
-   if(!answer)throw Error('No text returned.');
-   addHistory(text,answer);
+   if(!answer){if(!Object.keys(thoughts).length)throw Error('No text returned.');responseMsg.bubble.textContent='No final answer returned.';}
+   if(answer)addHistory(text,answer);
    const timing=first===null?'':'First text '+((first-start)/1000).toFixed(2)+' s';
-   chatMeta(responseMsg.body,answer,[provider,providerModel,'HTTP '+res.status,delivery==='buffered'?'Provider returned a buffered response':'Stream · '+chunks+' text '+(chunks===1?'chunk':'chunks'),timing,'Total '+elapsed()]);
+   chatMeta(responseMsg.body,answer,[provider,providerModel,'HTTP '+res.status,delivery==='buffered'?'Provider returned a buffered response':'Stream · '+chunks+' text '+(chunks===1?'chunk':'chunks'),timing,finishLabel(finishReason),'Total '+elapsed()]);
    debug(responseMsg.body,delivery==='buffered'?'Raw response':'Raw stream'+(rawTruncated?' (first 64 KiB of text)':''),raw);
+   if(target==='compute:local')debug(responseMsg.body,'Matching curl request',localStreamCurl(form),true);
   }else{
    const res=await fetch('/admin/playground/run',{method:'POST',body:form,headers:{Accept:'application/json'}});
    const queued=await res.json();if(!res.ok)throw Error(failure(queued));
-   const d=await poll(queued.job_id);answer=d.assistant_text||d.result||'Empty response';responseMsg.bubble.textContent=answer;
-   if(!d.success)responseMsg.bubble.classList.add('pg-fail');else addHistory(text,answer);
-   chatMeta(responseMsg.body,answer,[String(d.provider||d.target||'Model'),String(d.status_code||''),'Non-streaming · '+elapsed(),d.sent_reasoning_effort?'Reasoning: '+d.sent_reasoning_effort:'',typeof d.reasoning_tokens==='number'?d.reasoning_tokens+' reasoning tokens':'']);
+   const d=await poll(queued.job_id);let structured=null;try{structured=JSON.parse(d.result)}catch(e){}
+   const choice=structured?.choices?.[0];
+   if(choice&&d.success){readReasoning(choice.message,showReasoning);onFinish(choice.finish_reason||'');answer=typeof choice.message?.content==='string'?choice.message.content:'';}
+   else if(structured&&Array.isArray(structured.output)&&d.success){
+    answer=d.assistant_text||'';
+    for(const item of structured.output){if(item?.type!=='reasoning')continue;for(const entry of item.summary||[]){if(entry?.type==='summary_text'&&typeof entry.text==='string')showReasoning(entry.text,'summary')}for(const entry of item.content||[]){if(entry?.type==='reasoning_text'&&typeof entry.text==='string')showReasoning(entry.text,'text')}}
+    if(structured.status==='incomplete')onFinish(structured.incomplete_details?.reason==='max_output_tokens'?'length':'incomplete');else if(structured.status==='completed')onFinish('stop');
+   }
+   else answer=d.success?(d.assistant_text??''):(d.assistant_text||d.result||'');
+   if(answer)safeMarkdown(responseMsg.bubble,answer);else responseMsg.bubble.textContent='No final answer returned.';
+   if(!d.success)responseMsg.bubble.classList.add('pg-fail');else if(answer)addHistory(text,answer);
+   chatMeta(responseMsg.body,answer,[String(d.provider||d.target||'Model'),String(d.status_code||''),'Non-streaming · '+elapsed(),d.sent_reasoning_effort?'Reasoning: '+d.sent_reasoning_effort:'',typeof d.reasoning_tokens==='number'?d.reasoning_tokens+' reasoning tokens':'',finishLabel(finishReason)]);
    debug(responseMsg.body,'Raw response',d.result);debug(responseMsg.body,'Matching curl request',d.curl_command||queued.curl_command,true);
   }
  }catch(err){

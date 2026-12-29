@@ -88,7 +88,7 @@ assert any(
     getattr(route, "path", None) == "/admin/logs/live"
     for route in live.app.router.routes
 )
-assert "/admin/logs/live?after_id=" in live._LIVE_LOGS_SCRIPT
+assert "/admin/logs/query?" in live._LIVE_LOGS_SCRIPT
 assert "credentials: 'same-origin'" in live._LIVE_LOGS_SCRIPT
 assert "Running" in live._LIVE_LOGS_SCRIPT
 assert "data.running" in live._LIVE_LOGS_SCRIPT

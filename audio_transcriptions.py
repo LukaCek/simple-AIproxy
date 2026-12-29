@@ -268,7 +268,7 @@ def _safe_insert_log(
             f"[audio transcription] {filename}",
             output,
             error,
-            request_id=request_id,
+            request_id=request_id, request_type="stt",
         )
     except Exception:
         # Logging must never break transcription.

@@ -76,6 +76,7 @@ def init_active_requests_schema() -> None:
             ("recovery_reason", "TEXT"),
             ("partial_output", "TEXT"),
             ("partial_truncated", "INTEGER NOT NULL DEFAULT 0"),
+            ("stream_requested", "INTEGER"),
         ):
             if name not in columns:
                 conn.execute(f"ALTER TABLE ActiveRequests ADD COLUMN {name} {kind}")
@@ -143,8 +144,8 @@ def start_active_request(
             INSERT INTO ActiveRequests (
                 request_id, api_key_name, api_key_hash, requested_model,
                 provider_name, provider_model, started_at, prompt, created_at,
-                lease_expires_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                lease_expires_at, stream_requested
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 active_id,
@@ -156,7 +157,7 @@ def start_active_request(
                 started_at,
                 _impl.truncate_text(prompt),
                 started_at,
-                time.time() + LEASE_SECONDS,
+                time.time() + LEASE_SECONDS, int(payload.get("stream") is True),
             ),
         )
         conn.commit()
@@ -398,7 +399,7 @@ def list_active_requests(preview_id: Optional[str] = None) -> list[dict[str, Any
             for row in conn.execute(
                 """
                 SELECT request_id, api_key_name, api_key_hash, requested_model,
-                       provider_name, provider_model, started_at, prompt, created_at,
+                       provider_name, provider_model, started_at, prompt, created_at, stream_requested,
                        CASE WHEN request_id = ? THEN partial_output ELSE NULL END AS preview_text,
                        CASE WHEN request_id = ? THEN partial_truncated ELSE 0 END AS preview_truncated
                 FROM ActiveRequests
@@ -457,7 +458,7 @@ def list_recovered_requests() -> list[dict[str, Any]]:
             """
             SELECT request_id, api_key_name, api_key_hash, requested_model,
                    provider_name, provider_model, started_at, prompt, created_at,
-                   recovered_at, recovery_reason
+                   recovered_at, recovery_reason, stream_requested
             FROM ActiveRequests
             WHERE recovered_at IS NOT NULL
               AND NOT EXISTS (SELECT 1 FROM Logs WHERE Logs.request_id=ActiveRequests.request_id)
@@ -536,19 +537,54 @@ if not any(
     )
 
 
+def admin_logs_query(request: Request) -> JSONResponse:
+    # Full-history filtering can scan many records. FastAPI executes sync
+    # handlers in its worker pool, not on the streaming event loop.
+    import request_logs_query as search
+    try:
+        q = search.parse(request.query_params)
+    except (ValueError, OverflowError):
+        return JSONResponse({"detail": "Invalid request-log filter"}, status_code=422)
+    preview = request.query_params.get("preview_id", "")
+    preview = preview if re.fullmatch(r"[a-f0-9]{32}", preview) else None
+    active = list_active_requests(preview)
+    recovered = list_recovered_requests()
+    data = search.query(q, preview, choices=request.query_params.get("choices")=="1")
+    data["running"] = [row for row in active if search.matches_tracked(row, q)]
+    data["recovered"] = [row for row in recovered if search.matches_tracked(row, q)]
+    data["preview_active"] = next((row for row in active if row["request_id"] == preview), None)
+    if data["preview_active"]:
+        data["preview_terminal"] = None
+    elif data["preview_terminal"] is None:
+        data["preview_terminal"] = next((row for row in recovered if row["request_id"] == preview), None)
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+
+if not any(getattr(route,"path",None)=="/admin/logs/query" for route in app.router.routes):
+    app.add_api_route("/admin/logs/query", admin_logs_query, methods=["GET"],
+                      dependencies=[Depends(_impl.verify_admin)], include_in_schema=False)
+
+
 _LIVE_LOGS_SCRIPT = r"""
 <script id="aiproxy-live-logs">
 (() => {
   const tableBody = document.querySelector('table tbody');
   if (!tableBody) return;
 
-  let latestId = Math.max(
-    0,
-    ...Array.from(tableBody.querySelectorAll('tr[data-log-id]'))
-      .map((row) => Number(row.dataset.logId || 0))
-      .filter(Number.isFinite)
-  );
   let failures = 0;
+  let page=1, anchor=0, frozen=false, choicesLoaded=false, filters=new URLSearchParams(), revision=0, timer=null, inFlight=false;
+  const form=document.getElementById('logFilters');
+  function resetPoll() { revision++; failures=0; clearTimeout(timer); if (!inFlight) poll(); }
+  form?.addEventListener('submit', event => { event.preventDefault(); filters=new URLSearchParams(new FormData(form)); for (const [k,v] of [...filters]) if (!v) filters.delete(k); page=1;anchor=0;frozen=false;resetPoll(); });
+  form?.addEventListener('reset', () => { setTimeout(()=> { filters=new URLSearchParams();page=1;anchor=0;frozen=false;resetPoll(); },0); });
+  document.getElementById('logPrev')?.addEventListener('click',()=> { if(page>1){page--;frozen=true;resetPoll();} });
+  document.getElementById('logNext')?.addEventListener('click',()=> { page++;frozen=true;resetPoll(); });
+  document.querySelectorAll('[data-log-sort]').forEach(button=>button.addEventListener('click',()=>{
+    const sort=form.elements.namedItem('sort'), dir=form.elements.namedItem('dir');
+    const chosen=button.dataset.logSort;dir.value=sort.value===chosen&&dir.value==='desc'?'asc':'desc';sort.value=chosen;form.requestSubmit();
+  }));
+  document.getElementById('logLatest')?.addEventListener('click',()=> {page=1;anchor=0;frozen=false;resetPoll();});
+
   let stopped = false;
 
   const header = document.querySelector('section > div:first-child');
@@ -585,7 +621,7 @@ _LIVE_LOGS_SCRIPT = r"""
     if (log.status === 'tracking_interrupted') return ['Interrupted', 'wait'];
     if (log.stream_outcome === 'cancelled') return ['Cancelled', 'wait'];
     if (log.stream_outcome === 'interrupted') return ['Interrupted', 'wait'];
-    return ok ? ['Success', 'ok'] : ['Failed', 'error'];
+    return log.status_code == null ? ['Unknown','wait'] : ok ? ['Success', 'ok'] : ['Failed', 'error'];
   }
 
   function payloadId(log) {
@@ -626,6 +662,7 @@ _LIVE_LOGS_SCRIPT = r"""
       <td title="${escapeHtml(keyName)}"><strong class="log-primary">${escapeHtml(keyName)}</strong></td>
       <td title="${escapeHtml(model + ' · ' + provider)}"><span class="log-primary">${escapeHtml(model)}</span><span class="log-secondary">${escapeHtml(provider)}</span></td>
       <td class="tabular-nums"><span class="log-primary">${escapeHtml(log.duration || '—')}</span><span class="log-secondary">${escapeHtml(log.first_response || '—')}</span></td>
+      <td class="tabular-nums"><span class="log-primary">${escapeHtml([log.input_tokens,log.output_tokens,log.total_tokens].map(v=>v??'—').join(' / '))}</span><span class="log-secondary">${escapeHtml(log.token_source||'Unknown')}</span></td>
       <td><span class="log-primary text-slate-500" title="${escapeHtml(log.prompt || '')}">${escapeHtml(log.prompt || '—')}</span></td>`;
     return row;
   }
@@ -642,29 +679,33 @@ _LIVE_LOGS_SCRIPT = r"""
     node.textContent = JSON.stringify(log.modal_payload || log);
   }
 
-  function updateCount() {
+  function updateCount(total) {
     const completed = tableBody.querySelectorAll('tr[data-log-id]').length;
     const running = tableBody.querySelectorAll('tr[data-running-id]').length;
     const recovered = tableBody.querySelectorAll('tr[data-recovered-id]').length;
     const badge = document.getElementById('recentLogCount');
     if (badge) {
-      badge.textContent = `${completed} recent calls`
+      badge.textContent = `${total ?? completed} matching calls`
         + (running ? ` · ${running} running` : '')
         + (recovered ? ` · ${recovered} interrupted tracking` : '');
     }
   }
 
-  function addLog(log) {
-    if (!log || !log.id || document.querySelector(`tr[data-log-id="${Number(log.id)}"]`)) return;
+  function syncCompleted(logs) {
+    const keys=new Set(logs.map(log=>String(log.id)));
+    for (const row of tableBody.querySelectorAll('tr[data-log-id]')) if (!keys.has(row.dataset.logId)) {
+      document.getElementById('log-json-'+row.dataset.logId)?.remove(); row.remove();
+    }
     tableBody.querySelector('tr:not([data-log-id]):not([data-running-id]):not([data-recovered-id])')?.remove();
-    tableBody.prepend(createRow(log));
-    storePayload(log);
-
-    const rows = Array.from(tableBody.querySelectorAll('tr[data-log-id]'));
-    for (const oldRow of rows.slice(200)) {
-      document.getElementById(`log-json-log-${oldRow.dataset.logId}`)?.remove();
-      document.getElementById(`log-json-${oldRow.dataset.logId}`)?.remove();
-      oldRow.remove();
+    let previous=null;
+    for (const log of logs) {
+      let row=tableBody.querySelector('tr[data-log-id="'+Number(log.id)+'"]');
+      const fresh=createRow(log);
+      if (!row || row.cells.length!==fresh.cells.length) { row?.remove();row=fresh; }
+      else for(let i=0;i<row.cells.length;i++) if(row.cells[i].innerHTML!==fresh.cells[i].innerHTML) row.cells[i].innerHTML=fresh.cells[i].innerHTML;
+      const expected=previous?previous.nextElementSibling:tableBody.querySelector('tr[data-log-id]');
+      if(row!==expected) tableBody.insertBefore(row,expected||null);
+      previous=row;storePayload(log);
     }
   }
 
@@ -721,40 +762,56 @@ _LIVE_LOGS_SCRIPT = r"""
   }
 
   async function poll() {
-    if (stopped) return;
+    if (stopped || inFlight) return;
     if (document.hidden) {
       setStatus('paused', 'Paused');
-      window.setTimeout(poll, 1500);
+      timer=window.setTimeout(poll, 1500);
       return;
     }
 
+    inFlight=true; const version=revision;
     try {
       const previewId = window.openLogPreviewId?.() || null;
-      const previewQuery = previewId ? '&preview_id=' + encodeURIComponent(previewId) : '';
-      const response = await fetch(`/admin/logs/live?after_id=${latestId}&limit=100${previewQuery}`, {
+      const params=new URLSearchParams(filters);params.set('page',page);if(frozen&&anchor) params.set('anchor_id',anchor);if(!choicesLoaded)params.set('choices','1');if(previewId)params.set('preview_id',previewId);
+      const response = await fetch('/admin/logs/query?'+params, {
         cache: 'no-store',
         credentials: 'same-origin',
         headers: {'Accept': 'application/json'},
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const data = await response.json();
-      for (const log of data.logs || []) addLog(log);
-      latestId = Math.max(latestId, Number(data.latest_id || 0));
+      if(version!==revision) return;
+      page=data.page;anchor=data.anchor_id;syncCompleted(data.logs||[]);
+      if(!choicesLoaded && data.options){
+        for(const [key, values] of Object.entries(data.options)) {
+          const list=document.getElementById('log-options-'+key);
+          if(list) list.replaceChildren(...values.map(value=>{const el=document.createElement('option');el.value=value;return el;}));
+        }
+        choicesLoaded=true;
+      }
+      const last=Math.max(1,Math.ceil(data.total/data.page_size));
+      document.getElementById('logPage').textContent='Page '+page+' of '+last;
+      document.getElementById('logPrev').disabled=page<=1;
+      document.getElementById('logNext').disabled=page>=last;
       const running = data.running || [];
       syncRunning(running);
       syncRecovered(data.recovered || []);
-      window.refreshOpenLogModal?.(running, data.logs || [], data.recovered || [], previewId, data.preview_terminal);
-      updateCount();
+      window.refreshOpenLogModal?.(data.preview_active ? [...running.filter(r=>r.request_id!==previewId),data.preview_active] : running, data.logs || [], data.recovered || [], previewId, data.preview_terminal);
+      if (!tableBody.querySelector('tr')) {
+        const empty=tableBody.insertRow();const cell=empty.insertCell();cell.colSpan=7;cell.textContent='No matching requests.';cell.className='py-10 text-center text-slate-500';
+      }
+      updateCount(data.total);
       failures = 0;
       setStatus('live', running.length ? `Live · ${running.length} running` : 'Live');
     } catch (error) {
       failures += 1;
       setStatus('reconnecting', failures > 1 ? 'Reconnecting' : 'Retrying');
       console.warn('Live log update failed', error);
+    } finally {
+      inFlight=false;
+      const delay = version!==revision ? 0 : failures ? Math.min(1000 * (2 ** failures), 15000) : 1000;
+      timer=window.setTimeout(poll,delay);
     }
-
-    const delay = failures ? Math.min(1000 * (2 ** failures), 15000) : 1000;
-    window.setTimeout(poll, delay);
   }
 
   document.addEventListener('visibilitychange', () => {

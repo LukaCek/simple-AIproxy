@@ -33,6 +33,8 @@
   </div>
 </section>
 <style>
+#logModal.hidden { display:none !important; }
+#logModal.flex { display:flex; }
 .request-log-table :is(th,td) { padding: .5rem .75rem; vertical-align: middle; }
 .request-log-table .log-when { width: 5.25rem; }
 .request-log-table .log-status { width: 7rem; }
@@ -86,7 +88,7 @@
           <pre id="modalPrompt" class="max-h-96 overflow-auto whitespace-pre-wrap rounded-xl bg-white p-3 text-xs leading-relaxed text-slate-800 ring-1 ring-slate-200"></pre>
         </section>
         <section class="rounded-2xl border border-slate-200 bg-slate-50 p-4">
-          <div class="mb-2 text-xs font-bold uppercase tracking-wide text-slate-500">Output</div>
+          <div class="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs font-bold uppercase tracking-wide text-slate-500">Output <span id="modalOutputState" class="normal-case font-medium text-slate-500" role="status"></span></div>
           <pre id="modalOutput" class="max-h-96 overflow-auto whitespace-pre-wrap rounded-xl bg-white p-3 text-xs leading-relaxed text-slate-800 ring-1 ring-slate-200"></pre>
         </section>
         <section class="rounded-2xl border border-slate-200 bg-slate-50 p-4">
@@ -135,6 +137,7 @@
   }
 
   let previousLogFocus = null;
+  let trackedOpenRequestId = null;
   let phaseRequestSequence = 0;
   async function loadComputePhases(log) {
     const sequence=++phaseRequestSequence;
@@ -210,9 +213,17 @@
   function openLogModal(id) {
     const log = readLogPayload(id);
     if (!log) return;
+    previousLogFocus = document.activeElement;
+    trackedOpenRequestId = log.running && /^[a-f0-9]{32}$/.test(log.request_id || '') ? log.request_id : null;
+    renderLogModal(log, id, true);
+    document.getElementById('logModal').classList.remove('hidden');
+    document.getElementById('logModal').classList.add('flex');
+    document.getElementById('closeLogDetails').focus();
+  }
+
+  function renderLogModal(log, id, loadDetails) {
     const ok = Number(log.status_code) >= 200 && Number(log.status_code) < 300;
     document.getElementById('modalTitle').textContent = `${log.type || 'LLM'} request`;
-    previousLogFocus = document.activeElement;
     document.getElementById('modalSubtitle').textContent = `${shortTime(log.created_at || log.started_at)} · ${log.provider_name || '-'} → ${log.provider_model || log.requested_model || '-'}`;
     const status = document.getElementById('modalStatus');
     const pending = Boolean(log.running);
@@ -253,19 +264,58 @@
     }
     document.getElementById('modalMeta').innerHTML = fields.map(([label, value]) => metaCard(label, value)).join('');
     document.getElementById('modalPrompt').textContent = valueOrDash(log.prompt);
-    document.getElementById('modalOutput').textContent = valueOrDash(log.output);
+    const output = document.getElementById('modalOutput');
+    // Keep text selection and scroll stable while unrelated metadata changes.
+    const shown = valueOrDash(log.output);
+    if (output.textContent !== shown) output.textContent = shown;
+    const outputState = document.getElementById('modalOutputState');
+    outputState.textContent = pending
+      ? (log.output_truncated ? 'Live · preview limit reached' : log.output ? 'Live · partial output' : 'Waiting for assistant text…')
+      : streamIssue ? 'Stream ' + log.stream_outcome : trackingInterrupted ? 'Tracking interrupted' : '';
+
     document.getElementById('modalError').textContent = valueOrDash(log.error);
     document.getElementById('modalRaw').textContent = JSON.stringify(log, null, 2);
-    loadComputePhases(log);
-    loadProviderAttempts(log);
-    document.getElementById('logModal').classList.remove('hidden');
-    document.getElementById('logModal').classList.add('flex');
-    document.getElementById('closeLogDetails').focus();
+    if (loadDetails) {
+      loadComputePhases(log);
+      loadProviderAttempts(log);
+    }
+  }
+
+  // The live feed may return a fallback provider's completed log while the
+  // same request remains active. Prefer the actual running marker until it
+  // disappears. Then render the latest terminal log for that exact ID.
+  function openLogPreviewId() {
+    return trackedOpenRequestId;
+  }
+  function refreshOpenLogModal(running, completed, recovered, previewId, selectedTerminal) {
+    const id = trackedOpenRequestId;
+    if (!id || id !== previewId || document.getElementById('logModal').classList.contains('hidden')) return;
+    const active = (running || []).find(log => log.request_id === id);
+    if (active) {
+      renderLogModal(active.modal_payload || active, id, false);
+      return;
+    }
+    const terminal = [...(completed || [])].reverse().find(log => log.request_id === id);
+    const interrupted = (recovered || []).find(log => log.request_id === id);
+    // A terminal row might have arrived on an earlier poll while the request
+    // was still running. Reuse its exact stored payload only for this ID.
+    let latest = selectedTerminal?.request_id === id ? selectedTerminal : terminal || interrupted;
+    if (!latest) {
+      for (const row of document.querySelectorAll('tr[data-log-id]')) {
+        const candidate = readLogPayload(row.dataset.logId);
+        if (candidate?.request_id === id) { latest = candidate; break; }
+      }
+    }
+    trackedOpenRequestId = null;
+    if (latest) renderLogModal(latest.modal_payload || latest, latest.id, true);
+    else document.getElementById('modalOutputState').textContent = 'Request ended · reload the log for its final result';
   }
 
   function closeLogModal() {
     if (document.getElementById('logModal').classList.contains('hidden')) return;
     ++phaseRequestSequence;
+    ++attemptRequestSequence;
+    trackedOpenRequestId = null;
     document.getElementById('logModal').classList.add('hidden');
     document.getElementById('logModal').classList.remove('flex');
     previousLogFocus?.focus();

@@ -304,3 +304,78 @@ assert "tracking_interrupted" in live._LIVE_LOGS_SCRIPT
 '''
     result = run_isolated_live_test(tmp_path, script)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_partial_preview_is_bounded_throttled_scoped_and_cleaned(tmp_path):
+    db_path = tmp_path / "preview.db"
+    script = f'''
+import asyncio
+import json
+from pathlib import Path
+import main
+main.DB_PATH = Path({str(db_path)!r})
+main.init_database()
+import live_logs_entrypoint as live
+
+def delta(**fields):
+    return ("data: " + json.dumps({{"choices":[{{"delta":fields}}]}}, ensure_ascii=False) + "\\r\\n\\r\\n").encode()
+
+a = live.start_active_request({{"model":"a"}})
+b = live.start_active_request({{"model":"b"}})
+preview = live.AssistantTextPreview()
+encoded = delta(content="Prvi č") + delta(reasoning_content="PRIVATE") + delta(tool_calls=[{{"function":{{"arguments":"PRIVATE"}}}}]) + delta(content=" drugi")
+for byte in encoded:
+    preview.feed(bytes([byte]))
+assert preview.text == "Prvi č drugi"
+assert live.write_active_preview(a, preview)
+assert [r["output"] for r in live.list_active_requests()] == ["", ""]
+only_a = {{r["request_id"]:r for r in live.list_active_requests(a)}}
+assert only_a[a]["output"] == "Prvi č drugi" and only_a[b]["output"] == ""
+assert "PRIVATE" not in repr(only_a)
+
+other = live.AssistantTextPreview()
+other.feed(delta(content="x" * (live.PREVIEW_CHARS + 4)))
+assert len(other.text) == live.PREVIEW_CHARS and other.truncated
+assert live.write_active_preview(b, other)
+only_b = {{r["request_id"]:r for r in live.list_active_requests(b)}}
+assert only_b[b]["output_truncated"] and not only_b[a]["output"]
+calls=[]
+original = live.write_active_preview
+live.PREVIEW_INTERVAL_SECONDS=.03
+def counted(rid, obj):
+    calls.append((rid,obj.text))
+    return original(rid,obj)
+live.write_active_preview=counted
+async def check():
+    p=live.AssistantTextPreview()
+    task=asyncio.create_task(live.flush_active_preview(a,p))
+    for _ in range(100):
+        p.feed(delta(content="a"))
+    await asyncio.sleep(.15)
+    assert len(calls)==1 and len(calls[0][1])==100
+    p.feed(delta(content="b"))
+    await asyncio.sleep(.15)
+    assert len(calls)==2 and len(calls[-1][1])==101
+    task.cancel()
+    await asyncio.gather(task,return_exceptions=True)
+asyncio.run(check())
+live.finish_active_request(a)
+live.finish_active_request(b,"Interrupted test")
+with main.get_db_connection() as conn:
+    assert not conn.execute("SELECT 1 FROM ActiveRequests WHERE request_id=?",(a,)).fetchone()
+    row=conn.execute("SELECT partial_output,partial_truncated FROM ActiveRequests WHERE request_id=?",(b,)).fetchone()
+    assert row[0] is None and row[1]==0
+assert not live.list_active_requests()
+assert live.list_recovered_requests()[0]["output"]==""
+
+# Expiration also clears plaintext even if the request owner died.
+c=live.start_active_request({{"model":"c"}})
+assert original(c,preview)
+with main.get_db_connection() as conn:
+    conn.execute("UPDATE ActiveRequests SET lease_expires_at=0 WHERE request_id=?",(c,))
+assert live.recover_active_requests()==1
+with main.get_db_connection() as conn:
+    assert conn.execute("SELECT partial_output FROM ActiveRequests WHERE request_id=?",(c,)).fetchone()[0] is None
+'''
+    result = run_isolated_live_test(tmp_path, script)
+    assert result.returncode == 0, result.stdout + result.stderr

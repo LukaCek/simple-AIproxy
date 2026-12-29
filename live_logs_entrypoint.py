@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 import time
 import json
 import uuid
@@ -33,6 +34,10 @@ logger = logging.getLogger(__name__)
 HEARTBEAT_SECONDS = 30
 LEASE_SECONDS = 600
 RECOVERY_BATCH = 250
+# Same visible output limit as Logs; only a transient per-request prefix.
+PREVIEW_CHARS = 12000
+PREVIEW_INTERVAL_SECONDS = 1.0
+MAX_SSE_EVENT_BYTES = 2 * 1024 * 1024
 # An old deployment had no lease or correlation ID. Give legacy markers a
 # generous grace period before declaring their tracking outcome unknown.
 LEGACY_GRACE_SECONDS = 86400
@@ -58,7 +63,9 @@ def init_active_requests_schema() -> None:
                 created_at TEXT NOT NULL,
                 lease_expires_at REAL,
                 recovered_at TEXT,
-                recovery_reason TEXT
+                recovery_reason TEXT,
+                partial_output TEXT,
+                partial_truncated INTEGER NOT NULL DEFAULT 0
             )
             """
         )
@@ -67,6 +74,8 @@ def init_active_requests_schema() -> None:
             ("lease_expires_at", "REAL"),
             ("recovered_at", "TEXT"),
             ("recovery_reason", "TEXT"),
+            ("partial_output", "TEXT"),
+            ("partial_truncated", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if name not in columns:
                 conn.execute(f"ALTER TABLE ActiveRequests ADD COLUMN {name} {kind}")
@@ -176,6 +185,111 @@ async def _heartbeat(request_id: str) -> None:
             logger.warning("Could not renew active-request tracking lease")
 
 
+class AssistantTextPreview:
+    """Bounded Chat Completions SSE parser, not a reconstruction of reasoning.
+
+    Only actual choice.delta.content strings count. Role, tool arguments,
+    reasoning fields, raw error payloads and malformed events are ignored.
+    Parse completed events, so fragmented UTF-8/JSON and CRLF remain exact.
+    """
+    def __init__(self) -> None:
+        self.buffer = b""
+        self.data_lines: list[bytes] = []
+        self.event_bytes = 0
+        self.text = ""
+        self.truncated = False
+        self.disabled = False
+        self.dirty = False
+
+    def feed(self, chunk: bytes) -> None:
+        if self.disabled or self.truncated or not chunk:
+            return
+        # Reject enormous protocol events without disrupting the actual request.
+        if len(self.buffer) + len(chunk) > MAX_SSE_EVENT_BYTES:
+            self.disabled = True
+            return
+        lines = (self.buffer + chunk).split(b"\n")
+        self.buffer = lines.pop()
+        for line in lines:
+            line = line.rstrip(b"\r")
+            if not line:
+                if self.data_lines:
+                    self._event(b"\n".join(self.data_lines))
+                    self.data_lines.clear()
+                    self.event_bytes = 0
+                    if self.truncated:
+                        self.buffer = b""
+                        return
+            elif line.startswith(b"data:"):
+                value = line[5:].lstrip(b" ")
+                self.event_bytes += len(value) + 1
+                if self.event_bytes > MAX_SSE_EVENT_BYTES:
+                    self.disabled = True
+                    self.buffer = b""
+                    self.data_lines.clear()
+                    return
+                self.data_lines.append(value)
+
+    def _event(self, raw: bytes) -> None:
+        if raw == b"[DONE]":
+            return
+        try:
+            event = json.loads(raw)
+        except (ValueError, UnicodeError, RecursionError):
+            return
+        if not isinstance(event, dict) or event.get("error"):
+            return
+        choices = event.get("choices")
+        if not isinstance(choices, list):
+            return
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            delta = choice.get("delta")
+            text = delta.get("content") if isinstance(delta, dict) else None
+            if not isinstance(text, str) or not text:
+                continue
+            remaining = PREVIEW_CHARS - len(self.text)
+            self.text += text[:remaining]
+            self.dirty = True
+            if len(text) > remaining:
+                self.truncated = True
+                return
+
+
+def write_active_preview(request_id: str, preview: AssistantTextPreview) -> bool:
+    """Shared short-lived snapshot; no writes for unchanged output/each token."""
+    with _impl.get_db_connection() as conn:
+        # A preview must not hold up the actual response or regular DB writes.
+        conn.execute("PRAGMA busy_timeout=100")
+        result = conn.execute(
+            "UPDATE ActiveRequests SET partial_output = ?, partial_truncated = ? "
+            "WHERE request_id = ? AND recovered_at IS NULL",
+            (preview.text[:PREVIEW_CHARS], int(preview.truncated), request_id),
+        )
+        return result.rowcount == 1
+
+
+async def flush_active_preview(request_id: str, preview: AssistantTextPreview) -> None:
+    while True:
+        await asyncio.sleep(PREVIEW_INTERVAL_SECONDS)
+        if not preview.dirty:
+            continue
+        try:
+            # Offload SQLite to a bounded-rate worker thread, using an immutable
+            # copy while stream chunks continue arriving. Cleanup can race a
+            # pending write safely: it never inserts or revives a removed row.
+            snapshot = AssistantTextPreview()
+            snapshot.text, snapshot.truncated = preview.text, preview.truncated
+            if not await asyncio.to_thread(write_active_preview, request_id, snapshot):
+                return
+            if (preview.text, preview.truncated) == (snapshot.text, snapshot.truncated):
+                preview.dirty = False
+        except Exception:
+            # Preview is best-effort; do not log generated text or break streaming.
+            logger.warning("Could not update active-request output preview")
+
+
 def finish_active_request(request_id: Optional[str], interrupted: Optional[str] = None) -> None:
     """Remove a normal marker, or retain an unconfirmed terminal marker."""
     if not request_id:
@@ -188,7 +302,7 @@ def finish_active_request(request_id: Optional[str], interrupted: Optional[str] 
             conn.execute("DELETE FROM ActiveRequests WHERE request_id = ?", (request_id,))
         else:
             conn.execute(
-                "UPDATE ActiveRequests SET recovered_at = ?, recovery_reason = ? "
+                "UPDATE ActiveRequests SET recovered_at = ?, recovery_reason = ?, partial_output = NULL, partial_truncated = 0 "
                 "WHERE request_id = ? AND recovered_at IS NULL",
                 (datetime.utcnow().isoformat(), interrupted, request_id),
             )
@@ -239,7 +353,7 @@ def recover_active_requests() -> int:
                     else "Tracking lease expired (owner stopped reporting); actual request outcome is unknown."
                 )
                 conn.execute(
-                    "UPDATE ActiveRequests SET recovered_at = ?, recovery_reason = ? "
+                    "UPDATE ActiveRequests SET recovered_at = ?, recovery_reason = ?, partial_output = NULL, partial_truncated = 0 "
                     "WHERE request_id = ? AND recovered_at IS NULL",
                     (now.isoformat(), reason, request_id),
                 )
@@ -275,7 +389,7 @@ async def stop_tracking_recovery() -> None:
         app.state.active_request_recovery_task = None
 
 
-def list_active_requests() -> list[dict[str, Any]]:
+def list_active_requests(preview_id: Optional[str] = None) -> list[dict[str, Any]]:
     """Return a fresh snapshot of live, not orphaned, request markers."""
     recover_active_requests()
     with _impl.get_db_connection() as conn:
@@ -284,7 +398,9 @@ def list_active_requests() -> list[dict[str, Any]]:
             for row in conn.execute(
                 """
                 SELECT request_id, api_key_name, api_key_hash, requested_model,
-                       provider_name, provider_model, started_at, prompt, created_at
+                       provider_name, provider_model, started_at, prompt, created_at,
+                       CASE WHEN request_id = ? THEN partial_output ELSE NULL END AS preview_text,
+                       CASE WHEN request_id = ? THEN partial_truncated ELSE 0 END AS preview_truncated
                 FROM ActiveRequests
                 WHERE recovered_at IS NULL AND (
                     lease_expires_at > ?
@@ -292,7 +408,7 @@ def list_active_requests() -> list[dict[str, Any]]:
                 )
                 ORDER BY started_at DESC
                 """,
-                (time.time(), _legacy_cutoff(datetime.utcnow())),
+                (preview_id, preview_id, time.time(), _legacy_cutoff(datetime.utcnow())),
             ).fetchall()
         ]
 
@@ -319,7 +435,9 @@ def list_active_requests() -> list[dict[str, Any]]:
                 "duration": duration,
                 "first_response": "-",
                 "api_key_display": row.get("api_key_name") or "-",
-                "output": "",
+                "output": row.pop("preview_text", None) or "",
+                "output_partial": True,
+                "output_truncated": bool(row.pop("preview_truncated", 0)),
                 "error": None,
                 "type": "LLM",
             }
@@ -359,14 +477,14 @@ def list_recovered_requests() -> list[dict[str, Any]]:
     return rows
 
 
-def list_logs_after_id(after_id: int = 0, limit: int = 100) -> dict[str, Any]:
+def list_logs_after_id(after_id: int = 0, limit: int = 100, preview_id: Optional[str] = None) -> dict[str, Any]:
     """Return newly completed logs and a snapshot of running requests."""
     safe_after_id = max(int(after_id), 0)
     safe_limit = min(max(int(limit), 1), 200)
 
     # list_logs returns newest-first. Reverse the filtered rows so the browser
     # can prepend them without losing the database order.
-    running = list_active_requests()
+    running = list_active_requests(preview_id)
     recent_logs = _impl.list_logs(limit=200)
     new_logs = [
         log
@@ -376,20 +494,30 @@ def list_logs_after_id(after_id: int = 0, limit: int = 100) -> dict[str, Any]:
     latest_id = max(
         [safe_after_id, *[int(log.get("id") or 0) for log in recent_logs]]
     )
+    recovered = list_recovered_requests()
+    # If the modal was open when the request completed, include the exact
+    # terminal row even if it is outside this poll's incremental log page.
+    selected_terminal = None
+    if preview_id and not any(row["request_id"] == preview_id for row in running):
+        selected_terminal = next((log for log in recent_logs if log.get("request_id") == preview_id), None)
+        if selected_terminal is None:
+            selected_terminal = next((log for log in recovered if log.get("request_id") == preview_id), None)
     return {
         "logs": new_logs,
         "running": running,
-        "recovered": list_recovered_requests(),
+        "recovered": recovered,
         "latest_id": latest_id,
+        "preview_terminal": selected_terminal,
     }
 
 
 async def admin_logs_live(
     after_id: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=200),
+    preview_id: Optional[str] = Query(None, max_length=32),
 ) -> JSONResponse:
     return JSONResponse(
-        list_logs_after_id(after_id=after_id, limit=limit),
+        list_logs_after_id(after_id=after_id, limit=limit, preview_id=preview_id if preview_id and re.fullmatch(r"[a-f0-9]{32}", preview_id) else None),
         headers={"Cache-Control": "no-store"},
     )
 
@@ -573,12 +701,20 @@ _LIVE_LOGS_SCRIPT = r"""
       const key = payloadId(log);
       const current = Array.from(tableBody.querySelectorAll('tr[data-running-id]'))
         .find((row) => row.dataset.runningId === key);
-      const wasFocused = current === document.activeElement;
-      current?.remove();
       tableBody.querySelector('tr:not([data-log-id]):not([data-running-id]):not([data-recovered-id])')?.remove();
       const row = createRow(log);
-      tableBody.prepend(row);
-      if (wasFocused) row.focus({preventScroll: true});
+      // Keep the live row's DOM identity: replacing it every second could
+      // interrupt a click or keyboard focus just as the user opens details.
+      if (current) {
+        const cells = current.cells;
+        for (let i=0; i<cells.length; i++) {
+          const updated = row.cells[i];
+          if (cells[i].innerHTML !== updated.innerHTML) cells[i].innerHTML = updated.innerHTML;
+          if (cells[i].title !== updated.title) cells[i].title = updated.title;
+        }
+      } else {
+        tableBody.prepend(row);
+      }
       storePayload(log);
     }
     updateCount();
@@ -593,7 +729,9 @@ _LIVE_LOGS_SCRIPT = r"""
     }
 
     try {
-      const response = await fetch(`/admin/logs/live?after_id=${latestId}&limit=100`, {
+      const previewId = window.openLogPreviewId?.() || null;
+      const previewQuery = previewId ? '&preview_id=' + encodeURIComponent(previewId) : '';
+      const response = await fetch(`/admin/logs/live?after_id=${latestId}&limit=100${previewQuery}`, {
         cache: 'no-store',
         credentials: 'same-origin',
         headers: {'Accept': 'application/json'},
@@ -605,6 +743,7 @@ _LIVE_LOGS_SCRIPT = r"""
       const running = data.running || [];
       syncRunning(running);
       syncRecovered(data.recovered || []);
+      window.refreshOpenLogModal?.(running, data.logs || [], data.recovered || [], previewId, data.preview_terminal);
       updateCount();
       failures = 0;
       setStatus('live', running.length ? `Live · ${running.length} running` : 'Live');
@@ -655,6 +794,8 @@ class ActiveRequestMiddleware:
         response_completed = False
         active_id: Optional[str] = None
         heartbeat = None
+        preview = None
+        preview_task = None
 
         async def replay_receive():
             nonlocal replayed
@@ -690,7 +831,12 @@ class ActiveRequestMiddleware:
                 logger.warning("Could not start active-request tracking")
 
         async def tracked_send(message):
-            nonlocal response_completed
+            nonlocal response_completed, preview, preview_task
+            if message["type"] == "http.response.start" and active_id and message.get("status") == 200:
+                headers = MutableHeaders(scope=message)
+                if "text/event-stream" in headers.get("content-type", "").lower():
+                    preview = AssistantTextPreview()
+                    preview_task = asyncio.create_task(flush_active_preview(active_id, preview))
             if (
                 message["type"] == "http.response.start"
                 and request.headers.get("x-simpleai-diagnostics") == "reasoning"
@@ -703,8 +849,14 @@ class ActiveRequestMiddleware:
                 if message["status"] == 200 and sent:
                     headers["X-SimpleAI-Reasoning-Effort"] = sent
             await send(message)
-            if message["type"] == "http.response.body" and not message.get("more_body", False):
-                response_completed = True
+            if message["type"] == "http.response.body":
+                if preview is not None:
+                    try:
+                        preview.feed(message.get("body", b""))
+                    except Exception:
+                        preview.disabled = True
+                if not message.get("more_body", False):
+                    response_completed = True
 
         interrupted = None
         try:
@@ -718,6 +870,8 @@ class ActiveRequestMiddleware:
         finally:
             if heartbeat is not None:
                 heartbeat.cancel()
+            if preview_task is not None:
+                preview_task.cancel()
             if response_completed:
                 # A background cleanup exception after the last body byte does
                 # not invalidate a response that has already been delivered.

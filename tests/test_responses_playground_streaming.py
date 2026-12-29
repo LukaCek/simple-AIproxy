@@ -188,6 +188,58 @@ def test_compute_stream_keeps_private_default_and_image_rejection(setup_stream, 
     response = client.post("/admin/playground/stream", data={**form, "aiproxy_visibility": "public"}, auth=AUTH, headers=HEADERS)
     assert response.status_code == 200, response.text
     assert "local test" in response.text and seen[0]["stream"] is True and seen[0]["aiproxy_visibility"] == "public"
-    assert seen[0]["max_tokens"] == 128
+    assert seen[0]["max_tokens"] == 1024
     response = client.post("/admin/playground/stream", data=form, files={"image": ("sample.png", b"synthetic", "image/png")}, auth=AUTH, headers=HEADERS)
     assert response.status_code == 400 and len(seen) == 1
+
+
+def test_validated_local_output_cap_matches_stream_buffered_and_curl(setup_stream, monkeypatch):
+    import compute_plane
+    from fastapi.responses import Response
+    streaming, core = setup_stream
+    model = "local/qwen35-0.8b-q4"
+    node = {"api_mode": "compute_worker", "model": "qwen35-0.8b-q4", "name": "trusted-test",
+            "node_id": "test-node", "allow_private": True}
+    monkeypatch.setattr(core, "compute_playground_models", lambda: [model])
+    monkeypatch.setattr(compute_plane, "endpoints", lambda m: [node] if m == model else [])
+    seen = []
+    async def forward(endpoint, payload, **kw):
+        seen.append(payload)
+        return Response(json.dumps({"choices":[{"message":{"content":"Final"},"finish_reason":"length"}]}), media_type="application/json")
+    monkeypatch.setattr(compute_plane, "forward_http", forward)
+    monkeypatch.setattr(compute_plane, "forward", forward)
+    client = TestClient(streaming.app)
+    form = {**FORM, "provider":"compute:local", "model":model, "output_tokens":"1536", "reasoning_effort":"on"}
+    response = client.post("/admin/playground/stream", data=form, auth=AUTH, headers=HEADERS)
+    assert response.status_code == 200 and seen[-1]["max_tokens"] == 1536 and seen[-1]["stream"] is True
+    queued = client.post("/admin/playground/run", data=form, auth=AUTH)
+    assert queued.status_code == 200
+    assert seen[-1]["max_tokens"] == 1536 and seen[-1]["stream"] is False
+    curl = queued.json()["curl_command"]
+    assert '"max_tokens": 1536' in curl and '"stream": false' in curl
+    assert '"stream": true' in core.build_playground_curl_for_target("compute:local", model, "Hi", output_tokens="1536", stream=True)
+    for invalid in ("0", "4096", "999999", "1.5", "-1", "abc"):
+        assert client.post("/admin/playground/stream", data={**form,"output_tokens":invalid}, auth=AUTH, headers=HEADERS).status_code == 422
+        assert client.post("/admin/playground/run", data={**form,"output_tokens":invalid}, auth=AUTH).status_code == 422
+    assert len(seen) == 2
+
+
+def test_explicit_responses_reasoning_and_token_limit_not_reconstructed():
+    import responses_streaming_entrypoint as streaming
+    class Events(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for event in [
+                {"type":"response.reasoning_text.delta","delta":"Provider thought"},
+                {"type":"response.reasoning_summary_text.delta","delta":"Provider summary"},
+                {"type":"response.output_text.delta","delta":"Final"},
+                {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}},
+            ]:
+                yield ("data: "+json.dumps(event)+"\n\n").encode()
+    async def run(show):
+        response=httpx.Response(200, stream=Events())
+        return b"".join([part async for part in streaming.responses_to_chat_sse(response,"mock",show_playground_reasoning=show)])
+    shown=asyncio.run(run(True))
+    assert b'"reasoning_content": "Provider thought"' in shown and b'"reasoning_summary": "Provider summary"' in shown
+    assert b'"content": "Final"' in shown and b'"finish_reason": "length"' in shown
+    hidden=asyncio.run(run(False))
+    assert b"Provider thought" not in hidden and b"Provider summary" not in hidden and b'"content": "Final"' in hidden

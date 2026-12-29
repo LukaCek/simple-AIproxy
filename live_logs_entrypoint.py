@@ -98,18 +98,26 @@ def start_active_request(
     payload: dict[str, Any],
     authorization: str = "",
     request_id: Optional[str] = None,
+    admin_target: Optional[tuple[str, str]] = None,
 ) -> str:
     """Persist a request before it is sent to an upstream provider."""
     init_active_requests_schema()
     active_id = request_id or uuid.uuid4().hex
     started_at = datetime.utcnow().isoformat()
     requested_model = str(payload.get("model") or "")
-    provider_name, provider_model = _active_provider(payload)
+    if admin_target is None:
+        provider_name, provider_model = _active_provider(payload)
+    else:
+        kind, name = admin_target
+        provider_name = name if kind == "provider" else (
+            "Local Compute" if kind == "compute" else f"group:{name}"
+        )
+        provider_model = requested_model
     prompt = _impl.extract_prompt(payload)
 
-    api_key_name = ""
+    api_key_name = "Admin Playground" if admin_target is not None else ""
     api_key_hash = ""
-    if authorization.startswith("Bearer "):
+    if admin_target is None and authorization.startswith("Bearer "):
         token = authorization.split("Bearer ", 1)[1].strip()
         if token:
             api_key_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
@@ -633,13 +641,16 @@ class ActiveRequestMiddleware:
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
         if not (
             scope["type"] == "http" and scope["method"].upper() == "POST"
-            and scope["path"] == "/v1/chat/completions"
+            and scope["path"] in ("/v1/chat/completions", "/admin/playground/stream")
         ):
             await self.app(scope, receive, send)
             return
 
         request = Request(scope, receive)
-        body = await request.body()
+        admin = scope["path"] == "/admin/playground/stream"
+        # Multipart bodies must be parsed by the authenticated endpoint, not
+        # duplicated or interpreted by middleware before auth/validation.
+        body = b"" if admin else await request.body()
         replayed = False
         response_completed = False
         active_id: Optional[str] = None
@@ -652,17 +663,31 @@ class ActiveRequestMiddleware:
                 return {"type": "http.request", "body": body, "more_body": False}
             return await receive()
 
-        try:
-            payload = json.loads(body) if body else {}
-            if isinstance(payload, dict) and payload.get("background") is not True:
+        def activate(payload, target=None):
+            nonlocal active_id, heartbeat
+            if active_id:
+                return
+            try:
                 active_id = start_active_request(
-                    payload, request.headers.get("Authorization", ""),
+                    payload, "" if admin else request.headers.get("Authorization", ""),
+                    admin_target=target,
                 )
-                # Correlate new tracking markers with actual terminal Logs rows.
                 request.state.active_tracking_id = active_id
                 heartbeat = asyncio.create_task(_heartbeat(active_id))
-        except Exception:
-            logger.warning("Could not start active-request tracking")
+            except Exception:
+                logger.warning("Could not start active-request tracking")
+
+        if admin:
+            # Only admin_playground_stream calls this after its auth dependency,
+            # same-origin and payload/target validations pass.
+            request.state.activate_admin_playground_tracking = activate
+        else:
+            try:
+                payload = json.loads(body) if body else {}
+                if isinstance(payload, dict) and payload.get("background") is not True:
+                    activate(payload)
+            except Exception:
+                logger.warning("Could not start active-request tracking")
 
         async def tracked_send(message):
             nonlocal response_completed
@@ -683,7 +708,7 @@ class ActiveRequestMiddleware:
 
         interrupted = None
         try:
-            await self.app(scope, replay_receive, tracked_send)
+            await self.app(scope, receive if admin else replay_receive, tracked_send)
         except asyncio.CancelledError:
             interrupted = "Request task cancelled before a terminal result was confirmed."
             raise

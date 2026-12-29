@@ -36,11 +36,27 @@ class ControlledStream(httpx.AsyncByteStream):
     def __init__(self, mode):
         self.mode = mode
         self.release = threading.Event()
+        self.first_release = threading.Event()
+        self.reason_release = threading.Event()
         self.closed = threading.Event()
         self.completed = False
 
     async def __aiter__(self):
         yield b": heartbeat\r\n\r\n"
+        if self.mode == "markdown":
+            while not self.first_release.is_set():
+                await asyncio.sleep(.02)
+            yield b'data: {"choices":[{"delta":{"reasoning_content":"Synthetic provider thought"}}]}\n\n'
+            while not self.reason_release.is_set():
+                await asyncio.sleep(.02)
+            yield event("# Heading\n\n- **Bold** and *em*\n- Item\n\n" + "```" + "python\nprint(1)")
+            while not self.release.is_set():
+                await asyncio.sleep(.02)
+            yield event("\n" + "```" + "\n[Safe](https://example.invalid) [Unsafe](javascript:alert) <img src=x onerror=alert(1)>")
+            yield b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'
+            yield b'data: [DONE]\n\n'
+            self.completed = True
+            return
         encoded = event("Prvi č")
         # Exercise fragmented UTF-8 bytes and SSE delimiters on the wire.
         for byte in encoded:
@@ -85,6 +101,23 @@ def main(output_dir):
             streams.append(stream)
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream, request=request)
 
+        import compute_plane
+        from fastapi.responses import Response, StreamingResponse
+        local_model="local/qwen35-0.8b-q4"
+        local_node={"api_mode":"compute_worker","model":"qwen35-0.8b-q4","name":"local-mock","node_id":"mock","allow_private":True}
+        compute_plane.endpoints=lambda model: [local_node] if model==local_model else []
+        local_payloads=[]
+        async def local_forward(endpoint,payload,**kwargs):
+            local_payloads.append(payload)
+            if payload.get("stream"):
+                async def body():
+                    yield event("Local synthetic result")
+                    yield b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'
+                    yield b'data: [DONE]\n\n'
+                return StreamingResponse(body(),media_type="text/event-stream")
+            return Response(json.dumps({"choices":[{"message":{"content":"Local synthetic result"},"finish_reason":"stop"}]}),media_type="application/json")
+        compute_plane.forward_http=local_forward
+        compute_plane.forward=local_forward
         core.http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         listener = socket.socket(); listener.bind(("127.0.0.1", 0)); listener.listen()
         host, port = listener.getsockname()
@@ -128,12 +161,23 @@ def main(output_dir):
 
                 partial = send("cancel")
                 expect(partial).to_have_text("Prvi č")
+                cancel_running=page.evaluate("fetch('/admin/logs/live').then(r=>r.json()).then(d=>d.running)")
+                assert len(cancel_running)==1 and cancel_running[0]["api_key_name"]=="Admin Playground"
+                cancel_id=cancel_running[0]["request_id"]
                 page.locator("#stopStream").click()
                 expect(page.locator(".pg-status.bad").last).to_contain_text("Stopped")
                 assert streams[-1].closed.wait(3), "User cancellation must close upstream stream"
                 assert not streams[-1].completed
                 expect(page.locator("#playgroundSubmit")).to_be_enabled()
-                print("PASS stop closes synthetic upstream and preserves partial display")
+                deadline=time.monotonic()+3
+                while time.monotonic()<deadline:
+                    if not page.evaluate("fetch('/admin/logs/live').then(r=>r.json()).then(d=>d.running)"):break
+                    time.sleep(.05)
+                assert not page.evaluate("fetch('/admin/logs/live').then(r=>r.json()).then(d=>d.running)")
+                with core.get_db_connection() as db:
+                    row=db.execute("SELECT stream_outcome FROM Logs WHERE request_id=?",(cancel_id,)).fetchone()
+                    assert row and row[0]=="cancelled"
+                print("PASS stop closes synthetic upstream, clears running marker, and preserves partial display")
 
                 # The stopped turn must not enter history. Use the same stream,
                 # then send a provider error after its first chunk.
@@ -171,6 +215,41 @@ def main(output_dir):
                 assert not payloads[-1].get("stream")
                 print("PASS non-streamed comparison mode retains previous working flow")
 
+                page.locator("#streamResponse").check()
+                answer = send("markdown")
+                def live_logs():
+                    return page.evaluate("fetch('/admin/logs/live').then(r=>r.json())")
+                deadline=time.monotonic()+5
+                while (not streams or streams[-1].mode!="markdown") and time.monotonic()<deadline: time.sleep(.02)
+                assert streams[-1].mode=="markdown"
+                live=live_logs()
+                assert len(live["running"])==1 and live["running"][0]["api_key_name"]=="Admin Playground",live
+                tracked=live["running"][0]["request_id"]
+                assert not streams[-1].completed
+                streams[-1].first_release.set()
+                reasoning=page.locator(".pg-thinking").last
+                expect(reasoning).to_be_visible()
+                assert not reasoning.evaluate("(e)=>e.open")
+                reasoning.locator("summary").click()
+                expect(reasoning.locator(".pg-thinking-text")).to_have_text("Synthetic provider thought")
+                assert not streams[-1].completed and live_logs()["running"][0]["request_id"]==tracked
+                streams[-1].reason_release.set()
+                expect(answer.locator("h1")).to_have_text("Heading")
+                expect(answer.locator("strong")).to_have_text("Bold")
+                expect(answer.locator("em")).to_have_text("em")
+                expect(answer.locator("pre code")).to_have_text("print(1)")
+                streams[-1].release.set()
+                expect(page.locator("#playgroundSubmit")).to_be_enabled()
+                expect(page.locator(".pg-meta").last).to_contain_text("Output token limit reached")
+                assert answer.locator("a").count()==1
+                assert answer.locator("img").count()==0 and "javascript:alert" in answer.inner_text()
+                assert not live_logs()["running"]
+                with core.get_db_connection() as db:
+                    row=db.execute("SELECT output FROM Logs WHERE request_id=?",(tracked,)).fetchone()
+                    assert row and "Synthetic provider thought" not in (row[0] or "")
+                assert not errors,errors
+                print("PASS live tracking before first output through reasoning, live Markdown/unsafe HTML, length finish, correlated terminal log")
+
                 page.locator("#exactSettings summary").click()
                 exact = [{"role": "system", "content": "Teach Italian."}, {"role": "assistant", "content": "Ciao!"}, {"role": "user", "content": "Ciao!"}]
                 page.locator("#exactMessages").fill(json.dumps(exact));page.locator("#exactRun").click()
@@ -191,9 +270,30 @@ def main(output_dir):
                 page.screenshot(path=str(output_dir/"mobile.png"))
                 assert not errors, errors
                 print("PASS mobile viewport genuine live stream, no browser JS errors")
+
+                page.locator("#newChat").click()
+                page.locator("#provider").select_option("compute:local")
+                page.locator("#model").select_option(local_model)
+                page.locator(".pg-settings summary").first.click()
+                expect(page.locator("#output-tokens")).to_be_visible()
+                expect(page.locator("#output-tokens")).to_have_value("1024")
+                page.locator("#output-tokens").fill("1536")
+                answer=send("local stream")
+                expect(answer).to_have_text("Local synthetic result")
+                expect(page.locator("#playgroundSubmit")).to_be_enabled()
+                assert local_payloads[-1]["max_tokens"]==1536 and local_payloads[-1]["stream"] is True
+                expect(page.locator(".pg-debug").last.locator("pre")).to_contain_text('"max_tokens": 1536')
+                page.locator("#streamResponse").uncheck()
+                page.locator("#output-tokens").fill("2048")
+                answer=send("local nonstream")
+                expect(answer).to_have_text("Local synthetic result")
+                expect(page.locator("#playgroundSubmit")).to_be_enabled()
+                assert local_payloads[-1]["max_tokens"]==2048 and local_payloads[-1]["stream"] is False
+                expect(page.locator(".pg-debug").last.locator("pre")).to_contain_text('"max_tokens": 2048')
+                print("PASS actual local token input reaches both wire paths with matching curl")
                 browser.close()
         finally:
-            for stream in streams: stream.release.set()
+            for stream in streams: stream.release.set();stream.first_release.set();stream.reason_release.set()
             server.should_exit=True; worker.join(10)
             asyncio.run(core.http_client.aclose())
 

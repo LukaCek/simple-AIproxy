@@ -537,7 +537,9 @@ if not any(
     )
 
 
-async def admin_logs_query(request: Request) -> JSONResponse:
+def admin_logs_query(request: Request) -> JSONResponse:
+    # Full-history filtering can scan many records. FastAPI executes sync
+    # handlers in its worker pool, not on the streaming event loop.
     import request_logs_query as search
     try:
         q = search.parse(request.query_params)
@@ -569,12 +571,6 @@ _LIVE_LOGS_SCRIPT = r"""
   const tableBody = document.querySelector('table tbody');
   if (!tableBody) return;
 
-  let latestId = Math.max(
-    0,
-    ...Array.from(tableBody.querySelectorAll('tr[data-log-id]'))
-      .map((row) => Number(row.dataset.logId || 0))
-      .filter(Number.isFinite)
-  );
   let failures = 0;
   let page=1, anchor=0, frozen=false, choicesLoaded=false, filters=new URLSearchParams(), revision=0, timer=null, inFlight=false;
   const form=document.getElementById('logFilters');

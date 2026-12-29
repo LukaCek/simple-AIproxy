@@ -35,7 +35,7 @@
 </div></details><div class="filter-actions mt-3"><label>Sort by<select name="sort"><option value="time">Time</option><option value="duration">Duration</option><option value="ttft">TTFT</option><option value="input_tokens">Prompt tokens</option><option value="output_tokens">Completion tokens</option><option value="total_tokens">Total tokens</option></select></label>
 <label>Order<select name="dir"><option value="desc">Descending</option><option value="asc">Ascending</option></select></label>
 <button type="submit">Apply filters</button><button type="reset">Clear</button>
-    </div><p class="mt-2 text-xs text-slate-500">Each filter is combined with the others. Tokens are reported across request attempts; unknown counts are shown as —.</p>
+    </div><p class="mt-2 text-xs text-slate-500">Each filter is combined with the others. Known token counts come from provider attempts or local compute metrics; missing counts are —. Totals can be partial if an attempt did not report usage.</p>
   </form>
   <div class="overflow-x-auto">
     <table class="request-log-table w-full table-fixed border-separate border-spacing-0 text-left text-sm">

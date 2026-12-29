@@ -4060,6 +4060,72 @@ async def admin_playground_run_async(
     })
 
 
+@app.post("/admin/playground/exact/run", dependencies=[Depends(verify_admin)])
+async def admin_playground_exact_run(request: Request, background_tasks: BackgroundTasks) -> JSONResponse:
+    """One bounded private replay, separate from ordinary interactive chat."""
+    from playground_messages import MessagesTooLarge, MAX_RAW_BYTES, MAX_OUTPUT_TOKENS, validate_messages
+    import simpleai_mcp_tools as mcp_tools
+    import sys
+
+    origin = request.headers.get("origin", "")
+    if (not origin or urlparse(origin).netloc != request.url.netloc
+            or request.headers.get("X-SimpleAI-Admin-Action") != "1"):
+        raise HTTPException(403, "Same-origin explicit admin action required")
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+        raise HTTPException(415, "Expected application/json")
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > MAX_RAW_BYTES:
+            raise HTTPException(413, "Conversation request exceeds size limit")
+        raw.extend(chunk)
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict) or set(data) != {"model", "messages"}:
+            raise ValueError("Provide model and messages")
+        model = data["model"]
+        if not isinstance(model, str) or model not in {g["name"] for g in get_groups()}:
+            raise ValueError("Select an existing chat routing group")
+        messages = validate_messages(data["messages"])
+    except MessagesTooLarge as exc:
+        raise HTTPException(413, str(exc)) from None
+    except (ValueError, RecursionError):
+        raise HTTPException(400, "Invalid exact conversation: select a chat routing group and supply text-only ordered messages ending in a user turn.") from None
+
+    prune_playground_jobs()
+    job_id = uuid.uuid4().hex
+    # No provider-specific bypass: both UI and MCP run the identical private,
+    # non-streaming request through the existing authenticated proxy API.
+    payload = {"model": model, "messages": messages, "stream": False,
+               "aiproxy_visibility": "private", "max_tokens": MAX_OUTPUT_TOKENS}
+    curl_command = build_curl_command(build_aiproxy_chat_completions_url(request), payload, True)
+    set_playground_job(job_id, {"job_id": job_id, "status": "pending", "success": None,
+        "provider": "group:" + model, "selected_model": model, "selected_reasoning": "",
+        "created_ts": time.time(), "created_at": datetime.utcnow().isoformat(),
+        "curl_command": curl_command})
+
+    async def run():
+        try:
+            result = await mcp_tools._playground(sys.modules[__name__], app, {
+                "model": model, "messages": messages, "max_tokens": MAX_OUTPUT_TOKENS, "confirm": True})
+            success = result.get("status_code") == 200 and not result.get("text_truncated")
+            set_playground_job(job_id, {"status": "done", "success": success,
+                "result": json.dumps(result, ensure_ascii=False),
+                "assistant_text": result.get("text") or result.get("error_category") or "No text returned",
+                "status_code": result.get("status_code"), "provider": result.get("provider_name") or "group:" + model,
+                "provider_model": result.get("provider_model"), "request_id": result.get("request_id"),
+                "target_type": "group", "error": None if success else "Exact replay failed or was truncated"})
+        except Exception:
+            # Do not expose exceptions, upstream credentials or message contents on failure.
+            set_playground_job(job_id, {"status": "error", "success": False, "result": None,
+                "assistant_text": "Exact replay failed. Check request diagnostics.", "status_code": 502,
+                "error": "Exact replay failed"})
+
+    background_tasks.add_task(run)
+    return JSONResponse({"ok": True, "pending": True, "job_id": job_id,
+                         "provider": "group:" + model, "selected_model": model,
+                         "curl_command": curl_command}, headers={"Cache-Control": "no-store"})
+
+
 @app.get("/admin/playground/jobs/{job_id}", dependencies=[Depends(verify_admin)])
 async def admin_playground_job_status(job_id: str) -> JSONResponse:
     job = get_playground_job(job_id)

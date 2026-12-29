@@ -1704,6 +1704,42 @@ def extract_chat_message_text(response_text: str) -> str:
     return text if text else response_text
 
 
+def playground_visible_answer(response_text: str) -> str:
+    """For admin chat, never turn protocol reasoning into final answer/history."""
+    try:
+        data = json.loads(response_text)
+    except (ValueError, TypeError):
+        if not any(line.startswith(("event:", "data:")) for line in response_text.splitlines()):
+            return response_text
+        final = []
+        for line in response_text.splitlines():
+            if not line.startswith("data:"):
+                continue
+            try:
+                event = json.loads(line[5:].strip())
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            if event.get("type") == "response.output_text.delta" and isinstance(event.get("delta"), str):
+                final.append(event["delta"])
+            elif isinstance(event.get("choices"), list):
+                text = extract_log_output_from_chat_payload(event)
+                if text:
+                    final.append(text)
+        return "".join(final)
+    if not isinstance(data, dict):
+        return response_text
+    if isinstance(data.get("choices"), list):
+        return extract_log_output_from_chat_payload(data)
+    if isinstance(data.get("output"), list):
+        return "".join(_log_text_from_content(item.get("content")) for item in data["output"]
+                       if isinstance(item, dict) and item.get("type") == "message")
+    if isinstance(data.get("output_text"), str):
+        return data["output_text"]
+    return ""
+
+
 def build_curl_command(target_url: str, payload: Dict[str, Any], has_auth: bool, bearer_placeholder: str = "API_KEY") -> str:
     payload_text = json.dumps(payload, ensure_ascii=False, indent=2)
     curl_flags = "-N -sS" if payload.get("stream") is True else "-sS"
@@ -1783,14 +1819,47 @@ def playground_reasoning_fields(effort: str = "", *, compute: bool = False) -> D
     return {"reasoning_effort": effort}
 
 
-def build_playground_curl_for_target(target: str, model_name: str, prompt: str, image_data_url: str = "", proxy_url: str = "/v1/chat/completions", visibility: str = "private", reasoning_effort: str = "", history=None) -> str:
+def playground_output_caps() -> Dict[str, int]:
+    from compute_catalog import CATALOG
+    caps = {f"local/{mid}": min(8192, int(item["ctx"]) - 1) for mid, item in CATALOG.items()}
+    active_caps = [caps[m] for m in compute_playground_models() if m in caps]
+    caps["local/auto"] = min(active_caps, default=4095)
+    return caps
+
+
+def playground_output_tokens(model: str, raw: str = "") -> int:
+    """Bound a local Playground generation to its catalog context.
+
+    The worker remains responsible for tokenizing the actual prompt and enforcing
+    its context window. No API or worker policy is changed by this UI control.
+    """
+    from compute_catalog import CATALOG
+    if model == "local/auto":
+        contexts = [CATALOG[m.removeprefix("local/")]["ctx"]
+                    for m in compute_playground_models()
+                    if m.removeprefix("local/") in CATALOG]
+        context = min(contexts, default=4096)
+    else:
+        context = CATALOG.get(model.removeprefix("local/"), {}).get("ctx", 4096)
+    maximum = min(8192, int(context) - 1)
+    if not raw:
+        return min(1024, maximum)
+    if not isinstance(raw, str) or not re.fullmatch(r"[0-9]{1,5}", raw):
+        raise HTTPException(422, "Maximum output tokens must be a whole number")
+    value = int(raw)
+    if not 1 <= value <= maximum:
+        raise HTTPException(422, f"Maximum output tokens must be between 1 and {maximum}")
+    return value
+
+
+def build_playground_curl_for_target(target: str, model_name: str, prompt: str, image_data_url: str = "", proxy_url: str = "/v1/chat/completions", visibility: str = "private", reasoning_effort: str = "", history=None, output_tokens: str = "", stream: bool = True) -> str:
     target_type, target_name = parse_playground_target(target)
     if target_type == "compute":
         if target_name != "local" or model_name not in compute_playground_models():
             raise HTTPException(status_code=404, detail="Compute model is not ready on a connected worker")
         if image_data_url:
             raise HTTPException(status_code=400, detail="CPU compute models in this catalog do not support images")
-        payload = {"model": model_name, "stream": False, **playground_reasoning_fields(reasoning_effort, compute=True), "max_tokens": 512 if reasoning_effort == "on" else 128,
+        payload = {"model": model_name, "stream": stream, **playground_reasoning_fields(reasoning_effort, compute=True), "max_tokens": playground_output_tokens(model_name, output_tokens),
                    "messages": build_playground_messages(prompt, history=history)}
         if visibility == "public":
             payload["aiproxy_visibility"] = "public"
@@ -1809,7 +1878,7 @@ def build_playground_curl_for_target(target: str, model_name: str, prompt: str, 
         if not model_name or model_name not in get_models_for_provider(target_name):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Model '{model_name}' is not configured for provider '{target_name}'")
         payload_model = model_name
-    payload = {"model": payload_model, "messages": build_playground_messages(prompt, image_data_url, history), "stream": True,
+    payload = {"model": payload_model, "messages": build_playground_messages(prompt, image_data_url, history), "stream": stream,
                **playground_reasoning_fields(reasoning_effort)}
     return build_curl_command(proxy_url, payload, True)
 
@@ -1835,14 +1904,14 @@ def prune_playground_jobs(max_age_seconds: int = 3600) -> None:
                 playground_jobs.pop(job_id, None)
 
 
-async def run_playground_job(job_id: str, target: str, model: str, prompt: str, image_data_url: str, visibility: str = "private", reasoning_effort: str = "", history=None) -> None:
+async def run_playground_job(job_id: str, target: str, model: str, prompt: str, image_data_url: str, visibility: str = "private", reasoning_effort: str = "", history=None, output_tokens: str = "") -> None:
     try:
-        response = await test_playground_target(target, model, prompt, image_data_url=image_data_url, visibility=visibility, reasoning_effort=reasoning_effort, **({"history": history} if history else {}))
+        response = await test_playground_target(target, model, prompt, image_data_url=image_data_url, visibility=visibility, reasoning_effort=reasoning_effort, **({"history": history} if history else {}), **({"output_tokens": output_tokens} if output_tokens else {}))
         set_playground_job(job_id, {
             "status": "done",
             "success": bool(response.get("success")),
             "result": response.get("response"),
-            "assistant_text": response.get("assistant_text") or response.get("response"),
+            "assistant_text": response.get("assistant_text", response.get("response")),
             "status_code": response.get("status_code"),
             "provider": response.get("provider"),
             "target": target,
@@ -1865,20 +1934,20 @@ async def run_playground_job(job_id: str, target: str, model: str, prompt: str, 
         })
 
 
-async def test_playground_target(target: str, model_name: str, prompt: str, image_data_url: str = "", visibility: str = "private", reasoning_effort: str = "", history=None) -> Dict[str, Any]:
+async def test_playground_target(target: str, model_name: str, prompt: str, image_data_url: str = "", visibility: str = "private", reasoning_effort: str = "", history=None, output_tokens: str = "") -> Dict[str, Any]:
     target_type, target_name = parse_playground_target(target)
     fields = {"reasoning_effort": reasoning_effort} if reasoning_effort else {}
     if history:
         fields["history"] = history
     if target_type == "compute":
-        return await test_compute_playground_model(target_name, model_name, prompt, image_data_url, visibility, **fields)
+        return await test_compute_playground_model(target_name, model_name, prompt, image_data_url, visibility, **fields, **({"output_tokens": output_tokens} if output_tokens else {}))
     if target_type == "group":
         return await test_group_model(target_name, model_name, prompt, image_data_url=image_data_url, **fields)
     return await test_provider_model(target_name, model_name, prompt, image_data_url=image_data_url, **fields)
 
 
 async def test_compute_playground_model(target: str, model: str, prompt: str,
-                                        image: str = "", visibility: str = "private", reasoning_effort: str = "", history=None) -> Dict[str, Any]:
+                                        image: str = "", visibility: str = "private", reasoning_effort: str = "", history=None, output_tokens: str = "") -> Dict[str, Any]:
     """Use existing WSS compute plane; never bypass per-node trust checks."""
     if target != "local" or model not in compute_playground_models():
         raise HTTPException(404, "Compute model is not ready on a connected worker")
@@ -1889,7 +1958,7 @@ async def test_compute_playground_model(target: str, model: str, prompt: str,
     from compute_plane import endpoints as compute_endpoints, automatic_endpoints, forward, ComputeInferenceError
     from compute_scheduler import order_candidates
 
-    payload = {"model": model, "stream": False, **playground_reasoning_fields(reasoning_effort, compute=True), "max_tokens": 512 if reasoning_effort == "on" else 128,
+    payload = {"model": model, "stream": False, **playground_reasoning_fields(reasoning_effort, compute=True), "max_tokens": playground_output_tokens(model, output_tokens),
                "messages": build_playground_messages(prompt, history=history)}
     if visibility == "public":
         payload["aiproxy_visibility"] = "public"
@@ -1906,7 +1975,7 @@ async def test_compute_playground_model(target: str, model: str, prompt: str,
         try:
             response = await forward(node, dict(payload))
             output = response.body.decode("utf-8", errors="replace")
-            result = extract_chat_message_text(output)
+            result = playground_visible_answer(output)
             return {"success": True, "provider": node["name"],
                     "status_code": response.status_code, "response": output,
                     "assistant_text": result, "target_type": "compute"}
@@ -2015,11 +2084,11 @@ async def test_provider_model(provider_name: str, model_name: str, prompt: str, 
                 try:
                     parsed = response.json()
                     output = json.dumps(parsed, indent=2, ensure_ascii=False)
-                    assistant_text = extract_response_text(parsed)
+                    assistant_text = playground_visible_answer(text)
                 except Exception:
-                    assistant_text = extract_response_text_from_sse(text) or text
+                    assistant_text = playground_visible_answer(text)
                     output = text
-                finish_log(response.status_code, model_name, output=assistant_text or output, first_response_at=first_response_at)
+                finish_log(response.status_code, model_name, output=assistant_text, first_response_at=first_response_at)
                 return {"success": True, "provider": provider_name, "status_code": response.status_code, "response": output, "assistant_text": assistant_text, "curl_command": curl_command, **metrics()}
             error_text = provider_html_error(api_mode, text) if looks_like_html_response(text, content_type) else text
             finish_log(response.status_code, model_name, error=error_text, first_response_at=first_response_at)
@@ -2042,8 +2111,8 @@ async def test_provider_model(provider_name: str, model_name: str, prompt: str, 
                     output = json.dumps(parsed, indent=2, ensure_ascii=False)
                 except json.JSONDecodeError:
                     output = text
-                assistant_text = extract_chat_message_text(text)
-                finish_log(response.status_code, model_name, output=assistant_text or output, first_response_at=first_response_at)
+                assistant_text = playground_visible_answer(text)
+                finish_log(response.status_code, model_name, output=assistant_text, first_response_at=first_response_at)
                 return {"success": True, "provider": provider_name, "status_code": response.status_code, "response": output, "assistant_text": assistant_text, "curl_command": curl_command, **metrics()}
             error_text = provider_html_error(api_mode, text) if looks_like_html_response(text, content_type) else text
             finish_log(response.status_code, model_name, error=error_text, first_response_at=first_response_at)
@@ -2080,7 +2149,7 @@ async def _test_routed_group(group_name: str, payload: Dict[str, Any]) -> Dict[s
                 " FROM Logs WHERE api_key=? ORDER BY id DESC LIMIT 1", (key,)
             ).fetchone()
         output = response.text
-        assistant = extract_chat_message_text(output) if response.status_code == 200 else output
+        assistant = playground_visible_answer(output) if response.status_code == 200 else output
         return {"success": response.status_code == 200,
                 "provider": row["provider_name"] if row else "group:" + group_name,
                 "target_type": "group", "status_code": response.status_code,
@@ -2151,11 +2220,11 @@ async def test_group_model(group_name: str, model_name: str, prompt: str, image_
                     try:
                         parsed = response.json()
                         output = json.dumps(parsed, indent=2, ensure_ascii=False)
-                        assistant_text = extract_response_text(parsed)
+                        assistant_text = playground_visible_answer(text)
                     except Exception:
-                        assistant_text = extract_response_text_from_sse(text) or text
+                        assistant_text = playground_visible_answer(text)
                         output = text
-                    finish_log(response.status_code, output=assistant_text or output)
+                    finish_log(response.status_code, output=assistant_text)
                     return {"success": True, "provider": provider_name, "target_type": "group", "status_code": response.status_code, "response": output, "assistant_text": assistant_text}
                 if error_policy.ambiguous_status(response.status_code, text):
                     diagnostic = error_policy.Diagnostic("execution_uncertain", upstream_status=response.status_code)
@@ -2184,8 +2253,8 @@ async def test_group_model(group_name: str, model_name: str, prompt: str, image_
                         output = json.dumps(parsed, indent=2, ensure_ascii=False)
                     except json.JSONDecodeError:
                         output = text
-                    assistant_text = extract_chat_message_text(text)
-                    finish_log(response.status_code, output=assistant_text or output)
+                    assistant_text = playground_visible_answer(text)
+                    finish_log(response.status_code, output=assistant_text)
                     return {"success": True, "provider": provider_name, "target_type": "group", "status_code": response.status_code, "response": output, "assistant_text": assistant_text}
                 if error_policy.ambiguous_status(response.status_code, text):
                     diagnostic = error_policy.Diagnostic("execution_uncertain", upstream_status=response.status_code)
@@ -3989,6 +4058,7 @@ def admin_playground(request: Request, result: Optional[str] = None, provider: O
             "providers": playground_chat_targets(),
             "groups": get_groups(),
             "compute_models": compute_playground_models(),
+            "local_output_caps": playground_output_caps(),
             "reasoning_efforts": reasoning.EFFORTS,
             "result": result,
             "provider": provider,
@@ -4010,6 +4080,7 @@ async def admin_playground_run_async(
     aiproxy_visibility: str = Form("private"),
     reasoning_effort: str = Form(""),
     history: str = Form(""),
+    output_tokens: str = Form(""),
 ) -> JSONResponse:
     if aiproxy_visibility not in ("private", "public"):
         raise HTTPException(400, "Invalid compute prompt visibility")
@@ -4025,6 +4096,8 @@ async def admin_playground_run_async(
         visibility=aiproxy_visibility,
         reasoning_effort=reasoning_effort,
         history=conversation,
+        output_tokens=output_tokens,
+        stream=False,
     )
     job_id = uuid.uuid4().hex
     with playground_jobs_lock:
@@ -4046,7 +4119,7 @@ async def admin_playground_run_async(
             "created_at": datetime.utcnow().isoformat(),
             "updated_at": datetime.utcnow().isoformat(),
         }
-    background_tasks.add_task(run_playground_job, job_id, provider, model, prompt, image_data_url, aiproxy_visibility, reasoning_effort, conversation)
+    background_tasks.add_task(run_playground_job, job_id, provider, model, prompt, image_data_url, aiproxy_visibility, reasoning_effort, conversation, output_tokens)
     return JSONResponse({
         "ok": True,
         "pending": True,
@@ -4058,6 +4131,72 @@ async def admin_playground_run_async(
         "image_filename": image_filename,
         "curl_command": curl_command,
     })
+
+
+@app.post("/admin/playground/exact/run", dependencies=[Depends(verify_admin)])
+async def admin_playground_exact_run(request: Request, background_tasks: BackgroundTasks) -> JSONResponse:
+    """One bounded private replay, separate from ordinary interactive chat."""
+    from playground_messages import MessagesTooLarge, MAX_RAW_BYTES, MAX_OUTPUT_TOKENS, validate_messages
+    import simpleai_mcp_tools as mcp_tools
+    import sys
+
+    origin = request.headers.get("origin", "")
+    if (not origin or urlparse(origin).netloc != request.url.netloc
+            or request.headers.get("X-SimpleAI-Admin-Action") != "1"):
+        raise HTTPException(403, "Same-origin explicit admin action required")
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+        raise HTTPException(415, "Expected application/json")
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > MAX_RAW_BYTES:
+            raise HTTPException(413, "Conversation request exceeds size limit")
+        raw.extend(chunk)
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict) or set(data) != {"model", "messages"}:
+            raise ValueError("Provide model and messages")
+        model = data["model"]
+        if not isinstance(model, str) or model not in {g["name"] for g in get_groups()}:
+            raise ValueError("Select an existing chat routing group")
+        messages = validate_messages(data["messages"])
+    except MessagesTooLarge as exc:
+        raise HTTPException(413, str(exc)) from None
+    except (ValueError, RecursionError):
+        raise HTTPException(400, "Invalid exact conversation: select a chat routing group and supply text-only ordered messages ending in a user turn.") from None
+
+    prune_playground_jobs()
+    job_id = uuid.uuid4().hex
+    # No provider-specific bypass: both UI and MCP run the identical private,
+    # non-streaming request through the existing authenticated proxy API.
+    payload = {"model": model, "messages": messages, "stream": False,
+               "aiproxy_visibility": "private", "max_tokens": MAX_OUTPUT_TOKENS}
+    curl_command = build_curl_command(build_aiproxy_chat_completions_url(request), payload, True)
+    set_playground_job(job_id, {"job_id": job_id, "status": "pending", "success": None,
+        "provider": "group:" + model, "selected_model": model, "selected_reasoning": "",
+        "created_ts": time.time(), "created_at": datetime.utcnow().isoformat(),
+        "curl_command": curl_command})
+
+    async def run():
+        try:
+            result = await mcp_tools._playground(sys.modules[__name__], app, {
+                "model": model, "messages": messages, "max_tokens": MAX_OUTPUT_TOKENS, "confirm": True})
+            success = result.get("status_code") == 200 and not result.get("text_truncated")
+            set_playground_job(job_id, {"status": "done", "success": success,
+                "result": json.dumps(result, ensure_ascii=False),
+                "assistant_text": result.get("text") or result.get("error_category") or "No text returned",
+                "status_code": result.get("status_code"), "provider": result.get("provider_name") or "group:" + model,
+                "provider_model": result.get("provider_model"), "request_id": result.get("request_id"),
+                "target_type": "group", "error": None if success else "Exact replay failed or was truncated"})
+        except Exception:
+            # Do not expose exceptions, upstream credentials or message contents on failure.
+            set_playground_job(job_id, {"status": "error", "success": False, "result": None,
+                "assistant_text": "Exact replay failed. Check request diagnostics.", "status_code": 502,
+                "error": "Exact replay failed"})
+
+    background_tasks.add_task(run)
+    return JSONResponse({"ok": True, "pending": True, "job_id": job_id,
+                         "provider": "group:" + model, "selected_model": model,
+                         "curl_command": curl_command}, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/admin/playground/jobs/{job_id}", dependencies=[Depends(verify_admin)])
@@ -4077,10 +4216,11 @@ async def admin_playground_run(
     image: Optional[UploadFile] = File(None),
     aiproxy_visibility: str = Form("private"),
     reasoning_effort: str = Form(""),
+    output_tokens: str = Form(""),
 ) -> Any:
     try:
         image_data_url, image_filename = await image_upload_to_data_url(image)
-        response = await test_playground_target(provider, model, prompt, image_data_url=image_data_url, visibility=aiproxy_visibility, reasoning_effort=reasoning_effort)
+        response = await test_playground_target(provider, model, prompt, image_data_url=image_data_url, visibility=aiproxy_visibility, reasoning_effort=reasoning_effort, **({"output_tokens": output_tokens} if output_tokens else {}))
         response["curl_command"] = build_playground_curl_for_target(
             provider,
             model,
@@ -4089,6 +4229,7 @@ async def admin_playground_run(
             proxy_url=build_aiproxy_chat_completions_url(request),
             visibility=aiproxy_visibility,
             reasoning_effort=reasoning_effort,
+            output_tokens=output_tokens, stream=False,
         )
         error = None if response.get("success") else response.get("response")
     except HTTPException as exc:
@@ -4102,6 +4243,7 @@ async def admin_playground_run(
             "providers": playground_chat_targets(),
             "groups": get_groups(),
             "compute_models": compute_playground_models(),
+            "local_output_caps": playground_output_caps(),
             "reasoning_efforts": reasoning.EFFORTS,
             "result": response.get("response"),
             "assistant_text": response.get("assistant_text"),

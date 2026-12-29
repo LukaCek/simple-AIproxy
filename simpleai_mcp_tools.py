@@ -135,12 +135,17 @@ TOOLS = [
           "original_name":string("Existing group name if editing",maxlen=100),
           "kind":{"type":"string","enum":["chat","transcription"]},**CONFIRM},
          ("name","strategy","members","confirm"),write=True),
-    spec("run_playground", "Submit a bounded real private test through SimpleAI /v1/chat/completions; may consume provider credits. Never expose the temporary API key.",
+    spec("run_playground", "Submit a bounded real private test through SimpleAI /v1/chat/completions; may consume provider credits. Provide exactly one of prompt or ordered text messages (existing chat groups only). Never expose the temporary API key.",
          {"model":string("Model ID or routing group",maxlen=128),
-          "prompt":string("Short test prompt; stored in the usual proxy request log",maxlen=1024),
+          "prompt":string("Short test prompt; mutually exclusive with messages; stored in the usual proxy request log",maxlen=1024),
+          "messages":{"type":"array","description":"Exact text conversation including optional initial system, then user/assistant roles; final user required. Existing chat routing groups only. Sent in order; provider logging applies.",
+                      "minItems":1,"maxItems":122,"items":{"type":"object","properties":{
+                          "role":{"type":"string","enum":["system","user","assistant"]},
+                          "content":{"type":"string","minLength":1,"maxLength":12000}},
+                          "required":["role","content"],"additionalProperties":False}},
           "max_tokens":bounded("Maximum tokens (up to 256)",top=256),
           "reasoning_effort":string("Effort, e.g. high or xhigh; local models accept on or none",maxlen=16),
-          **CONFIRM},("model","prompt","confirm"),write=True,open_world=True),
+          **CONFIRM},("model","confirm"),write=True,open_world=True),
 ]
 TOOL_BY_NAME = {t["name"]: t for t in TOOLS}
 
@@ -560,12 +565,23 @@ def _confirm(args):
 async def _playground(core, app, args) -> dict:
     _confirm(args)
     model = args.get("model")
-    prompt = args.get("prompt")
-    if (not isinstance(model,str) or not 1 <= len(model) <= 128
-            or not isinstance(prompt,str) or not 1 <= len(prompt) <= 1024):
-        raise ValueError("Invalid model or short test prompt")
-    max_tokens = args.get("max_tokens", 96)
-    if type(max_tokens) is not int or not 1 <= max_tokens <= 256:
+    if not isinstance(model, str) or not 1 <= len(model) <= 128:
+        raise ValueError("Invalid model")
+    exact = "messages" in args
+    if ("prompt" in args) == exact:
+        raise ValueError("Provide exactly one of prompt or messages")
+    from playground_messages import validate_messages, MAX_OUTPUT_TOKENS
+    if exact:
+        messages = validate_messages(args["messages"])
+        if model not in {g["name"] for g in core.get_groups()}:
+            raise ValueError("Exact messages require an existing chat routing group")
+    else:
+        prompt = args["prompt"]
+        if not isinstance(prompt, str) or not 1 <= len(prompt) <= 1024:
+            raise ValueError("Invalid short test prompt")
+        messages = [{"role": "user", "content": prompt}]
+    max_tokens = args.get("max_tokens", MAX_OUTPUT_TOKENS if exact else 96)
+    if type(max_tokens) is not int or not 1 <= max_tokens <= MAX_OUTPUT_TOKENS:
         raise ValueError("max_tokens must be 1..256")
     effort = args.get("reasoning_effort", "")
     if not isinstance(effort, str):
@@ -591,7 +607,17 @@ async def _playground(core, app, args) -> dict:
                 json={"model": model, "stream":False, **reasoning_fields,
                       "aiproxy_visibility":"private",
                       "max_tokens":max_tokens,
-                      "messages":[{"role":"user","content":prompt}]}), timeout=100)
+                      "messages":messages}), timeout=100)
+        route = {}
+        if exact:
+            with core.get_db_connection() as db:
+                row = db.execute(
+                    "SELECT provider_name,provider_model,request_id FROM Logs WHERE api_key=? ORDER BY id DESC LIMIT 1",
+                    (ephemeral_key,)).fetchone()
+            if row:
+                route = {name: _read_safe(row[name]) for name in ("provider_name", "provider_model", "request_id") if row[name]}
+            route.update(message_count=len(messages), requested_output_tokens=max_tokens,
+                         configured_upstream_minimum_tokens=core.MIN_COMPLETION_TOKENS)
         try:
             body=response.json()
         except ValueError:
@@ -604,13 +630,17 @@ async def _playground(core, app, args) -> dict:
             return {"status_code":response.status_code,"model":model,
                     "elapsed_ms":int((time.monotonic()-start)*1000),
                     "error_category":diagnostic.code if diagnostic else _code(body.get("detail") if isinstance(body,dict) else ""),
-                    **({"error_diagnostic":diagnostic.metadata()} if diagnostic else {})}
+                    **route, **({"error_diagnostic":diagnostic.metadata()} if diagnostic else {})}
         choices = body.get("choices",[]) if isinstance(body,dict) else []
         text = ""
-        if choices and isinstance(choices[0],dict):
-            text = str(choices[0].get("message",{}).get("content") or "")[:2500]
+        message = choices[0].get("message") if choices and isinstance(choices[0],dict) else None
+        if isinstance(message, dict):
+            text = str(message.get("content") or "")
+        text = text.replace(ephemeral_key, "[REDACTED]")
+        limit = 16000 if exact else 2500
         return {"status_code":200,"model":model,"elapsed_ms":int((time.monotonic()-start)*1000),
-                "text":text, "finish_reason":choices[0].get("finish_reason") if choices else None}
+                "text":text[:limit], "finish_reason":choices[0].get("finish_reason") if choices and isinstance(choices[0],dict) else None,
+                **route, **({"text_truncated": len(text)>limit} if exact else {})}
     finally:
         with core.get_db_connection() as db:
             db.execute("DELETE FROM API_Keys WHERE id=?", (key_id,))

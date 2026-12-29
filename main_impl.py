@@ -137,11 +137,16 @@ def init_database() -> None:
             "retry_at_utc": "TEXT",
             "quota_limit": "TEXT",
             "quota_retry_stage": "TEXT",
+            "request_type": "TEXT",
         }
         for column, column_type in migrations.items():
             if column not in existing_columns:
                 cursor.execute(f"ALTER TABLE Logs ADD COLUMN {column} {column_type}")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_logs_request_id ON Logs(request_id)")
+        for columns in ("api_key_name, id", "requested_model, id", "provider_name, provider_model, id", "request_type, id"):
+            if set(columns.split(", ")).issubset(existing_columns | set(migrations)):
+                index = columns.replace(", ", "_")
+                cursor.execute(f"CREATE INDEX IF NOT EXISTS idx_logs_filter_{index} ON Logs({columns})")
         cursor.execute(
             """
             CREATE TABLE IF NOT EXISTS ProviderAttempts (
@@ -890,13 +895,17 @@ def list_logs(limit: int = 200) -> List[Dict[str, Any]]:
             SELECT id, api_key, api_key_name, request_id, requested_model, group_name, provider_name, provider_model,
                    status_code, started_at, first_response_at, ended_at, first_response_ms, total_ms,
                    prompt, output, error, created_at, stream_outcome,
-                   retry_after_seconds, retry_at_utc, quota_limit, quota_retry_stage,
+                   retry_after_seconds, retry_at_utc, quota_limit, quota_retry_stage, request_type,
             """ + reasoning.log_columns() + """
             FROM Logs ORDER BY id DESC LIMIT ?
             """,
             (limit,),
         )
         rows = [dict(row) for row in cursor.fetchall()]
+    return format_log_rows(rows)
+
+
+def format_log_rows(rows):
     for row in rows:
         if row.get("total_ms") is not None:
             row["duration"] = f"{float(row['total_ms']) / 1000:.2f}s"
@@ -908,10 +917,10 @@ def list_logs(limit: int = 200) -> List[Dict[str, Any]]:
             except Exception:
                 row["duration"] = "-"
         row["first_response"] = f"{float(row['first_response_ms']) / 1000:.2f}s" if row.get("first_response_ms") is not None else "-"
-        key = row.get("api_key") or ""
-        row["api_key_display"] = f"{row.get('api_key_name') or '-'} ({key[:6]}…{key[-4:]})" if key else (row.get("api_key_name") or "-")
+        key = row.pop("api_key", None) or ""
+        row["api_key_display"] = row.get("api_key_name") or "-"
         row["api_key_hash"] = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16] if key else "-"
-        row["type"] = "LLM"
+        row["type"] = {"chat": "Chat", "tts": "TTS", "stt": "STT"}.get(row.get("request_type"), "Unknown")
         row["request_id"] = row.get("request_id") or f"log-{row.get('id')}"
         row["modal_payload"] = {k: v for k, v in row.items() if k not in {"api_key", "modal_payload"}}
     return rows
@@ -939,7 +948,10 @@ def insert_log(
     retry_at_utc: Optional[str] = None,
     quota_limit: Optional[str] = None,
     quota_retry_stage: Optional[str] = None,
+    request_type: str = "chat",
 ) -> None:
+    if request_type not in ("chat", "tts", "stt", "unknown"):
+        raise ValueError("Unsupported request type")
     if stream_outcome not in ("not_streamed", "completed", "cancelled", "interrupted"):
         raise ValueError("Unsupported stream outcome")
     with get_db_connection() as conn:
@@ -950,8 +962,8 @@ def insert_log(
                 api_key, api_key_name, request_id, requested_model, group_name, provider_name, provider_model,
                 status_code, started_at, first_response_at, ended_at, first_response_ms, total_ms,
                 prompt, output, error, created_at, stream_outcome,
-                retry_after_seconds, retry_at_utc, quota_limit, quota_retry_stage
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                retry_after_seconds, retry_at_utc, quota_limit, quota_retry_stage, request_type
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 api_key,
@@ -972,7 +984,7 @@ def insert_log(
                 truncate_text(error_policy.persist(error) or "", 4000) if error else None,
                 datetime.utcnow().isoformat(),
                 stream_outcome,
-                retry_after_seconds, retry_at_utc, quota_limit, quota_retry_stage,
+                retry_after_seconds, retry_at_utc, quota_limit, quota_retry_stage, request_type,
             ),
         )
         conn.commit()
@@ -3662,7 +3674,7 @@ def admin_log_provider_attempts(request_id: str) -> JSONResponse:
 
 @app.get("/admin/logs", response_class=HTMLResponse, dependencies=[Depends(verify_admin)])
 def admin_logs(request: Request) -> Any:
-    return templates.TemplateResponse(request=request, name="logs.html", context={"logs": list_logs()})
+    return templates.TemplateResponse(request=request, name="logs.html", context={"logs": list_logs(limit=50)})
 
 
 @app.get("/admin/config", response_class=HTMLResponse, dependencies=[Depends(verify_admin)])

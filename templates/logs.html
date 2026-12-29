@@ -10,11 +10,38 @@
     <div id="recentLogCount" class="rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-500">{{ logs|length }} recent calls</div>
   </div>
 
+  <form id="logFilters" class="log-filters border-b border-slate-200 px-4 py-4">
+    <div class="filter-grid">
+<label>Request type<select name="type"><option value="">All</option><option value="chat">Chat / text</option><option value="tts">Speech synthesis (TTS)</option><option value="stt">Transcription (STT)</option><option value="unknown">Unknown</option></select></label>
+<label>State<select name="state"><option value="">All</option><option value="running">Running</option><option value="completed">Completed</option><option value="error">Error</option><option value="cancelled">Cancelled</option><option value="interrupted">Interrupted</option><option value="unknown">Unknown</option></select></label>
+<label>API key label<input type="text" name="api_key_name" maxlength="256" list="log-options-api_key_name"><datalist id="log-options-api_key_name"></datalist></label>
+<label>Requested model<input type="text" name="requested_model" maxlength="256" list="log-options-requested_model"><datalist id="log-options-requested_model"></datalist></label>
+<label>Provider<input type="text" name="provider_name" maxlength="256" list="log-options-provider_name"><datalist id="log-options-provider_name"></datalist></label>
+<label>Provider model<input type="text" name="provider_model" maxlength="256" list="log-options-provider_model"><datalist id="log-options-provider_model"></datalist></label>
+</div><details class="mt-3"><summary class="cursor-pointer text-sm font-medium">More filters</summary><div class="filter-grid mt-3"><label>Streaming<select name="stream"><option value="">All</option><option value="yes">Yes</option><option value="no">No</option><option value="unknown">Unknown</option></select></label>
+<label>Has recorded error<select name="errors"><option value="">All</option><option value="yes">Yes</option><option value="no">No</option></select></label>
+<label>From date (UTC)<input type="date" name="date_from" maxlength="256"></label>
+<label>Through date (UTC)<input type="date" name="date_to" maxlength="256"></label>
+<label>Duration (ms) min<input type="number" name="total_ms_min" min="0" step="any"></label>
+<label>Duration (ms) max<input type="number" name="total_ms_max" min="0" step="any"></label>
+<label>TTFT (ms) min<input type="number" name="first_response_ms_min" min="0" step="any"></label>
+<label>TTFT (ms) max<input type="number" name="first_response_ms_max" min="0" step="any"></label>
+<label>Prompt tokens min<input type="number" name="input_tokens_min" min="0" step="any"></label>
+<label>Prompt tokens max<input type="number" name="input_tokens_max" min="0" step="any"></label>
+<label>Completion tokens min<input type="number" name="output_tokens_min" min="0" step="any"></label>
+<label>Completion tokens max<input type="number" name="output_tokens_max" min="0" step="any"></label>
+<label>Total tokens min<input type="number" name="total_tokens_min" min="0" step="any"></label>
+<label>Total tokens max<input type="number" name="total_tokens_max" min="0" step="any"></label>
+</div></details><div class="filter-actions mt-3"><label>Sort by<select name="sort"><option value="time">Time</option><option value="duration">Duration</option><option value="ttft">TTFT</option><option value="input_tokens">Prompt tokens</option><option value="output_tokens">Completion tokens</option><option value="total_tokens">Total tokens</option></select></label>
+<label>Order<select name="dir"><option value="desc">Descending</option><option value="asc">Ascending</option></select></label>
+<button type="submit">Apply filters</button><button type="reset">Clear</button>
+    </div><p class="mt-2 text-xs text-slate-500">Each filter is combined with the others. Tokens are reported across request attempts; unknown counts are shown as —.</p>
+  </form>
   <div class="overflow-x-auto">
     <table class="request-log-table w-full table-fixed border-separate border-spacing-0 text-left text-sm">
-      <colgroup><col class="log-when"><col class="log-status"><col class="log-key"><col class="log-route"><col class="log-timing"><col class="log-preview"></colgroup>
+      <colgroup><col class="log-when"><col class="log-status"><col class="log-key"><col class="log-route"><col class="log-timing"><col class="log-tokens"><col class="log-preview"></colgroup>
       <thead class="bg-slate-50 text-xs font-medium text-slate-500">
-        <tr><th scope="col">Time <span class="font-normal">UTC</span></th><th scope="col">Status</th><th scope="col">Key name</th><th scope="col">Model / provider</th><th scope="col">Total / TTFT</th><th scope="col">Prompt</th></tr>
+        <tr><th scope="col"><button type="button" data-log-sort="time">Time ↕</button> <span class="font-normal">UTC</span></th><th scope="col">Status</th><th scope="col">Key name</th><th scope="col">Model / provider</th><th scope="col"><button type="button" data-log-sort="duration">Total ↕</button> / <button type="button" data-log-sort="ttft">TTFT ↕</button></th><th scope="col">Tokens <span class="font-normal"><button type="button" data-log-sort="input_tokens">in↕</button> / <button type="button" data-log-sort="output_tokens">out↕</button> / <button type="button" data-log-sort="total_tokens">total↕</button></span></th><th scope="col">Prompt</th></tr>
       </thead>
       <tbody class="divide-y divide-slate-100 bg-white">
         {% for log in logs %}
@@ -26,20 +53,37 @@
         </tr>
         <script type="application/json" id="log-json-{{ log.id }}">{{ log.modal_payload|tojson }}</script>
         {% else %}
-        <tr><td colspan="6" class="py-10 text-center text-slate-500">No logs yet.</td></tr>
+        <tr><td colspan="7" class="py-10 text-center text-slate-500">No logs yet.</td></tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
+  <div class="filter-actions px-4 py-3 border-t border-slate-200"><button id="logLatest" type="button">Latest / live</button><button id="logPrev" type="button" disabled>Previous</button><span id="logPage" class="text-sm">Page 1</span><button id="logNext" type="button">Next</button></div>
 </section>
 <style>
+.log-filters {padding:1rem 1.15rem;border-bottom:1px solid #64748b55;}
+.filter-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:.75rem;}
+.log-filters label,.filter-actions label {display:flex;flex-direction:column;gap:.25rem;font-size:.75rem;font-weight:600;}
+.log-filters input,.log-filters select,.filter-actions select,.filter-actions button {border:1px solid #64748b;border-radius:.65rem;background:transparent;color:inherit;padding:.45rem .6rem;min-width:0;}
+.filter-actions {display:flex;align-items:end;gap:.5rem;flex-wrap:wrap;}
+.filter-actions button {cursor:pointer;font-size:.8rem;font-weight:600;}
+.filter-actions button[type=submit] {background:#2563eb;border-color:#2563eb;color:#fff;}
+.log-filters details {margin-top:.75rem;}
+.log-filters summary {padding:.35rem 0;}
+.request-log-table [data-log-sort] {border:0;background:transparent;color:inherit;padding:0;cursor:pointer;font:inherit;white-space:nowrap;line-height:1.35;}
+.request-log-table [data-log-sort]:hover {text-decoration:underline;}
+.request-log-table [data-log-sort]:focus-visible,.filter-actions button:focus-visible {outline:2px solid #60a5fa;outline-offset:3px;}
+#logPage {align-self:center;}
+.filter-actions button:disabled {opacity:.45;cursor:default;}
+.request-log-table .log-tokens {width:10rem;}
+
 #logModal.hidden { display:none !important; }
 #logModal.flex { display:flex; }
 .request-log-table :is(th,td) { padding: .5rem .75rem; vertical-align: middle; }
-.request-log-table .log-when { width: 5.25rem; }
+.request-log-table .log-when { width: 5.5rem; }
 .request-log-table .log-status { width: 7rem; }
-.request-log-table .log-key { width: 21%; }
-.request-log-table .log-route { width: 26%; }
+.request-log-table .log-key { width: 18%; }
+.request-log-table .log-route { width: 25%; }
 .request-log-table .log-timing { width: 7rem; }
 .request-log-table .log-primary, .request-log-table .log-secondary { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .request-log-table .log-secondary { font-size:.72rem; color:#aaa; margin-top:.125rem; }
@@ -48,7 +92,7 @@
 #logModal .log-state-error, .request-log-table .log-state-error { background:#351d23; color:#ff9aab; }
 #logModal .log-state-wait, .request-log-table .log-state-wait { background:#302619; color:#ffd18b; }
 @media (max-width: 1030px) {
-  .request-log-table .log-preview, .request-log-table :is(th,td):nth-child(6) { display:none; }
+  .request-log-table .log-preview, .request-log-table :is(th,td):nth-child(7) { display:none; }
   .request-log-table .log-route { width:auto; }
 }
 @media (max-width: 640px) {
@@ -56,7 +100,7 @@
   .request-log-table .log-when { width:3.85rem; }
   .request-log-table .log-status { width:4.55rem; }
   .request-log-table .log-key { width:27%; }
-  .request-log-table .log-timing, .request-log-table :is(th,td):nth-child(5) { display:none; }
+  .request-log-table .log-timing, .request-log-table .log-tokens, .request-log-table :is(th,td):nth-child(6), .request-log-table :is(th,td):nth-child(5) { display:none; }
   #logModal .log-state, .request-log-table .log-state { font-size:.65rem; padding:.14rem .26rem; }
 }
 </style>
@@ -262,6 +306,7 @@
         ['Quota rejection', stages[log.quota_retry_stage]]
       );
     }
+    fields.push(['Request type source', log.type_source], ['Reported prompt tokens', log.input_tokens], ['Reported completion tokens', log.output_tokens], ['Reported total tokens', log.total_tokens], ['Token source · request attempts',log.token_source]);
     document.getElementById('modalMeta').innerHTML = fields.map(([label, value]) => metaCard(label, value)).join('');
     document.getElementById('modalPrompt').textContent = valueOrDash(log.prompt);
     const output = document.getElementById('modalOutput');

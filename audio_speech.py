@@ -214,7 +214,7 @@ def safe_log(record, provider, model, status, request_id, started, t0, first_res
         # Never persist raw speech text, audio, upstream error body, or credentials.
         _impl.insert_log(None, record["name"], model, model, provider, model, status,
                          started, first_at, end, first_ms, (time.monotonic() - t0) * 1000,
-                         "[speech synthesis]", None, error, request_id=request_id)
+                         "[speech synthesis]", None, error, request_id=request_id, request_type="tts")
     except Exception:
         pass
 

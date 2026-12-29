@@ -15,5 +15,6 @@
   <td title="{{ key_name }}"><strong class="log-primary">{{ key_name }}</strong></td>
   <td title="{{ model }} · {{ provider }}"><span class="log-primary">{{ model }}</span><span class="log-secondary">{{ provider }}</span></td>
   <td class="tabular-nums"><span class="log-primary">{{ log.duration or '—' }}</span><span class="log-secondary">{{ log.first_response or '—' }}</span></td>
+  <td class="tabular-nums"><span class="log-primary">— / — / —</span></td>
   <td><span class="log-primary text-slate-500" title="{{ log.prompt or '' }}">{{ log.prompt or '—' }}</span></td>
 {%- endmacro %}

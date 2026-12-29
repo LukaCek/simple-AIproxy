@@ -902,9 +902,10 @@ def _telemetry_events(node_id: str, previous: dict[str, Any], current: dict[str,
             _event(node_id, "model_loaded", model=current_model)
 
 
-def _model_policy() -> dict[str, Any]:
+def _model_policy(*, initialize: bool = True) -> dict[str, Any]:
     """One global admin-maintained model target list for every remote worker."""
-    _setup()
+    if initialize:
+        _setup()
     with _db() as db:
         row = db.execute("SELECT revision,models_json FROM ComputePolicy WHERE id=1").fetchone()
     selected = json.loads(row["models_json"]) if row else []
@@ -917,8 +918,9 @@ def _model_policy() -> dict[str, Any]:
             "catalog": {mid: dict(info) for mid, info in CATALOG.items()}}
 
 
-def _placement_mode() -> str:
-    _setup()
+def _placement_mode(*, initialize: bool = True) -> str:
+    if initialize:
+        _setup()
     with _db() as db:
         row = db.execute("SELECT placement_mode FROM ComputeSettings WHERE id=1").fetchone()
     return row["placement_mode"] if row and row["placement_mode"] in ("manual", "auto") else "manual"
@@ -1759,15 +1761,16 @@ def model_recommendations(row: dict[str, Any]) -> dict[str, Any]:
     return recommendations
 
 
-def endpoints(model: str) -> list[dict[str, Any]]:
+def endpoints(model: str, *, inspect_only: bool = False) -> list[dict[str, Any]]:
     """Dynamic provider candidates; never infer private-data consent."""
     if not model.startswith("local/"):
         return []
     model_id = model.partition("/")[2]
     if model_id not in CATALOG:
         return []
-    policy = _model_policy()
-    placement_auto = _placement_mode() == "auto"
+    # Diagnostics must not initialize tables or refresh the shared catalogue.
+    policy = _model_policy(initialize=False) if inspect_only else _model_policy()
+    placement_auto = (_placement_mode(initialize=False) if inspect_only else _placement_mode()) == "auto"
     with _db() as db:
         rows = db.execute("SELECT * FROM ComputeNodes WHERE revoked=0 ORDER BY allow_private DESC, last_seen DESC").fetchall()
     selected = policy["models"]
@@ -1809,6 +1812,7 @@ def endpoints(model: str) -> list[dict[str, Any]]:
             reserved = _node_reserved(node["id"])
         result.append({
             "name": "compute-" + node["id"][:8], "api_mode": "compute_worker",
+            **({"worker_name": node["name"]} if inspect_only else {}),
             "node_id": node["id"], "model": model_id,
             "allow_private": bool(node["allow_private"]),
             "model_metadata": {"context_tokens": CATALOG[model_id]["ctx"]},

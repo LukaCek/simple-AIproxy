@@ -292,7 +292,11 @@ def note_success(endpoint: dict[str, Any]) -> None:
         )
 
 
-def _model_candidates(name: str, *, include_blocked: bool = False) -> list[dict[str, Any]]:
+def _model_candidates(name: str, *, include_blocked: bool = False, compute_resolver=None) -> list[dict[str, Any]]:
+    # The inspection path shares resolution, but never rotates the pool or
+    # initializes compute state. The production resolver keeps its default.
+    if compute_resolver is None:
+        from compute_plane import endpoints as compute_resolver
     with _impl.config_lock:
         providers = {
             str(p.get("name")): dict(p)
@@ -353,8 +357,7 @@ def _model_candidates(name: str, *, include_blocked: bool = False) -> list[dict[
             if member.get("group"):
                 out.extend(group(str(member["group"]), seen | {key}))
             elif member.get("provider") == "compute":
-                from compute_plane import endpoints as compute_endpoints
-                out.extend(compute_endpoints(str(member.get("model") or "")))
+                out.extend(compute_resolver(str(member.get("model") or "")))
             elif member.get("provider"):
                 out.extend(endpoint(str(member["provider"]), str(member.get("model") or "")))
         return out
@@ -368,8 +371,7 @@ def _model_candidates(name: str, *, include_blocked: bool = False) -> list[dict[
                 result.extend(endpoint(str(p["name"]), name))
     # Include healthy local compute nodes without bypassing Codex's
     # account-specific catalog and quota filters.
-    from compute_plane import endpoints as compute_endpoints
-    result.extend(compute_endpoints(name))
+    result.extend(compute_resolver(name))
     # De-duplicate nested group aliases while preserving round robin.
     return list({(e["name"], e["model"]): e for e in result}.values())
 

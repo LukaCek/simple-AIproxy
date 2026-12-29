@@ -19,7 +19,8 @@ from typing import Any, AsyncIterator, Callable, Optional
 
 import httpx
 import error_policy
-from fastapi import BackgroundTasks, Depends, HTTPException, Request, status
+from fastapi import BackgroundTasks, Depends, File, Form, HTTPException, Request, UploadFile, status
+from urllib.parse import quote, urlparse
 from fastapi.responses import Response, StreamingResponse
 
 # Apply the existing payload, text-SSE, tool-call, and selectable-model patches
@@ -342,7 +343,16 @@ async def chat_completions(
 
     if payload.get("stream") is not True or payload.get("background") is True:
         return await _original_chat_completions(request, background_tasks, api_key_record)
+    return await _stream_chat_response(request, payload, api_key_record)
 
+
+async def _stream_chat_response(request, payload, api_key_record, *, playground_target=None):
+    """The same live stream for the API and the authenticated Playground.
+
+    The optional target is internal only; an API request cannot choose it via
+    JSON. Explicit Playground provider selection must never silently use a
+    different provider sharing the same model ID.
+    """
     requested_model = str(payload.get("model") or "")
     if not requested_model:
         raise HTTPException(
@@ -353,10 +363,16 @@ async def chat_completions(
     from compute_scheduler import order_candidates
     from compute_plane import ComputeInferenceError, ComputeQueueError, candidate_pool, _wait_timeout
     import routing_preferences as routing
-    preference = routing.for_request(_impl, requested_model)
+    direct_target = playground_target is not None and playground_target[0] != "group"
+    preference = None if direct_target else routing.for_request(_impl, requested_model)
     queue_budget = error_policy.queue_budget(preference, _wait_timeout(), requested_model)
     quota_retry = getattr(_impl, "codex_quota_retry_response", None)
-    if requested_model == "local/auto":
+    if playground_target and playground_target[0] == "provider":
+        provider = _impl.find_provider(playground_target[1])
+        if provider is None or requested_model not in _impl.get_models_for_provider(playground_target[1]):
+            raise HTTPException(400, "Selected provider/model is no longer available")
+        candidates = [_impl.provider_to_endpoint(provider, requested_model)]
+    elif requested_model == "local/auto" and (not playground_target or playground_target[0] == "compute"):
         from compute_plane import automatic_endpoints
         try:
             candidates = automatic_endpoints(payload)
@@ -364,10 +380,16 @@ async def chat_completions(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not candidates:
             raise HTTPException(status_code=404, detail="No worker model supports the requested automatic tier")
+    elif playground_target and playground_target[0] == "compute":
+        from compute_plane import endpoints as compute_endpoints
+        candidates = compute_endpoints(requested_model)
+        if not candidates:
+            raise HTTPException(404, "Compute model is not ready on a connected worker")
     else:
         resolution_started_at = datetime.utcnow().isoformat()
         try:
-            candidates = _impl.resolve_requested_model(requested_model)
+            candidates = (_impl.resolve_group(requested_model) if playground_target
+                          else _impl.resolve_requested_model(requested_model))
         except HTTPException as exc:
             retry = quota_retry(requested_model, payload) if quota_retry and exc.status_code == 503 else None
             if retry is not None:
@@ -383,7 +405,7 @@ async def chat_completions(
     import reasoning_policy as reasoning
     reasoning.observe_dispatch(request, request_id)
     requested_effort = reasoning.requested(payload)
-    override_effort = reasoning.get_override(reasoning.read(_impl, requested_model), payload)
+    override_effort = reasoning.get_override({} if direct_target else reasoning.read(_impl, requested_model), payload)
     sent_effort = None
     reasoning_skips = 0
     preflight_errors = []
@@ -393,10 +415,20 @@ async def chat_completions(
     last_error: Optional[str] = None
     last_queue_error = None
     pooled_compute_indices = set()
-    fallback_client_error = _impl.free_pool_can_fallback_bad_request(requested_model, payload, len(endpoints))
+    fallback_client_error = not direct_target and _impl.free_pool_can_fallback_bad_request(requested_model, payload, len(endpoints))
     first_client_error: Optional[tuple[int, bytes, str, str, str, str, str]] = None
     unavailable_skip: Optional[tuple[str, str, str]] = None
     reported_retry_deadlines = []
+
+    def playground_metadata(response, delivery):
+        if playground_target is not None:
+            response.headers["X-Playground-Delivery"] = delivery
+            response.headers["X-Playground-Provider"] = quote(provider_name, safe="")
+            response.headers["X-Playground-Model"] = quote(provider_model, safe="")
+            response.headers["X-Request-ID"] = request_id
+            response.headers["Cache-Control"] = "no-store, no-transform"
+            response.headers["X-Accel-Buffering"] = "no"
+        return response
 
     def timing(first_at: Optional[str] = None) -> tuple[str, Optional[float], float]:
         ended_at = datetime.utcnow().isoformat()
@@ -644,7 +676,7 @@ async def chat_completions(
                             )
 
                     compute_response.body_iterator = metered_compute_stream()
-                    return compute_response
+                    return playground_metadata(compute_response, "stream")
 
                 # Defensive fallback: compute forward normally returns
                 # StreamingResponse for stream=true.
@@ -658,7 +690,7 @@ async def chat_completions(
                     started_at, None, ended_at, first_ms, total_ms,
                     prompt_text, None, None, request_id=request_id,
                 )
-                return compute_response
+                return playground_metadata(compute_response, "buffered")
             await _impl.ensure_provider_token(endpoint)
             if _impl.http_client is None:
                 raise RuntimeError("HTTP client is not initialized")
@@ -864,9 +896,9 @@ async def chat_completions(
                     provider_name, provider_model, 200, started_at, first_at, ended_at,
                     first_ms, total_ms, prompt_text, output_text, None, request_id=request_id)
                 if responses_mode:
-                    return StreamingResponse(_impl.sse_chat_chunks(provider_model, output_text),
-                                             media_type="text/event-stream")
-                return Response(content, media_type=content_type)
+                    return playground_metadata(StreamingResponse(_impl.sse_chat_chunks(provider_model, output_text),
+                                             media_type="text/event-stream"), "buffered")
+                return playground_metadata(Response(content, media_type=content_type), "buffered")
 
             reasoning.observe_dispatch(request, request_id, sent_effort, status=upstream_status)
             first_response_at: Optional[str] = None
@@ -920,7 +952,9 @@ async def chat_completions(
                     stream_error = "Upstream stream interrupted"
                     raise
                 finally:
-                    await response.aclose()
+                    from anyio import CancelScope
+                    with CancelScope(shield=True):
+                        await response.aclose()
                     if stream_outcome == "completed":
                         _impl.clear_provider_cooldown(endpoint)
                         if hasattr(_impl, "codex_note_success"):
@@ -967,7 +1001,7 @@ async def chat_completions(
                     )
 
             media_type = "text/event-stream" if responses_mode else content_type
-            return StreamingResponse(
+            return playground_metadata(StreamingResponse(
                 body(),
                 status_code=200,
                 media_type=media_type,
@@ -975,7 +1009,7 @@ async def chat_completions(
                     "Cache-Control": "no-cache, no-transform",
                     "X-Accel-Buffering": "no",
                 },
-            )
+            ), "stream")
 
         except asyncio.CancelledError:
             from anyio import CancelScope
@@ -1113,6 +1147,53 @@ async def chat_completions(
         status_code=final_status,
         detail=last_error or "All provider endpoints failed",
     )
+
+
+@app.post("/admin/playground/stream", dependencies=[Depends(_impl.verify_admin)])
+async def admin_playground_stream(
+    request: Request,
+    provider: str = Form(...),
+    model: str = Form(...),
+    prompt: str = Form(...),
+    image: Optional[UploadFile] = File(None),
+    aiproxy_visibility: str = Form("private"),
+    reasoning_effort: str = Form(""),
+    history: str = Form(""),
+) -> Response:
+    """Serve the real stream directly; no ASGITransport buffering or secondary API key."""
+    origin = request.headers.get("origin", "")
+    if (not origin or urlparse(origin).netloc != request.url.netloc
+            or request.headers.get("X-SimpleAI-Admin-Action") != "1"):
+        raise HTTPException(403, "Same-origin explicit admin action required")
+    if aiproxy_visibility not in ("private", "public"):
+        raise HTTPException(400, "Invalid compute prompt visibility")
+    if not prompt.strip():
+        raise HTTPException(400, "Enter a message")
+    conversation = _impl.parse_playground_history(history)
+    image_data_url, _ = await _impl.image_upload_to_data_url(image)
+    target = _impl.parse_playground_target(provider)
+    target_type, target_name = target
+    # Retain exactly the existing Playground's validation, including local
+    # image rejection and explicit group/provider/model binding.
+    _impl.build_playground_curl_for_target(provider, model, prompt,
+        image_data_url=image_data_url, visibility=aiproxy_visibility,
+        reasoning_effort=reasoning_effort, history=conversation)
+    if target_type == "provider" and target_name not in {p["name"] for p in _impl.playground_chat_targets()}:
+        raise HTTPException(400, "Selected provider is not available for chat")
+    payload = {"model": model, "messages": _impl.build_playground_messages(prompt, image_data_url, conversation),
+               "stream": True, **_impl.playground_reasoning_fields(reasoning_effort, compute=target_type == "compute")}
+    if target_type == "compute":
+        payload["max_tokens"] = 512 if reasoning_effort == "on" else 128
+        if aiproxy_visibility == "public":
+            payload["aiproxy_visibility"] = "public"
+    # Group requests and explicit provider requests keep private-by-default
+    # semantics. Admin authentication is already checked; log the admin caller
+    # without issuing or persisting any new credentials.
+    response = await _stream_chat_response(request, payload, {"key": None, "name": "Admin Playground"},
+                                          playground_target=target)
+    response.headers["Cache-Control"] = "no-store, no-transform"
+    response.headers["X-Accel-Buffering"] = "no"
+    return response
 
 
 def _install_route() -> None:

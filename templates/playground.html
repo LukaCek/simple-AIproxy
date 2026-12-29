@@ -39,7 +39,7 @@
 {% if result %}<div class="pg-message pg-message-user"><div class="pg-bubble">{{ prompt or '' }}{% if image_filename %}<p class="pg-attachment">{{ image_filename }}</p>{% endif %}</div></div><div class="pg-message"><span class="pg-avatar">AI</span><div class="pg-assistant-body"><div class="pg-bubble">{{ assistant_text or result }}</div><div class="pg-meta">{{ provider or '' }} · {{ status_code or '' }}</div><details class="pg-debug"><summary>Raw response</summary><pre>{{ result }}</pre></details>{% if curl_command %}<details class="pg-debug"><summary>Matching curl request</summary><pre id="curlCommand">{{ curl_command }}</pre></details>{% endif %}</div></div>{% endif %}
 </div>
 <div class="pg-composer-wrap"><div class="pg-composer"><label class="sr-only" for="prompt">User message</label><textarea id="prompt" name="prompt" rows="2" required placeholder="Message your model…"></textarea>
-<div class="pg-actions"><label class="pg-file">＋ Attach image <input id="image" name="image" type="file" accept="image/*"/></label><button type="submit" class="pg-button pg-primary" id="playgroundSubmit" aria-label="Send message">Send <svg class="pg-icon" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button></div></div><p class="pg-note">Follow-up sends up to 10 previous text exchanges to the selected model. Images are sent only with their original message. Requests may incur provider usage.</p></div>
+<div class="pg-actions"><label class="pg-file">＋ Attach image <input id="image" name="image" type="file" accept="image/*"/></label><label class="pg-file"><input id="streamResponse" type="checkbox" checked/> Stream response</label><button type="button" class="pg-button" id="stopStream" hidden>Stop</button><button type="submit" class="pg-button pg-primary" id="playgroundSubmit" aria-label="Send message">Send <svg class="pg-icon" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button></div></div><p class="pg-note">Follow-up sends up to 10 previous text exchanges to the selected model. Images are sent only with their original message. Requests may incur provider usage.</p></div>
 </form>
 </section>
 <section class="pg-shell" id="panel-tts" role="tabpanel" aria-labelledby="tab-tts" hidden>
@@ -68,7 +68,7 @@ const providerModels = {
 };
 const selectedModel = {{ selected_model|default('')|tojson }};
 const $=id=>document.getElementById(id);
-let history=[],chatBusy=false,ttsBusy=false,sttBusy=false,catalog=null,ttsURL=null,sttURL=null,recorded=null,recorder=null,recordStream=null,recordTimer=null;
+let history=[],chatBusy=false,chatAbort=null,ttsBusy=false,sttBusy=false,catalog=null,ttsURL=null,sttURL=null,recorded=null,recorder=null,recordStream=null,recordTimer=null;
 const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
 function options(select,values,placeholder){select.replaceChildren();if(!values.length)select.append(new Option(placeholder||'No models configured',''));for(const v of values)select.append(new Option(v.label||v.id,v.id));select.disabled=!values.length;}
 function updateModels(){const target=$('provider').value,compute=target==='compute:local';options($('model'),(providerModels[target]||[]).map(id=>({id})),'Select a model');$('compute-visibility').hidden=!compute;$('compute-public').disabled=!compute;if(!compute)$('compute-public').checked=false;for(const opt of $('reasoning-effort').options){opt.disabled=(compute&&opt.hasAttribute('data-effort-level'))||(!compute&&opt.hasAttribute('data-compute-only'));opt.hidden=opt.disabled}if($('reasoning-effort').selectedOptions[0]?.disabled)$('reasoning-effort').value='';$('reasoning-help').textContent=compute?'Local workers support thinking on/off.':'Provider support varies; a forced group setting still wins.'}
@@ -98,10 +98,100 @@ $('exactRun').onclick=async()=>{
  finally{chatBusy=false;$('newChat').disabled=false;$('playgroundSubmit').disabled=false;$('exactRun').disabled=false;}
 };
 $('exactCopy').onclick=()=>copy($('exactResult').textContent,$('exactCopy'));
-function failure(data){return typeof data?.detail==='string'?data.detail:'Request failed'}
+function failure(data){return typeof data?.detail==='string'?data.detail:typeof data?.error?.message==='string'?data.error.message:'Request failed'}
 async function poll(job){for(;;){let response=await fetch('/admin/playground/jobs/'+encodeURIComponent(job),{headers:{Accept:'application/json'},cache:'no-store'});let d=await response.json();if(!response.ok)throw Error(failure(d));if(d.status!=='pending')return d;await new Promise(r=>setTimeout(r,1500))}}
 $('newChat').onclick=()=>{if(chatBusy)return;$('exactMessages').value='';$('exactResult').textContent='';$('exactCopy').hidden=true;status('exactStatus','');history=[];$('conversation').replaceChildren($('welcome'));$('welcome').hidden=false;$('prompt').value='';$('image').value='';$('prompt').focus()};
-$('playgroundForm').addEventListener('submit',async e=>{e.preventDefault();if(chatBusy)return;let text=$('prompt').value.trim();if(!text||!$('model').value)return;let form=new FormData(e.target);form.set('prompt',text);form.set('history',JSON.stringify(history.slice(-20)));let file=$('image').files[0];message(text,true,file?.name);let responseMsg=message('Working…',false);$('prompt').value='';$('image').value='';chatBusy=true;$('newChat').disabled=true;$('playgroundSubmit').disabled=true;const start=performance.now();try{let res=await fetch('/admin/playground/run',{method:'POST',body:form,headers:{Accept:'application/json'}});let queued=await res.json();if(!res.ok)throw Error(failure(queued));let d=await poll(queued.job_id),answer=d.assistant_text||d.result||'Empty response';responseMsg.bubble.textContent=answer;if(!d.success)responseMsg.bubble.classList.add('pg-fail');else{history.push({role:'user',content:text},{role:'assistant',content:answer});while(history.length>20||history.reduce((n,x)=>n+x.content.length,0)>32000)history.splice(0,2)}let meta=el('div','pg-meta');meta.append(el('span','',String(d.provider||d.target||'Model')),el('span','',String(d.status_code||'')+' · '+((performance.now()-start)/1000).toFixed(2)+' s'));if(d.sent_reasoning_effort)meta.append(el('span','','Reasoning: '+d.sent_reasoning_effort));if(typeof d.reasoning_tokens==='number')meta.append(el('span','',d.reasoning_tokens+' reasoning tokens'));let b=el('button','','Copy');b.type='button';b.onclick=()=>copy(answer,b);meta.append(b);responseMsg.body.append(meta);debug(responseMsg.body,'Raw response',d.result);debug(responseMsg.body,'Matching curl request',d.curl_command||queued.curl_command,true)}catch(err){responseMsg.bubble.textContent=err.message;responseMsg.bubble.classList.add('pg-fail')}finally{chatBusy=false;$('newChat').disabled=false;$('playgroundSubmit').disabled=false;scrollChat();$('prompt').focus()}});
+// Read actual server-sent events without inventing token timing. Network chunks
+// can split UTF-8 characters, event delimiters or JSON; heartbeats are ignored.
+async function readChatStream(res,onText,onRaw){
+ if(!res.body)throw Error('Streaming is unavailable in this browser. Turn off Stream response.');
+ const reader=res.body.getReader(),decoder=new TextDecoder();
+ let buffer='',lines=[],dataSize=0,done=false;
+ function event(){
+  if(!lines.length)return;
+  const data=lines.join('\n');lines=[];dataSize=0;
+  if(done)throw Error('Unexpected event after stream completion.');
+  if(data==='[DONE]'){done=true;return;}
+  let payload;try{payload=JSON.parse(data)}catch(e){throw Error('Invalid response event.');}
+  if(payload?.error)throw Error(failure(payload));
+  const delta=payload?.choices?.[0]?.delta?.content;
+  if(typeof delta==='string'&&delta)onText(delta);
+ }
+ function consume(final=false){
+  for(;;){
+   const idx=buffer.search(/[\r\n]/);if(idx<0)break;
+   if(buffer[idx]==='\r'&&idx===buffer.length-1&&!final)break;
+   const line=buffer.slice(0,idx),length=buffer[idx]==='\r'&&buffer[idx+1]==='\n'?2:1;
+   buffer=buffer.slice(idx+length);
+   if(line==='')event();else if(line.startsWith('data:')){const value=line.slice(5).replace(/^ /,'');dataSize+=value.length;if(dataSize>2097152)throw Error('Response event too large.');lines.push(value);}
+  }
+  if(buffer.length>2097152)throw Error('Response event too large.');
+ }
+ try{
+  for(;;){const part=await reader.read();if(part.done)break;const chunk=decoder.decode(part.value,{stream:true});onRaw(chunk);buffer+=chunk;consume();}
+  const tail=decoder.decode();onRaw(tail);buffer+=tail;consume(true);
+  if(!done||buffer.trim()||lines.length)throw Error('Response interrupted before completion.');
+ }finally{try{await reader.cancel()}catch(e){}reader.releaseLock();}
+}
+function addHistory(text,answer){
+ history.push({role:'user',content:text},{role:'assistant',content:answer});
+ while(history.length>20||history.reduce((n,x)=>n+x.content.length,0)>32000)history.splice(0,2);
+}
+function chatMeta(body,answer,parts){const meta=el('div','pg-meta');for(const part of parts)if(part)meta.append(el('span','',part));if(answer){const b=el('button','','Copy');b.type='button';b.onclick=()=>copy(answer,b);meta.append(b)}body.append(meta);return meta;}
+function headerText(res,name){const value=res.headers.get(name)||'';try{return decodeURIComponent(value)}catch(e){return value}}
+$('stopStream').onclick=()=>{if(chatAbort){$('stopStream').disabled=true;chatAbort.abort()}};
+$('playgroundForm').addEventListener('submit',async e=>{
+ e.preventDefault();if(chatBusy)return;
+ const text=$('prompt').value.trim(),target=$('provider').value,stream=$('streamResponse').checked;
+ if(!text||!$('model').value)return;
+ const form=new FormData(e.target);form.set('prompt',text);form.set('history',JSON.stringify(history.slice(-20)));
+ const file=$('image').files[0];message(text,true,file?.name);
+ const responseMsg=message('Working…',false);
+ $('prompt').value='';$('image').value='';chatBusy=true;
+ $('newChat').disabled=true;$('playgroundSubmit').disabled=true;$('exactRun').disabled=true;$('streamResponse').disabled=true;
+ const start=performance.now();let answer='',first=null,chunks=0,raw='',rawTruncated=false,delivery='',provider='',providerModel='';
+ const elapsed=()=>((performance.now()-start)/1000).toFixed(2)+' s';
+ const keepRaw=chunk=>{if(raw.length+chunk.length>65536)rawTruncated=true;raw+=chunk.slice(0,Math.max(0,65536-raw.length));};
+ const showText=delta=>{if(first===null)first=performance.now();chunks++;answer+=delta;responseMsg.bubble.textContent=answer;scrollChat()};
+ try{
+  if(stream){
+   chatAbort=new AbortController();$('stopStream').hidden=false;$('stopStream').disabled=false;
+   const res=await fetch('/admin/playground/stream',{method:'POST',body:form,signal:chatAbort.signal,
+    headers:{Accept:'text/event-stream, application/json','X-SimpleAI-Admin-Action':'1'}});
+   provider=headerText(res,'X-Playground-Provider')||target;providerModel=headerText(res,'X-Playground-Model');
+   delivery=res.headers.get('X-Playground-Delivery')||'';
+   const contentType=res.headers.get('content-type')||'';
+   if(!res.ok){let detail;try{detail=failure(await res.json())}catch(e){detail='Request failed'}throw Error('HTTP '+res.status+' · '+detail)}
+   if(contentType.includes('text/event-stream'))await readChatStream(res,showText,keepRaw);
+   else if(contentType.includes('application/json')){
+    const data=await res.json();keepRaw(JSON.stringify(data,null,2));if(data?.error)throw Error(failure(data));
+    const output=data?.choices?.[0]?.message?.content;if(typeof output!=='string')throw Error('No text returned.');
+    delivery='buffered';showText(output);
+   }else throw Error('Unexpected response type.');
+   if(!answer)throw Error('No text returned.');
+   addHistory(text,answer);
+   const timing=first===null?'':'First text '+((first-start)/1000).toFixed(2)+' s';
+   chatMeta(responseMsg.body,answer,[provider,providerModel,'HTTP '+res.status,delivery==='buffered'?'Provider returned a buffered response':'Stream · '+chunks+' text '+(chunks===1?'chunk':'chunks'),timing,'Total '+elapsed()]);
+   debug(responseMsg.body,delivery==='buffered'?'Raw response':'Raw stream'+(rawTruncated?' (first 64 KiB of text)':''),raw);
+  }else{
+   const res=await fetch('/admin/playground/run',{method:'POST',body:form,headers:{Accept:'application/json'}});
+   const queued=await res.json();if(!res.ok)throw Error(failure(queued));
+   const d=await poll(queued.job_id);answer=d.assistant_text||d.result||'Empty response';responseMsg.bubble.textContent=answer;
+   if(!d.success)responseMsg.bubble.classList.add('pg-fail');else addHistory(text,answer);
+   chatMeta(responseMsg.body,answer,[String(d.provider||d.target||'Model'),String(d.status_code||''),'Non-streaming · '+elapsed(),d.sent_reasoning_effort?'Reasoning: '+d.sent_reasoning_effort:'',typeof d.reasoning_tokens==='number'?d.reasoning_tokens+' reasoning tokens':'']);
+   debug(responseMsg.body,'Raw response',d.result);debug(responseMsg.body,'Matching curl request',d.curl_command||queued.curl_command,true);
+  }
+ }catch(err){
+  const stopped=chatAbort?.signal.aborted;
+  const text=stopped?'Stopped.':(err.message||'Response interrupted.');
+  responseMsg.bubble.classList.add('pg-fail');
+  if(answer){responseMsg.body.append(el('p','pg-status bad',text+' Partial reply was not added to chat history.'));chatMeta(responseMsg.body,answer,[provider,providerModel,'Total '+elapsed()]);}
+  else responseMsg.bubble.textContent=text;
+  debug(responseMsg.body,'Raw stream'+(rawTruncated?' (first 64 KiB of text)':''),raw);
+ }finally{
+  chatAbort=null;chatBusy=false;$('stopStream').hidden=true;$('newChat').disabled=false;$('playgroundSubmit').disabled=false;$('exactRun').disabled=false;$('streamResponse').disabled=false;scrollChat();$('prompt').focus();
+ }
+});
 $('prompt').addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();$('playgroundForm').requestSubmit()}});
 async function loadCatalog(){try{const res=await fetch('/admin/playground/audio/models',{cache:'no-store'});if(!res.ok)throw Error('Could not load audio models');catalog=await res.json();options($('ttsModel'),catalog.tts.map(m=>({id:m.id})));options($('sttModel'),catalog.stt.map(id=>({id})));updateTTS();$('sttSubmit').disabled=!catalog.stt.length;status('sttStatus',catalog.stt.length?'':'No transcription models configured. Add one under Providers.')}catch(e){status('ttsStatus',e.message,true);status('sttStatus',e.message,true);$('ttsSubmit').disabled=true;$('sttSubmit').disabled=true}}
 const languageNames={sl:'Slovenian',it:'Italian',en:'English'};
@@ -117,7 +207,7 @@ $('record').onclick=async()=>{if(recorder?.state==='recording'){stopRecording();
 $('sttForm').onsubmit=async e=>{e.preventDefault();if(sttBusy)return;let file=recorded||$('sttFile').files[0];if(!file||file.size>25*1024*1024){status('sttStatus','Choose an audio file smaller than 25 MiB.',true);return}sttBusy=true;$('sttSubmit').disabled=true;$('sttResult').hidden=true;status('sttStatus','Transcribing…');try{let form=new FormData();form.append('file',file);form.append('model',$('sttModel').value);form.append('language',$('sttLang').value);let res=await fetch('/admin/playground/audio/transcriptions',{method:'POST',body:form});let data=await res.json();if(!res.ok)throw Error(failure(data));$('transcript').textContent=data.text;$('sttResult').hidden=false;status('sttStatus','Ready · '+(data.elapsed_ms/1000).toFixed(2)+' s')}catch(e){status('sttStatus',e.message,true)}finally{sttBusy=false;$('sttSubmit').disabled=!catalog?.stt.length}};
 $('copyTranscript').onclick=()=>copy($('transcript').textContent,$('copyTranscript'));
 for(const tab of document.querySelectorAll('.pg-tab')){tab.onclick=()=>{let mode=tab.dataset.mode;for(const t of document.querySelectorAll('.pg-tab')){let active=t===tab;t.setAttribute('aria-selected',String(active));$('panel-'+t.dataset.mode).hidden=!active}if(mode!=='stt')stopRecording();if(mode!=='chat'&&!catalog)loadCatalog()};tab.onkeydown=e=>{if(['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();let tabs=[...document.querySelectorAll('.pg-tab')],next=tabs[(tabs.indexOf(tab)+(e.key==='ArrowRight'?1:tabs.length-1))%tabs.length];next.focus();next.click()}}}
-window.addEventListener('pagehide',()=>{stopRecording();if(ttsURL)URL.revokeObjectURL(ttsURL);if(sttURL)URL.revokeObjectURL(sttURL)});
+window.addEventListener('pagehide',()=>{chatAbort?.abort();stopRecording();if(ttsURL)URL.revokeObjectURL(ttsURL);if(sttURL)URL.revokeObjectURL(sttURL)});
 $('ttsSubmit').disabled=true;$('sttSubmit').disabled=true;
 </script>
 {% endblock %}
